@@ -1,0 +1,8 @@
+{
+  "name": "microsoft-assistant-node-mcp",
+  "private": true,
+  "dependencies": {
+    "@azure-devops/mcp": "2.11.1",
+    "@azure/mcp": "3.0.3"
+  }
+}

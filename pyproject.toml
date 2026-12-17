@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "constellation-agent-pack"
+version = "0.1.0"
+description = "Declarative agent compositions and automatic sync for Amplifier Constellation assistants"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "click>=8.1",
+]
+
+[project.optional-dependencies]
+reach-guard = [
+    "aiohttp>=3.9",
+]
+
+[project.scripts]
+agent-pack = "agent_pack.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

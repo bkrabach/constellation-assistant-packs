@@ -1,0 +1,54 @@
+# Constellation Assistant Packs
+
+Declarative agent compositions and automatic 30-minute sync for [Amplifier Constellation](https://github.com/microsoft/amplifier-constellation) assistants.
+
+## Structure
+
+- **`packs/personal-assistant/`** — Supplier-neutral personal executive assistant base pack (role, communication style, commitment/proactive discipline, Vigil & Slack defaults). Kept 100% Microsoft-free so it can be extracted to a public repo later.
+- **`packs/microsoft/`** — Microsoft-employee composition extending `personal-assistant`: WorkIQ monitors (inbox, calendar, Teams), M365 & engineering guidance, guarded Amplifier Reach browser proxy (+ optional Team Pulse), and pinned Azure DevOps / Azure read-only MCP bridges.
+- **`src/agent_pack/`** — Reusable Python library + thin Click CLI (`agent-pack`) that renders layered instructions/configs and keeps installations automatically synced every 30 minutes without touching local preferences, secrets, or learned memory.
+
+## Quick Start (macOS)
+
+1. Authenticate with GitHub and clone this private repo:
+   ```bash
+   gh auth login && gh auth setup-git
+   git clone https://github.com/bkrabach/constellation-assistant-packs ~/.local/share/constellation-packs
+   uv tool install -e ~/.local/share/constellation-packs
+   ```
+2. Check prerequisites (Agent Instance, Vigil, Slack Connector, Node, `az`, `gh`):
+   ```bash
+   agent-pack doctor
+   ```
+3. Initialize your personal assistant (prompts for your chosen assistant name, email, timezone, and optional integrations, then installs the 30-minute auto-sync LaunchAgent):
+   ```bash
+   agent-pack init --repo ~/.local/share/constellation-packs
+   ```
+
+## Customizing Your Assistant
+
+Your personal configuration lives outside the git checkout at `~/.config/agent-pack/<slug>/`:
+
+- **`local.toml`** (`0600`) — Your assistant's name, owner details, timezone, enabled integrations, ADO org, GitHub repo globs, and sync cadence (`interval_seconds = 1800` by default).
+- **`local-instructions.md`** (optional) — Personal preferences appended after the pack's instructions on every sync.
+
+## How Automatic Updates Work
+
+`agent-pack init` installs a lightweight LaunchAgent (`io.constellation.agent-pack-sync.<slug>`) that runs `agent-pack sync --instance <slug>` every **30 minutes**:
+
+1. Runs `git pull --ff-only` in `~/.local/share/constellation-packs` (quietly no-ops if offline or commit SHA unchanged).
+2. When a new commit lands:
+   - Re-renders `instructions` (`personal-assistant` + `microsoft` + your `local-instructions.md`) into Agent Instance `config.json`.
+   - Reconciles pack-managed `[[monitors]]` in `vigil.toml` (leaving your quiet hours, GitHub repos, and learned memory untouched).
+   - Updates pinned sidecar code/dependencies and restarts only changed sidecars.
+3. **Preserved on every sync:** `local.toml`, `local-instructions.md`, all `secrets/`, SQLite memory/journals/commitments, and `approval_policy: ask` (new write tools are never silently pre-approved).
+
+## CLI Commands
+
+```bash
+agent-pack doctor                      # Check local prerequisites
+agent-pack init --repo <path>          # Interactive onboarding + install 30-min auto-sync
+agent-pack apply --instance <slug>     # Re-render and apply immediately
+agent-pack sync --instance <slug>      # git pull --ff-only + apply if commit changed
+agent-pack status --instance <slug>    # Show synced commit, pack version, and auto-sync state
+```

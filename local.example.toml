@@ -1,0 +1,55 @@
+# Copy or generate via `agent-pack init`.
+# Stored per-user at ~/.config/agent-pack/<slug>/local.toml (mode 0600, never committed).
+
+pack = "packs/microsoft"
+repo_path = "~/.local/share/constellation-packs"
+
+[instance]
+slug = "assistant"
+name = "Assistant"
+agent_instance_home = "~/Library/Application Support/AgentInstance/assistant"
+vigil_home = "~/.local/share/vigil/assistant"
+slack_home = "~/Library/Application Support/acp-slack-adapter/assistant"
+
+[owner]
+name = "Your Name"
+email = "alias@microsoft.com"
+timezone = "America/Los_Angeles"
+
+[sync]
+interval_seconds = 1800  # 30-minute automatic sync
+
+[integrations]
+workiq = true
+reach_browser = false
+team_pulse = false
+ado = false
+azure_readonly = false
+github = false
+
+[integrations.workiq_config]
+port = 47910
+node_bin = ""   # Optional explicit node binary path; defaults to PATH lookup
+workiq_js = ""  # Optional explicit @microsoft/workiq/bin/workiq.js path
+
+[integrations.reach_browser_config]
+port = 7334
+link_file = "~/Library/Application Support/Reach/assistant-browser-link.json"
+
+[integrations.team_pulse_config]
+base_url = ""
+resource = ""
+
+[integrations.ado_config]
+port = 47911
+org = ""
+tenant = ""
+domains = ["core", "repositories", "pipelines", "work"]
+
+[integrations.azure_readonly_config]
+port = 47912
+namespaces = ["subscription", "group", "storage", "monitor", "resourcehealth"]
+
+[integrations.github_config]
+identity = "gh"
+repos = []

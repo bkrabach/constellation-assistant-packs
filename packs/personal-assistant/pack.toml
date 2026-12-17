@@ -1,0 +1,25 @@
+schema = 1
+id = "personal-assistant"
+name = "Personal Executive Assistant"
+version = "0.1.0"
+
+[vigil]
+profile = "personal_assistant"
+cross_space = "strict"
+followup_chain = true
+followup_chain_horizon_hours = 24
+dream_at = "03:30"
+
+[vigil.attention_budget]
+quiet_hours_start = "20:00"
+quiet_hours_end = "08:00"
+max_interrupts_per_day = 3
+briefing_times = ["08:00", "16:00"]
+
+[slack]
+context_enabled = true
+autostart = true
+restart_on_failure = true
+
+[policy]
+approval_policy = "ask"

@@ -1,0 +1,240 @@
+"""Pack loading, single-parent layering, and template rendering."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+import tomllib
+from typing import Any
+
+DEFAULT_CONFIG_ROOT = Path.home() / ".config" / "agent-pack"
+DEFAULT_SYNC_INTERVAL_S = 1800  # 30 minutes
+_VAR_RE = re.compile(r"\$\{([a-zA-Z0-9_]+)\}")
+
+
+def slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    if not slug:
+        raise ValueError("Instance name must contain at least one letter or digit")
+    return slug
+
+
+def config_dir_for(slug: str, config_root: Path | None = None) -> Path:
+    return (config_root or DEFAULT_CONFIG_ROOT) / slug
+
+
+@dataclass
+class LocalConfig:
+    slug: str
+    instance_name: str
+    pack: str
+    repo_path: Path
+    agent_instance_home: Path
+    vigil_home: Path
+    slack_home: Path | None
+    owner_name: str
+    owner_email: str
+    timezone: str
+    sync_interval_seconds: int = DEFAULT_SYNC_INTERVAL_S
+    integrations: dict[str, Any] = field(default_factory=dict)
+    local_instructions_path: Path | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    def integration_enabled(self, name: str) -> bool:
+        return bool(self.integrations.get(name, False))
+
+    def integration_config(self, name: str) -> dict[str, Any]:
+        cfg = self.integrations.get(f"{name}_config")
+        return dict(cfg) if isinstance(cfg, dict) else {}
+
+    def template_vars(self) -> dict[str, str]:
+        ado = self.integration_config("ado")
+        return {
+            "instance_name": self.instance_name,
+            "instance_slug": self.slug,
+            "owner_name": self.owner_name,
+            "owner_email": self.owner_email,
+            "timezone": self.timezone,
+            "ado_org": str(ado.get("org") or ""),
+            "ado_tenant": str(ado.get("tenant") or ""),
+        }
+
+
+@dataclass
+class LoadedPack:
+    id: str
+    name: str
+    version: str
+    pack_dir: Path
+    instruction_files: list[Path]
+    monitors: list[dict[str, Any]]
+    sidecars: dict[str, dict[str, Any]]
+    vigil_defaults: dict[str, Any]
+    slack_defaults: dict[str, Any]
+    policy: dict[str, Any]
+
+
+@dataclass
+class RenderedPack:
+    pack: LoadedPack
+    instructions: str
+    monitors: list[dict[str, Any]]
+    sidecars: dict[str, dict[str, Any]]
+
+
+def _expand(path_str: str) -> Path:
+    return Path(path_str).expanduser()
+
+
+def load_local_config(path: Path) -> LocalConfig:
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    inst = raw.get("instance") or {}
+    owner = raw.get("owner") or {}
+    sync = raw.get("sync") or {}
+    slug = str(inst.get("slug") or slugify(str(inst.get("name") or "assistant")))
+    slack_raw = inst.get("slack_home")
+    local_instr = path.parent / "local-instructions.md"
+    return LocalConfig(
+        slug=slug,
+        instance_name=str(inst["name"]),
+        pack=str(raw.get("pack") or "packs/microsoft"),
+        repo_path=_expand(str(raw["repo_path"])),
+        agent_instance_home=_expand(str(inst["agent_instance_home"])),
+        vigil_home=_expand(str(inst["vigil_home"])),
+        slack_home=_expand(str(slack_raw)) if slack_raw else None,
+        owner_name=str(owner["name"]),
+        owner_email=str(owner.get("email") or ""),
+        timezone=str(owner.get("timezone") or "America/Los_Angeles"),
+        sync_interval_seconds=int(sync.get("interval_seconds") or DEFAULT_SYNC_INTERVAL_S),
+        integrations=dict(raw.get("integrations") or {}),
+        local_instructions_path=local_instr if local_instr.is_file() else None,
+        raw=raw,
+    )
+
+
+def _deep_merge(base: dict[str, Any], child: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for k, v in child.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _merge_monitors(base: list[dict[str, Any]], child: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for item in base + child:
+        mid = str(item["id"])
+        if mid not in by_id:
+            order.append(mid)
+        by_id[mid] = dict(item)
+    return [by_id[mid] for mid in order]
+
+
+def load_pack(pack_dir: Path, _seen: set[Path] | None = None) -> LoadedPack:
+    resolved = pack_dir.resolve()
+    seen = set(_seen or set())
+    if resolved in seen:
+        raise ValueError(f"Cycle detected in pack extends: {resolved}")
+    seen.add(resolved)
+
+    manifest = tomllib.loads((resolved / "pack.toml").read_text(encoding="utf-8"))
+    if manifest.get("schema") != 1:
+        raise ValueError(f"Unsupported pack schema in {resolved / 'pack.toml'}")
+
+    instruction_files: list[Path] = []
+    monitors: list[dict[str, Any]] = []
+    sidecars: dict[str, dict[str, Any]] = {}
+    vigil_defaults: dict[str, Any] = {}
+    slack_defaults: dict[str, Any] = {}
+    policy: dict[str, Any] = {}
+
+    if extends := manifest.get("extends"):
+        parent = load_pack((resolved / str(extends)).resolve(), seen)
+        instruction_files.extend(parent.instruction_files)
+        monitors = list(parent.monitors)
+        sidecars = dict(parent.sidecars)
+        vigil_defaults = dict(parent.vigil_defaults)
+        slack_defaults = dict(parent.slack_defaults)
+        policy = dict(parent.policy)
+
+    instr_path = resolved / "instructions.md"
+    if instr_path.is_file():
+        instruction_files.append(instr_path)
+
+    monitors = _merge_monitors(monitors, list(manifest.get("monitors") or []))
+    for sid, spec in (manifest.get("sidecars") or {}).items():
+        merged_spec = dict(spec)
+        merged_spec["_pack_dir"] = str(resolved)
+        sidecars[sid] = merged_spec
+    vigil_defaults = _deep_merge(vigil_defaults, dict(manifest.get("vigil") or {}))
+    slack_defaults = _deep_merge(slack_defaults, dict(manifest.get("slack") or {}))
+    policy = _deep_merge(policy, dict(manifest.get("policy") or {}))
+
+    return LoadedPack(
+        id=str(manifest["id"]),
+        name=str(manifest.get("name") or manifest["id"]),
+        version=str(manifest.get("version") or "0.1.0"),
+        pack_dir=resolved,
+        instruction_files=instruction_files,
+        monitors=monitors,
+        sidecars=sidecars,
+        vigil_defaults=vigil_defaults,
+        slack_defaults=slack_defaults,
+        policy=policy,
+    )
+
+
+def substitute_vars(text: str, variables: dict[str, str]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        return variables.get(key, match.group(0))
+
+    return _VAR_RE.sub(_replace, text)
+
+
+def render_pack(pack: LoadedPack, local: LocalConfig) -> RenderedPack:
+    variables = local.template_vars()
+    chunks: list[str] = []
+    for path in pack.instruction_files:
+        chunks.append(substitute_vars(path.read_text(encoding="utf-8").strip(), variables))
+
+    if local.local_instructions_path and local.local_instructions_path.is_file():
+        extra = local.local_instructions_path.read_text(encoding="utf-8").strip()
+        if extra:
+            chunks.append(substitute_vars(extra, variables))
+
+    instructions = "\n\n".join(chunks).strip() + "\n"
+
+    enabled_monitors: list[dict[str, Any]] = []
+    for m in pack.monitors:
+        req = m.get("requires_integration")
+        if req and not local.integration_enabled(str(req)):
+            continue
+        rendered_m = {
+            k: (substitute_vars(v, variables) if isinstance(v, str) else v)
+            for k, v in m.items()
+            if k != "requires_integration"
+        }
+        enabled_monitors.append(rendered_m)
+
+    enabled_sidecars: dict[str, dict[str, Any]] = {}
+    for sid, spec in pack.sidecars.items():
+        if local.integration_enabled(sid):
+            cfg = local.integration_config(sid)
+            port = int(cfg.get("port") or spec.get("default_port") or 0)
+            enabled_sidecars[sid] = {
+                **spec,
+                "port": port,
+                "url": f"http://127.0.0.1:{port}/mcp",
+                "user_config": cfg,
+            }
+
+    return RenderedPack(
+        pack=pack,
+        instructions=instructions,
+        monitors=enabled_monitors,
+        sidecars=enabled_sidecars,
+    )

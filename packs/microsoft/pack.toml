@@ -1,0 +1,90 @@
+schema = 1
+id = "microsoft-assistant"
+name = "Microsoft Personal Executive Assistant"
+version = "0.1.0"
+extends = "../personal-assistant"
+
+[policy]
+approval_policy = "ask"
+# Shared pack never pre-approves write mutations by default.
+allowed_mcp_mutations = []
+
+[[monitors]]
+id = "workiq-inbox"
+requires_integration = "workiq"
+interval_minutes = 30
+timezone = "${timezone}"
+source_secret = "workiq-source"
+tool = "fetch"
+result_format = "json"
+compared_path = "/results/0/data/value"
+kind = "briefing"
+notify_on_first = false
+draft = false
+untrusted = true
+entity_urls = [
+  "/me/mailFolders/inbox/messages?$select=id,subject,from,receivedDateTime,isRead&$top=15&$orderby=receivedDateTime desc",
+]
+
+[[monitors]]
+id = "workiq-calendar"
+requires_integration = "workiq"
+interval_minutes = 30
+timezone = "${timezone}"
+source_secret = "workiq-source"
+tool = "fetch"
+result_format = "json"
+compared_path = "/results/0/data/value"
+kind = "briefing"
+notify_on_first = false
+draft = false
+untrusted = true
+entity_urls = [
+  "/me/events?$select=id,subject,start,end,organizer,isCancelled,lastModifiedDateTime&$top=15&$orderby=lastModifiedDateTime desc",
+]
+
+[[monitors]]
+id = "workiq-teams"
+requires_integration = "workiq"
+interval_minutes = 30
+timezone = "${timezone}"
+source_secret = "workiq-source"
+tool = "fetch"
+result_format = "json"
+compared_path = "/results/0/data/value"
+kind = "briefing"
+notify_on_first = false
+draft = false
+untrusted = true
+entity_urls = [
+  "/me/chats?$select=id,topic,chatType,lastUpdatedDateTime&$top=15",
+]
+
+[sidecars.workiq]
+connection_name = "workiq"
+optional = false
+trust_readonly = true
+default_port = 47910
+
+[sidecars.reach_browser]
+connection_name = "reach-browser"
+optional = true
+trust_readonly = true
+default_port = 7334
+script = "sidecars/reach_guard.py"
+
+[sidecars.ado]
+connection_name = "ado"
+optional = true
+trust_readonly = true
+default_port = 47911
+package = "@azure-devops/mcp"
+entrypoint = "node_modules/@azure-devops/mcp/dist/index.js"
+
+[sidecars.azure_readonly]
+connection_name = "azure-readonly"
+optional = true
+trust_readonly = true
+default_port = 47912
+package = "@azure/mcp"
+entrypoint = "node_modules/@azure/mcp/index.js"
