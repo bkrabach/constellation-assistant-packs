@@ -24,7 +24,7 @@ class ApplyAndSyncTests(unittest.TestCase):
         origin = tmp / "origin.git"
         work = tmp / "upstream-work"
         clone = tmp / "client-clone"
-        subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
         shutil.copytree(REPO_ROOT / "packs", work / "packs")
         _git(work, "init", "-b", "main")
         _git(work, "config", "user.email", "test@example.com")
