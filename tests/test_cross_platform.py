@@ -95,6 +95,76 @@ class CrossPlatformTests(unittest.TestCase):
                     self.assertIn("@echo off", body)
                     self.assertIn("agent-pack", body)
 
+    def test_url_deduplication_pinned_node_bin_and_team_pulse_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home = root / "ai"
+            vigil_home = root / "vigil"
+            cfg_root = root / "cfg"
+            svc_dir = root / "services"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({
+                    "revision": 1,
+                    "config": {
+                        "instructions": "",
+                        "tool_connections": [
+                            {"name": "ado-legacy-name", "url": "http://127.0.0.1:47911/mcp", "optional": True},
+                            {"name": "user-other", "url": "http://127.0.0.1:9999/mcp", "optional": True},
+                        ],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+
+            inst_cfg = cfg_root / "helper"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = "{REPO_ROOT}"\n\n'
+                f'[instance]\nslug = "helper"\nname = "Helper"\n'
+                f'agent_instance_home = "{ai_home}"\n'
+                f'vigil_home = "{vigil_home}"\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = "/custom/nvm/v22/bin/node"\n\n'
+                f'[integrations]\nworkiq = false\nreach_browser = true\nteam_pulse = true\nado = true\n\n'
+                f'[integrations.ado_config]\nconnection_name = "ado-custom"\norg = "myorg"\n',
+                encoding="utf-8",
+            )
+
+            res = apply_instance(
+                "helper",
+                config_root=cfg_root,
+                service_dir=svc_dir,
+                manage_services=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+                platform_override="macos",
+            )
+
+            # 1. URL deduplication + custom connection_name: no duplicate port 47911 entry!
+            cfg = json.loads((ai_home / "config.json").read_text(encoding="utf-8"))
+            conns = [(c["name"], c["url"]) for c in cfg["config"]["tool_connections"]]
+            self.assertEqual(
+                conns,
+                [
+                    ("user-other", "http://127.0.0.1:9999/mcp"),
+                    ("reach-browser", "http://127.0.0.1:7334/mcp"),
+                    ("ado-custom", "http://127.0.0.1:47911/mcp"),
+                ],
+            )
+
+            # 2. Pinned node_bin used + its parent dir prepended to PATH in ADO plist.
+            ado_plist = plistlib.loads((svc_dir / "io.constellation.helper-ado-mcp-bridge.plist").read_bytes())
+            self.assertIn("/custom/nvm/v22/bin/node", ado_plist["ProgramArguments"])
+            self.assertTrue(ado_plist["EnvironmentVariables"]["PATH"].startswith("/custom/nvm/v22/bin:"))
+
+            # 3. Missing team_pulse_config emits clear warning note.
+            self.assertTrue(any("team_pulse_config" in n for n in res.notes))
+
 
 if __name__ == "__main__":
     unittest.main()

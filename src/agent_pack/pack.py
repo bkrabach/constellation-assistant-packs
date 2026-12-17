@@ -38,6 +38,7 @@ class LocalConfig:
     owner_email: str
     timezone: str
     sync_interval_seconds: int = DEFAULT_SYNC_INTERVAL_S
+    node_bin: str = ""
     integrations: dict[str, Any] = field(default_factory=dict)
     local_instructions_path: Path | None = None
     raw: dict[str, Any] = field(default_factory=dict)
@@ -93,6 +94,10 @@ def load_local_config(path: Path) -> LocalConfig:
     inst = raw.get("instance") or {}
     owner = raw.get("owner") or {}
     sync = raw.get("sync") or {}
+    tools = raw.get("tools") or {}
+    integrations = dict(raw.get("integrations") or {})
+    workiq_cfg = integrations.get("workiq_config") if isinstance(integrations.get("workiq_config"), dict) else {}
+    node_bin = str(tools.get("node_bin") or workiq_cfg.get("node_bin") or "").strip()
     slug = str(inst.get("slug") or slugify(str(inst.get("name") or "assistant")))
     slack_raw = inst.get("slack_home")
     local_instr = path.parent / "local-instructions.md"
@@ -108,7 +113,8 @@ def load_local_config(path: Path) -> LocalConfig:
         owner_email=str(owner.get("email") or ""),
         timezone=str(owner.get("timezone") or "America/Los_Angeles"),
         sync_interval_seconds=int(sync.get("interval_seconds") or DEFAULT_SYNC_INTERVAL_S),
-        integrations=dict(raw.get("integrations") or {}),
+        node_bin=str(_expand(node_bin)) if node_bin else "",
+        integrations=integrations,
         local_instructions_path=local_instr if local_instr.is_file() else None,
         raw=raw,
     )
@@ -229,6 +235,7 @@ def render_pack(pack: LoadedPack, local: LocalConfig) -> RenderedPack:
             port = int(cfg.get("port") or spec.get("default_port") or 0)
             enabled_sidecars[sid] = {
                 **spec,
+                "connection_name": str(cfg.get("connection_name") or spec["connection_name"]),
                 "port": port,
                 "url": f"http://127.0.0.1:{port}/mcp",
                 "user_config": cfg,

@@ -19,6 +19,10 @@ timezone = "America/Los_Angeles"
 [sync]
 interval_seconds = 1800  # 30-minute automatic sync
 
+[tools]
+# Optional explicit Node binary (recommended when using nvm so background services pin Node 22).
+node_bin = ""
+
 [integrations]
 workiq = true
 reach_browser = false

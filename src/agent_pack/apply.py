@@ -99,7 +99,12 @@ def _reconcile_instance_config(
         changed = True
 
     existing = list(cfg.get("tool_connections") or [])
-    unmanaged = [c for c in existing if c.get("name") not in all_pack_connection_names]
+    managed_names = all_pack_connection_names | {str(spec["connection_name"]) for spec in rendered.sidecars.values()}
+    managed_urls = {str(spec["url"]) for spec in rendered.sidecars.values()}
+    unmanaged = [
+        c for c in existing
+        if c.get("name") not in managed_names and c.get("url") not in managed_urls
+    ]
     managed: list[dict[str, Any]] = []
     for sid, spec in rendered.sidecars.items():
         tok_name, auth_name = _sidecar_secret_names(sid)
@@ -243,12 +248,29 @@ def _sync_sidecar_assets(
     return changed_sidecars
 
 
-def _build_sidecar_defs(local: LocalConfig, rendered: RenderedPack, platform: str) -> dict[str, ServiceDef]:
+def _prepend_bin_to_path(bin_path: str, path_env: str, platform: str) -> str:
+    parent = str(Path(bin_path).parent)
+    if not parent or parent in (".", "/"):
+        return path_env
+    sep = ";" if platform == "windows" else ":"
+    parts = [p for p in path_env.split(sep) if p]
+    if parent not in parts:
+        parts.insert(0, parent)
+    return sep.join(parts)
+
+
+def _build_sidecar_defs(
+    local: LocalConfig,
+    rendered: RenderedPack,
+    platform: str,
+    notes: list[str] | None = None,
+) -> dict[str, ServiceDef]:
     tools_dir = local.agent_instance_home / "tools"
     secrets_dir = local.agent_instance_home / "secrets"
     bridge_bin = default_workiq_bridge_bin(platform)
-    node_bin = shutil.which("node") or ("node.exe" if platform == "windows" else "node")
-    base_env = {"HOME": str(Path.home()), "PATH": default_env_path(platform)}
+    node_bin = local.node_bin or shutil.which("node") or ("node.exe" if platform == "windows" else "node")
+    base_path = default_env_path(platform)
+    base_env = {"HOME": str(Path.home()), "PATH": base_path}
     defs: dict[str, ServiceDef] = {}
 
     if "reach_browser" in rendered.sidecars:
@@ -268,6 +290,11 @@ def _build_sidecar_defs(local: LocalConfig, rendered: RenderedPack, platform: st
             if tp.get("base_url") and tp.get("resource"):
                 env["TEAMPULSE_BASE_URL"] = str(tp["base_url"])
                 env["TEAMPULSE_RESOURCE"] = str(tp["resource"])
+            elif notes is not None:
+                notes.append(
+                    "team_pulse = true is set, but [integrations.team_pulse_config] is missing base_url or resource; "
+                    "Team Pulse tools remain disabled in reach_guard."
+                )
         defs["reach_browser"] = ServiceDef(
             name=f"agent-pack-{local.slug}-reach-guard",
             macos_label=f"io.constellation.{local.slug}-reach-guard",
@@ -282,12 +309,14 @@ def _build_sidecar_defs(local: LocalConfig, rendered: RenderedPack, platform: st
         spec = rendered.sidecars["ado"]
         ucfg = spec["user_config"]
         tok_name, _ = _sidecar_secret_names("ado")
+        ado_node = str(ucfg.get("node_bin") or node_bin)
+        ado_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(ado_node, base_path, platform)}
         args = [
             bridge_bin, "serve",
             "--host", "127.0.0.1",
             "--port", str(spec["port"]),
             "--token-file", str(secrets_dir / tok_name),
-            "--command", node_bin,
+            "--command", ado_node,
             "--arg", str(tools_dir / "node-mcp" / str(spec["entrypoint"])),
             "--arg", str(ucfg.get("org") or ""),
             "--arg", "--authentication", "--arg", "azcli",
@@ -304,7 +333,7 @@ def _build_sidecar_defs(local: LocalConfig, rendered: RenderedPack, platform: st
             macos_label=f"io.constellation.{local.slug}-ado-mcp-bridge",
             argv=args,
             workdir=tools_dir,
-            env=dict(base_env),
+            env=ado_env,
             log_dir=tools_dir,
             log_prefix="ado-mcp",
         )
@@ -313,13 +342,15 @@ def _build_sidecar_defs(local: LocalConfig, rendered: RenderedPack, platform: st
         spec = rendered.sidecars["azure_readonly"]
         ucfg = spec["user_config"]
         tok_name, _ = _sidecar_secret_names("azure_readonly")
+        az_node = str(ucfg.get("node_bin") or node_bin)
+        az_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(az_node, base_path, platform)}
         namespaces = list(ucfg.get("namespaces") or ["subscription", "group", "storage", "monitor", "resourcehealth"])
         args = [
             bridge_bin, "serve",
             "--host", "127.0.0.1",
             "--port", str(spec["port"]),
             "--token-file", str(secrets_dir / tok_name),
-            "--command", node_bin,
+            "--command", az_node,
             "--arg", str(tools_dir / "node-mcp" / str(spec["entrypoint"])),
             "--arg", "server", "--arg", "start",
             "--arg", "--mode", "--arg", "namespace",
@@ -332,7 +363,7 @@ def _build_sidecar_defs(local: LocalConfig, rendered: RenderedPack, platform: st
             macos_label=f"io.constellation.{local.slug}-azure-mcp-bridge",
             argv=args,
             workdir=tools_dir,
-            env=dict(base_env),
+            env=az_env,
             log_dir=tools_dir,
             log_prefix="azure-mcp",
         )
@@ -402,7 +433,7 @@ def apply_instance(
     effective_manage = manage_launchd if manage_services is None else manage_services
     target_service_dir = service_dir or launch_agents_dir or default_service_dir(plat)
     cli_bin = agent_pack_bin or shutil.which("agent-pack") or str(Path(sys.executable).parent / "agent-pack")
-    sidecar_defs = _build_sidecar_defs(local, rendered, plat)
+    sidecar_defs = _build_sidecar_defs(local, rendered, plat, notes=result.notes)
     sync_def = _build_sync_def(local, cli_bin, plat, config_root=config_root)
 
     reconcile_services(
