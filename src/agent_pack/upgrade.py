@@ -1,0 +1,453 @@
+"""Version checks and safe binary-only upgrades for Constellation runtime components.
+
+Covers Vigil, `agent-runtime`, `workiq-mcp-bridge`, and Slack Connector without
+touching user personalization (`local.toml`, `local-instructions.md`, `vigil.toml`,
+`state.sqlite3`, `secrets/`, `adapter.json`, or Slack tokens).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform as py_platform
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+from typing import Any, Callable
+
+from .pack import LocalConfig, config_dir_for, load_local_config
+from .platform import default_workiq_bridge_bin, detect_platform
+
+VIGIL_REPO = "bkrabach/amplifier-constellation-vigil"
+WORKIQ_BRIDGE_REPO = "bkrabach/workiq-mcp-bridge"
+SLACK_REPO = "microsoft/amplifier-acp-slack"
+ALL_COMPONENTS = ("vigil", "agent-runtime", "workiq-mcp-bridge", "slack-connector")
+
+
+@dataclass
+class ComponentVersion:
+    name: str
+    installed: str | None
+    latest: str | None
+    status: str  # "up_to_date" | "outdated" | "missing" | "unknown"
+    installed_path: str = ""
+    detail: str = ""
+    installed_sha: str | None = None
+    latest_sha: str | None = None
+
+
+@dataclass
+class UpgradeStepResult:
+    component: str
+    action: str  # "upgraded" | "up_to_date" | "planned" | "skipped" | "failed"
+    before: str | None
+    after: str | None
+    detail: str
+
+
+@dataclass
+class UpgradeReport:
+    slug: str
+    dry_run: bool
+    steps: list[UpgradeStepResult] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return all(s.action != "failed" for s in self.steps)
+
+
+def parse_semver(raw: str | None) -> tuple[int, ...] | None:
+    if not raw:
+        return None
+    m = re.search(r"v?(\d+(?:\.\d+)+)", raw)
+    return tuple(int(p) for p in m.group(1).split(".")) if m else None
+
+
+def is_outdated(
+    installed: str | None,
+    latest: str | None,
+    installed_sha: str | None = None,
+    latest_sha: str | None = None,
+) -> bool | None:
+    if not installed or not latest:
+        return None
+    v_inst, v_lat = parse_semver(installed), parse_semver(latest)
+    if v_inst is not None and v_lat is not None:
+        if v_inst != v_lat:
+            return v_inst < v_lat
+    if installed_sha and latest_sha:
+        return not (latest_sha.startswith(installed_sha) or installed_sha.startswith(latest_sha))
+    return False if (v_inst is not None and v_lat is not None) else (installed.strip() != latest.strip())
+
+
+def _github_headers() -> dict[str, str]:
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "constellation-agent-pack"}
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _http_get_text(url: str, timeout_s: float) -> str:
+    req = urllib.request.Request(url, headers=_github_headers(), method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _http_get_bytes(url: str, timeout_s: float) -> bytes:
+    req = urllib.request.Request(url, headers=_github_headers(), method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return resp.read()
+
+
+def _venv_python(venv_dir: Path) -> Path:
+    return venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+
+
+def _dist_version_and_sha(python_bin: Path, dist_name: str, timeout_s: float) -> tuple[str | None, str | None]:
+    if not python_bin.is_file():
+        return None, None
+    code = (
+        f"import importlib.metadata as m, json\nd = m.distribution({dist_name!r})\n"
+        "du = d.read_text('direct_url.json')\n"
+        "sha = ((json.loads(du).get('vcs_info') or {}).get('commit_id') or '')[:7] if du else None\n"
+        "print(json.dumps({'version': d.version, 'sha': sha or None}))\n"
+    )
+    try:
+        proc = subprocess.run([str(python_bin), "-c", code], capture_output=True, text=True, timeout=timeout_s)
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout.strip())
+            return data.get("version"), data.get("sha")
+    except Exception:
+        pass
+    return None, None
+
+
+def _vigil_pinned_runtime_version(vigil_venv_py: Path, timeout_s: float) -> str | None:
+    if not vigil_venv_py.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [str(vigil_venv_py), "-c", "import vigil.engine as e; print(getattr(e, 'DEFAULT_VERSION', ''))"],
+            capture_output=True, text=True, timeout=timeout_s,
+        )
+        return proc.stdout.strip() or None if proc.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _binary_version(exe: Path, timeout_s: float) -> str | None:
+    if not exe.is_file():
+        return None
+    try:
+        proc = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=timeout_s)
+        out = (proc.stdout or proc.stderr).strip()
+        m = re.search(r"(\d+(?:\.\d+)+)", out)
+        return m.group(1) if m else (out or None)
+    except Exception:
+        return None
+
+
+def _discover_workiq_bridge_exe(local: LocalConfig, platform: str) -> Path | None:
+    for candidate in (shutil.which("workiq-mcp-bridge"), default_workiq_bridge_bin(platform)):
+        if candidate and Path(candidate).is_file():
+            return Path(candidate)
+    if platform == "macos":
+        launch_dir = Path.home() / "Library" / "LaunchAgents"
+        for label in (f"io.constellation.{local.slug}-workiq-mcp-bridge.plist", "io.constellation.workiq-mcp-bridge.plist"):
+            pl = launch_dir / label
+            if pl.is_file():
+                try:
+                    argv = plistlib.loads(pl.read_bytes()).get("ProgramArguments") or []
+                    if argv and Path(argv[0]).is_file():
+                        return Path(argv[0])
+                except Exception:
+                    pass
+    return None
+
+
+def _fetch_repo_version_and_sha(repo: str, timeout_s: float, fetcher: Callable[[str, float], str]) -> tuple[str | None, str | None]:
+    ver, sha = None, None
+    try:
+        m = re.search(r'^\s*version\s*=\s*"([^"]+)"', fetcher(f"https://raw.githubusercontent.com/{repo}/main/pyproject.toml", timeout_s), re.MULTILINE)
+        ver = m.group(1) if m else None
+    except Exception:
+        pass
+    try:
+        raw_sha = json.loads(fetcher(f"https://api.github.com/repos/{repo}/commits/main", timeout_s)).get("sha")
+        sha = raw_sha[:7] if isinstance(raw_sha, str) and len(raw_sha) >= 7 else None
+    except Exception:
+        pass
+    return ver, sha
+
+
+def _fetch_vigil_upstream_runtime_version(timeout_s: float, fetcher: Callable[[str, float], str]) -> str | None:
+    try:
+        m = re.search(r'DEFAULT_VERSION\s*=\s*"([^"]+)"', fetcher(f"https://raw.githubusercontent.com/{VIGIL_REPO}/main/src/vigil/engine.py", timeout_s))
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+def _fetch_latest_release(repo: str, timeout_s: float, fetcher: Callable[[str, float], str]) -> dict[str, Any] | None:
+    try:
+        return json.loads(fetcher(f"https://api.github.com/repos/{repo}/releases/latest", timeout_s))
+    except Exception:
+        return None
+
+
+def _status_from_compare(installed: str | None, latest: str | None, inst_sha: str | None, lat_sha: str | None) -> str:
+    if not installed:
+        return "missing"
+    cmp = is_outdated(installed, latest, inst_sha, lat_sha)
+    return "unknown" if cmp is None else ("outdated" if cmp else "up_to_date")
+
+
+def _fmt_ver_detail(inst: str | None, lat: str | None, inst_sha: str | None, lat_sha: str | None, status: str) -> str:
+    if not inst:
+        return f"not installed (latest: {lat or 'unknown'})"
+    inst_s = f"{inst} ({inst_sha})" if inst_sha else inst
+    lat_s = f"{lat} ({lat_sha})" if lat_sha else (lat or "unknown")
+    if status == "up_to_date":
+        return f"{inst_s} (up to date)"
+    if status == "outdated":
+        return f"{inst_s} -> {lat_s} available"
+    return f"{inst_s} (latest: {lat_s})"
+
+
+def check_component_versions(
+    local: LocalConfig,
+    *,
+    check_remote: bool = True,
+    timeout_s: float = 8.0,
+    fetcher: Callable[[str, float], str] = _http_get_text,
+) -> list[ComponentVersion]:
+    plat = detect_platform()
+    results: list[ComponentVersion] = []
+
+    vigil_py = _venv_python(local.vigil_home / "venv")
+    v_inst, v_sha = _dist_version_and_sha(vigil_py, "amplifier-constellation-vigil", timeout_s)
+    v_lat, v_lat_sha = _fetch_repo_version_and_sha(VIGIL_REPO, timeout_s, fetcher) if check_remote else (None, None)
+    v_status = _status_from_compare(v_inst, v_lat, v_sha, v_lat_sha)
+    results.append(ComponentVersion("vigil", v_inst, v_lat, v_status, str(local.vigil_home / "venv"), _fmt_ver_detail(v_inst, v_lat, v_sha, v_lat_sha, v_status), v_sha, v_lat_sha))
+
+    rt_bin = local.vigil_home / "engine" / "bin" / ("agent-runtime.exe" if plat == "windows" else "agent-runtime")
+    rt_inst = _binary_version(rt_bin, timeout_s)
+    rt_lat = (_fetch_vigil_upstream_runtime_version(timeout_s, fetcher) if check_remote else None) or _vigil_pinned_runtime_version(vigil_py, timeout_s)
+    rt_status = _status_from_compare(rt_inst, rt_lat, None, None)
+    results.append(ComponentVersion("agent-runtime", rt_inst, rt_lat, rt_status, str(rt_bin), _fmt_ver_detail(rt_inst, rt_lat, None, None, rt_status)))
+
+    if local.integration_enabled("workiq"):
+        wb_exe = _discover_workiq_bridge_exe(local, plat)
+        wb_py = _venv_python(wb_exe.parent.parent) if wb_exe else Path("")
+        wb_inst, wb_sha = _dist_version_and_sha(wb_py, "workiq-mcp-bridge", timeout_s) if wb_exe else (None, None)
+        wb_lat, wb_lat_sha = _fetch_repo_version_and_sha(WORKIQ_BRIDGE_REPO, timeout_s, fetcher) if check_remote else (None, None)
+        wb_status = _status_from_compare(wb_inst, wb_lat, wb_sha, wb_lat_sha)
+        results.append(ComponentVersion("workiq-mcp-bridge", wb_inst, wb_lat, wb_status, str(wb_exe) if wb_exe else "", _fmt_ver_detail(wb_inst, wb_lat, wb_sha, wb_lat_sha, wb_status), wb_sha, wb_lat_sha))
+
+    if local.slack_home and local.slack_home.is_dir():
+        sc_bin = local.slack_home / "bin" / ("acp-slack-adapter.exe" if plat == "windows" else "acp-slack-adapter")
+        sc_inst = _binary_version(sc_bin, timeout_s)
+        rel = _fetch_latest_release(SLACK_REPO, timeout_s, fetcher) if check_remote else None
+        sc_lat = str(rel.get("tag_name") or "").lstrip("v") or None if rel else None
+        sc_status = _status_from_compare(sc_inst, sc_lat, None, None)
+        results.append(ComponentVersion("slack-connector", sc_inst, sc_lat, sc_status, str(sc_bin), _fmt_ver_detail(sc_inst, sc_lat, None, None, sc_status)))
+
+    return results
+
+
+def _pip_install_git(python_bin: Path, repo_url: str, pkg_name: str, timeout_s: float) -> None:
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        proc = subprocess.run([uv_bin, "pip", "install", "--python", str(python_bin), "--reinstall-package", pkg_name, f"git+{repo_url}"], capture_output=True, text=True, timeout=timeout_s)
+        if proc.returncode == 0:
+            return
+    proc = subprocess.run([str(python_bin), "-m", "pip", "install", "--upgrade", "--force-reinstall", "--no-deps", f"git+{repo_url}"], capture_output=True, text=True, timeout=timeout_s)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip()[-300:] or f"install failed for {pkg_name}")
+
+
+def _restart_service(platform: str, macos_labels: tuple[str, ...], linux_unit: str) -> None:
+    if platform == "macos":
+        uid = os.getuid()
+        launch_dir = Path.home() / "Library" / "LaunchAgents"
+        for label in macos_labels:
+            if (launch_dir / f"{label}.plist").is_file():
+                subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"], check=False, capture_output=True)
+                return
+    elif platform == "linux":
+        subprocess.run(["systemctl", "--user", "restart", linux_unit], check=False, capture_output=True)
+
+
+def _extract_member_bytes(archive_bytes: bytes, *, is_zip: bool, binary_name: str) -> bytes:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / ("release.zip" if is_zip else "release.tar.gz")
+        tmp.write_bytes(archive_bytes)
+        if is_zip:
+            with zipfile.ZipFile(tmp) as zf:
+                for member in zf.namelist():
+                    if Path(member).name == binary_name:
+                        return zf.read(member)
+        else:
+            with tarfile.open(tmp, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if member.isfile() and Path(member.name).name == binary_name:
+                        f = tf.extractfile(member)
+                        if f is not None:
+                            return f.read()
+    raise ValueError(f"Archive did not contain {binary_name}")
+
+
+def upgrade_slack_binary_from_archive(
+    slack_home: Path,
+    archive_bytes: bytes,
+    expected_sha256: str,
+    *,
+    is_zip: bool,
+    binary_name: str,
+) -> Path:
+    """Verify SHA-256 and replace ONLY `<slack_home>/bin/<binary_name>` (backing up `.prev`)."""
+    actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
+    clean_expected = expected_sha256.strip().split()[0].lower()
+    if actual_sha != clean_expected:
+        raise ValueError(f"SHA-256 mismatch for Slack Connector archive: expected {clean_expected}, got {actual_sha}")
+
+    raw_bin = _extract_member_bytes(archive_bytes, is_zip=is_zip, binary_name=binary_name)
+    bin_dir = slack_home / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    dst, prev, staged = bin_dir / binary_name, bin_dir / f"{binary_name}.prev", bin_dir / f".{binary_name}.new"
+    staged.write_bytes(raw_bin)
+    if os.name == "posix":
+        os.chmod(staged, 0o755)
+    if dst.is_file():
+        shutil.copy2(dst, prev)
+    os.replace(staged, dst)
+    return dst
+
+
+def _slack_asset_suffix(platform: str) -> tuple[str, str]:
+    arch = "aarch64" if py_platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+    if platform == "macos":
+        return f"{arch}-apple-darwin", ".zip"
+    if platform == "windows":
+        return f"{arch}-pc-windows-msvc", ".zip"
+    return f"{arch}-unknown-linux-gnu", ".tar.gz"
+
+
+def _upgrade_vigil(local: LocalConfig, v: ComponentVersion, plat: str, timeout_s: float) -> UpgradeStepResult:
+    vigil_py = _venv_python(local.vigil_home / "venv")
+    _pip_install_git(vigil_py, f"https://github.com/{VIGIL_REPO}.git", "amplifier-constellation-vigil", timeout_s)
+    _restart_service(plat, (f"io.vigil.{local.slug}",), f"vigil-{local.slug}.service")
+    after, sha = _dist_version_and_sha(vigil_py, "amplifier-constellation-vigil", 10.0)
+    return UpgradeStepResult("vigil", "upgraded", v.installed, f"{after} ({sha})" if sha else after, "Reinstalled Vigil in venv and restarted service; vigil.toml/state/secrets untouched.")
+
+
+def _upgrade_runtime(local: LocalConfig, v: ComponentVersion, plat: str, timeout_s: float) -> UpgradeStepResult:
+    vigil_bin = local.vigil_home / "venv" / ("Scripts/vigil.exe" if plat == "windows" else "bin/vigil")
+    proc = subprocess.run([str(vigil_bin), "--home", str(local.vigil_home), "engine", "install"], capture_output=True, text=True, timeout=timeout_s)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip()[-300:] or "vigil engine install failed")
+    _restart_service(plat, (f"io.vigil.{local.slug}",), f"vigil-{local.slug}.service")
+    rt_bin = local.vigil_home / "engine" / "bin" / ("agent-runtime.exe" if plat == "windows" else "agent-runtime")
+    return UpgradeStepResult("agent-runtime", "upgraded", v.installed, _binary_version(rt_bin, 10.0), "Installed pinned agent-runtime binary and restarted Vigil; engine config/keys untouched.")
+
+
+def _upgrade_workiq_bridge(local: LocalConfig, v: ComponentVersion, plat: str, timeout_s: float) -> UpgradeStepResult:
+    wb_exe = _discover_workiq_bridge_exe(local, plat)
+    if wb_exe and _venv_python(wb_exe.parent.parent).is_file():
+        wb_py = _venv_python(wb_exe.parent.parent)
+        _pip_install_git(wb_py, f"https://github.com/{WORKIQ_BRIDGE_REPO}.git", "workiq-mcp-bridge", timeout_s)
+        after, sha = _dist_version_and_sha(wb_py, "workiq-mcp-bridge", 10.0)
+    else:
+        uv_bin = shutil.which("uv")
+        if not uv_bin:
+            raise RuntimeError("uv not found and no existing workiq-mcp-bridge venv discovered")
+        proc = subprocess.run([uv_bin, "tool", "install", "--upgrade", "--reinstall", f"git+https://github.com/{WORKIQ_BRIDGE_REPO}"], capture_output=True, text=True, timeout=timeout_s)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout).strip()[-300:] or "uv tool install failed")
+        after, sha = v.latest, v.latest_sha
+    _restart_service(plat, (f"io.constellation.{local.slug}-workiq-mcp-bridge", "io.constellation.workiq-mcp-bridge"), f"agent-pack-{local.slug}-workiq-mcp.service")
+    return UpgradeStepResult("workiq-mcp-bridge", "upgraded", v.installed, f"{after} ({sha})" if sha else after, "Upgraded workiq-mcp-bridge and restarted service; auth tokens untouched.")
+
+
+def _upgrade_slack_connector(
+    local: LocalConfig,
+    v: ComponentVersion,
+    plat: str,
+    timeout_s: float,
+    fetcher: Callable[[str, float], str],
+    bytes_fetcher: Callable[[str, float], bytes],
+) -> UpgradeStepResult:
+    if not local.slack_home:
+        raise RuntimeError("slack_home is not configured")
+    rel = _fetch_latest_release(SLACK_REPO, timeout_s, fetcher)
+    if not rel:
+        raise RuntimeError(f"Could not fetch latest release metadata from {SLACK_REPO}")
+    triple, ext = _slack_asset_suffix(plat)
+    assets = rel.get("assets") or []
+    arch_a = next((a for a in assets if str(a.get("name", "")).endswith(f"{triple}{ext}")), None)
+    sha_a = next((a for a in assets if str(a.get("name", "")).endswith(f"{triple}{ext}.sha256")), None)
+    if not arch_a or not sha_a:
+        raise RuntimeError(f"Release {rel.get('tag_name')} missing asset or .sha256 for {triple}{ext}")
+    bin_name = "acp-slack-adapter.exe" if plat == "windows" else "acp-slack-adapter"
+    dst = upgrade_slack_binary_from_archive(local.slack_home, bytes_fetcher(str(arch_a["browser_download_url"]), timeout_s), fetcher(str(sha_a["browser_download_url"]), timeout_s), is_zip=(ext == ".zip"), binary_name=bin_name)
+    _restart_service(plat, (f"com.amplifier.acp-slack-adapter.{local.slug}",), f"acp-slack-adapter-{local.slug}.service")
+    return UpgradeStepResult("slack-connector", "upgraded", v.installed, _binary_version(dst, timeout_s) or str(rel.get("tag_name", "")).lstrip("v"), "Verified SHA-256, backed up .prev, replaced binary only; adapter.json/secrets/state untouched.")
+
+
+def _upgrade_one(
+    local: LocalConfig,
+    v: ComponentVersion,
+    plat: str,
+    timeout_s: float,
+    fetcher: Callable[[str, float], str],
+    bytes_fetcher: Callable[[str, float], bytes],
+) -> UpgradeStepResult:
+    if v.name == "vigil":
+        return _upgrade_vigil(local, v, plat, timeout_s)
+    if v.name == "agent-runtime":
+        return _upgrade_runtime(local, v, plat, timeout_s)
+    if v.name == "workiq-mcp-bridge":
+        return _upgrade_workiq_bridge(local, v, plat, timeout_s)
+    return _upgrade_slack_connector(local, v, plat, timeout_s, fetcher, bytes_fetcher)
+
+
+def upgrade_instance(
+    slug: str,
+    *,
+    components: tuple[str, ...] | list[str] | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+    config_root: Path | None = None,
+    timeout_s: float = 90.0,
+    fetcher: Callable[[str, float], str] = _http_get_text,
+    bytes_fetcher: Callable[[str, float], bytes] = _http_get_bytes,
+) -> UpgradeReport:
+    local = load_local_config(config_dir_for(slug, config_root) / "local.toml")
+    plat = detect_platform()
+    selected = set(components) if components else set(ALL_COMPONENTS)
+    versions = check_component_versions(local, check_remote=True, timeout_s=min(timeout_s, 15.0), fetcher=fetcher)
+    report = UpgradeReport(slug=local.slug, dry_run=dry_run)
+    for v in versions:
+        if v.name not in selected:
+            continue
+        if v.status == "up_to_date" and not force:
+            report.steps.append(UpgradeStepResult(v.name, "up_to_date", v.installed, v.installed, v.detail))
+        elif v.status == "missing" and v.name != "workiq-mcp-bridge":
+            report.steps.append(UpgradeStepResult(v.name, "skipped", None, None, f"Not installed at {v.installed_path}"))
+        elif dry_run:
+            report.steps.append(UpgradeStepResult(v.name, "planned", v.installed, v.latest, f"Would upgrade {v.detail}"))
+        else:
+            try:
+                report.steps.append(_upgrade_one(local, v, plat, timeout_s, fetcher, bytes_fetcher))
+            except Exception as exc:
+                report.steps.append(UpgradeStepResult(v.name, "failed", v.installed, None, str(exc)))
+    return report

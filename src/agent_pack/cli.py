@@ -21,6 +21,7 @@ from .platform import (
     is_wsl,
 )
 from .sync import sync_instance
+from .upgrade import ALL_COMPONENTS, upgrade_instance
 from .verify import verify_instance
 
 
@@ -309,10 +310,11 @@ def status(slug: str, config_root: Path) -> None:
 @click.option("--instance", "slug", required=True, help="Instance slug under agent-pack config dir.")
 @click.option("--config-root", type=click.Path(path_type=Path), default=DEFAULT_CONFIG_ROOT, show_default=True)
 @click.option("--timeout", default=10.0, type=float, show_default=True, help="Per-check timeout in seconds.")
+@click.option("--no-versions", is_flag=True, help="Skip upstream component version checks.")
 @click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON report.")
-def verify(slug: str, config_root: Path, timeout: float, as_json: bool) -> None:
-    """Pre-flight verification of Vigil daemon, `vigil acp` handshake, MCP sidecars, and Slack."""
-    report = verify_instance(slug, config_root=config_root, timeout_s=timeout)
+def verify(slug: str, config_root: Path, timeout: float, no_versions: bool, as_json: bool) -> None:
+    """Pre-flight verification of Vigil daemon, `vigil acp` handshake, MCP sidecars, Slack, and component versions."""
+    report = verify_instance(slug, config_root=config_root, timeout_s=timeout, check_versions=not no_versions)
     if as_json:
         click.echo(json.dumps({
             "slug": report.slug,
@@ -325,8 +327,23 @@ def verify(slug: str, config_root: Path, timeout: float, as_json: bool) -> None:
     else:
         for c in report.checks:
             tag = "OK" if c.ok else ("WARN" if c.optional else "FAIL")
-            click.echo(f"  [{tag:4s}] {c.name:20s} {c.detail}")
+            click.echo(f"  [{tag:4s}] {c.name:26s} {c.detail}")
             if not c.ok and c.remedy:
                 click.echo(f"         fix: {c.remedy}")
+    if not report.ok:
+        raise click.exceptions.Exit(1)
+
+
+@main.command()
+@click.option("--instance", "slug", required=True, help="Instance slug under agent-pack config dir.")
+@click.option("--only", "only", multiple=True, type=click.Choice(ALL_COMPONENTS), help="Upgrade only specific component(s); repeatable.")
+@click.option("--dry-run", is_flag=True, help="Show planned upgrades without modifying binaries or restarting services.")
+@click.option("--force", is_flag=True, help="Reinstall even if installed version matches latest.")
+@click.option("--config-root", type=click.Path(path_type=Path), default=DEFAULT_CONFIG_ROOT, show_default=True)
+def upgrade(slug: str, only: tuple[str, ...], dry_run: bool, force: bool, config_root: Path) -> None:
+    """Upgrade Vigil, agent-runtime, workiq-mcp-bridge, and Slack Connector without touching personalization."""
+    report = upgrade_instance(slug, components=only or None, dry_run=dry_run, force=force, config_root=config_root)
+    for s in report.steps:
+        click.echo(f"  [{s.action.upper():10s}] {s.component:18s} {s.detail}")
     if not report.ok:
         raise click.exceptions.Exit(1)

@@ -16,6 +16,7 @@ import urllib.request
 from typing import Any
 
 from .pack import LocalConfig, config_dir_for, load_local_config, load_pack, render_pack
+from .upgrade import check_component_versions
 
 
 @dataclass
@@ -267,6 +268,7 @@ def verify_instance(
     timeout_s: float = 10.0,
     check_acp: bool = True,
     check_mcp: bool = True,
+    check_versions: bool = True,
 ) -> VerifyReport:
     cfg_dir = config_dir_for(slug, config_root)
     local = load_local_config(cfg_dir / "local.toml")
@@ -303,5 +305,22 @@ def verify_instance(
     slack_res = _check_slack_connector(local, timeout_s)
     if slack_res is not None:
         report.checks.append(slack_res)
+
+    if check_versions:
+        for cv in check_component_versions(local, check_remote=True, timeout_s=min(timeout_s, 8.0)):
+            remedy = (
+                f"Run `agent-pack upgrade --instance {local.slug} --only {cv.name}` (preserves all personalization)."
+                if cv.status == "outdated"
+                else ""
+            )
+            report.checks.append(
+                CheckResult(
+                    name=f"version:{cv.name}",
+                    ok=(cv.status != "outdated"),
+                    optional=True,
+                    detail=cv.detail,
+                    remedy=remedy,
+                )
+            )
 
     return report
