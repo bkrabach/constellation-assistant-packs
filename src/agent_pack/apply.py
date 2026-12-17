@@ -220,6 +220,30 @@ def _sync_sidecar_assets(
             result.changed_files.append(str(dst))
             changed_sidecars.add("reach_browser")
 
+    if "workiq" in rendered.sidecars and bool(rendered.sidecars["workiq"]["user_config"].get("manage_service")):
+        spec = rendered.sidecars["workiq"]
+        pkg_src = Path(spec["_pack_dir"]) / "sidecars" / "workiq" / "package.json"
+        if pkg_src.is_file():
+            wiq_dir = tools_dir / "workiq-mcp"
+            wiq_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            pkg_dst = wiq_dir / "package.json"
+            pkg_changed = _private_write_bytes(pkg_dst, pkg_src.read_bytes(), 0o600)
+            if pkg_changed:
+                result.changed_files.append(str(pkg_dst))
+                changed_sidecars.add("workiq")
+            if run_npm and (pkg_changed or not (wiq_dir / "node_modules").is_dir()):
+                npm_bin = shutil.which("npm")
+                if npm_bin:
+                    subprocess.run(
+                        [npm_bin, "--prefix", str(wiq_dir), "install", "--no-audit", "--no-fund"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    changed_sidecars.add("workiq")
+                else:
+                    result.notes.append("npm not found on PATH; skipped workiq-mcp install")
+
     node_sids = [sid for sid in ("ado", "azure_readonly") if sid in rendered.sidecars]
     if node_sids:
         pack_dir = Path(rendered.sidecars[node_sids[0]]["_pack_dir"])
@@ -272,6 +296,41 @@ def _build_sidecar_defs(
     base_path = default_env_path(platform)
     base_env = {"HOME": str(Path.home()), "PATH": base_path}
     defs: dict[str, ServiceDef] = {}
+
+    if "workiq" in rendered.sidecars and bool(rendered.sidecars["workiq"]["user_config"].get("manage_service")):
+        spec = rendered.sidecars["workiq"]
+        ucfg = spec["user_config"]
+        tok_name, auth_name = _sidecar_secret_names("workiq")
+        _ensure_bearer_secrets(secrets_dir, tok_name, auth_name)
+        # Keep Vigil's workiq-bridge-auth secret in sync when managing the bridge so monitors work out of the box.
+        vigil_secrets = local.vigil_home / "secrets"
+        if vigil_secrets.is_dir():
+            auth_bytes = (secrets_dir / auth_name).read_bytes()
+            _private_write_bytes(vigil_secrets / auth_name, auth_bytes, 0o600)
+        wiq_node = str(ucfg.get("node_bin") or node_bin)
+        wiq_js = str(ucfg.get("workiq_js") or (tools_dir / "workiq-mcp" / str(spec.get("entrypoint") or "node_modules/@microsoft/workiq/bin/workiq.js")))
+        wiq_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(wiq_node, base_path, platform)}
+        args = [
+            bridge_bin, "serve",
+            "--host", "127.0.0.1",
+            "--port", str(spec["port"]),
+            "--token-file", str(secrets_dir / tok_name),
+            "--command", wiq_node,
+            "--arg", wiq_js,
+            "--arg", "mcp",
+        ]
+        if local.owner_email:
+            args.extend(["--arg", "--account", "--arg", local.owner_email])
+        args.extend(["--arg", "--log-level", "--arg", "None"])
+        defs["workiq"] = ServiceDef(
+            name=f"agent-pack-{local.slug}-workiq-mcp",
+            macos_label=f"io.constellation.{local.slug}-workiq-mcp-bridge",
+            argv=args,
+            workdir=tools_dir,
+            env=wiq_env,
+            log_dir=tools_dir,
+            log_prefix="workiq-mcp",
+        )
 
     if "reach_browser" in rendered.sidecars:
         spec = rendered.sidecars["reach_browser"]

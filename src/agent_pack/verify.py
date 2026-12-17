@@ -1,0 +1,307 @@
+"""Pre-flight verification for a local Amplifier Constellation assistant installation.
+
+Checks config files, Vigil daemon status, live `vigil acp` initialize handshake,
+enabled loopback MCP sidecars, and (when configured) Slack Connector status so
+broken backends are caught BEFORE opening Slack Connector setup.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from typing import Any
+
+from .pack import LocalConfig, config_dir_for, load_local_config, load_pack, render_pack
+
+
+@dataclass
+class CheckResult:
+    name: str
+    ok: bool
+    detail: str
+    remedy: str = ""
+    optional: bool = False
+
+
+@dataclass
+class VerifyReport:
+    slug: str
+    checks: list[CheckResult] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return all(c.ok or c.optional for c in self.checks)
+
+
+def _vigil_executable(vigil_home: Path) -> Path:
+    if sys.platform == "win32":
+        return vigil_home / "venv" / "Scripts" / "vigil.exe"
+    return vigil_home / "venv" / "bin" / "vigil"
+
+
+def _check_config_files(local: LocalConfig) -> CheckResult:
+    missing: list[str] = []
+    for p in (local.agent_instance_home / "config.json", local.vigil_home / "vigil.toml"):
+        if not p.is_file():
+            missing.append(str(p))
+    if missing:
+        return CheckResult(
+            name="config_files",
+            ok=False,
+            detail=f"Missing required files: {', '.join(missing)}",
+            remedy="Install Vigil / AgentInstance first, then run `agent-pack apply --instance " + local.slug + "`.",
+        )
+    try:
+        doc = json.loads((local.agent_instance_home / "config.json").read_text(encoding="utf-8"))
+        conns = len((doc.get("config") or {}).get("tool_connections") or [])
+    except Exception as exc:
+        return CheckResult(name="config_files", ok=False, detail=f"Invalid config.json: {exc}")
+    return CheckResult(name="config_files", ok=True, detail=f"config.json ({conns} tool connections) + vigil.toml present")
+
+
+def _check_vigil_status(local: LocalConfig, vigil_bin: Path, timeout_s: float) -> CheckResult:
+    if not vigil_bin.is_file():
+        return CheckResult(
+            name="vigil_daemon",
+            ok=False,
+            detail=f"Vigil executable not found at {vigil_bin}",
+            remedy="Install Vigil (install.sh on macOS/Linux, install.ps1 on Windows) and start the daemon.",
+        )
+    try:
+        proc = subprocess.run(
+            [str(vigil_bin), "--home", str(local.vigil_home), "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except Exception as exc:
+        return CheckResult(name="vigil_daemon", ok=False, detail=f"Failed invoking vigil status: {exc}")
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["daemon not responding"]
+        return CheckResult(
+            name="vigil_daemon",
+            ok=False,
+            detail=msg[0],
+            remedy=f"Start the Vigil daemon for {local.slug} before connecting Slack.",
+        )
+    try:
+        data = json.loads(proc.stdout)
+        agent = data.get("agent") or local.instance_name
+        ver = data.get("version") or (data.get("self") or {}).get("vigil_version") or "?"
+        return CheckResult(name="vigil_daemon", ok=True, detail=f"{agent} alive (vigil v{ver})")
+    except Exception:
+        return CheckResult(name="vigil_daemon", ok=True, detail="Vigil daemon responded")
+
+
+def _check_vigil_acp(local: LocalConfig, vigil_bin: Path, timeout_s: float) -> CheckResult:
+    if not vigil_bin.is_file():
+        return CheckResult(
+            name="vigil_acp",
+            ok=False,
+            detail=f"Vigil executable missing: {vigil_bin}",
+            remedy="Install Vigil first.",
+        )
+    proc = subprocess.Popen(
+        [str(vigil_bin), "--home", str(local.vigil_home), "acp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        req = (
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": 1, "clientCapabilities": {}},
+            }) + "\n"
+        ).encode("utf-8")
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(req)
+        proc.stdin.flush()
+        # Keep stdin open until we receive the initialize response (closing stdin early tears down the child runtime).
+        import threading
+
+        lines: list[str] = []
+
+        def _read_resp() -> None:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                text = raw.decode("utf-8", errors="replace").strip()
+                if text.startswith("{"):
+                    lines.append(text)
+                    break
+
+        t = threading.Thread(target=_read_resp, daemon=True)
+        t.start()
+        t.join(timeout=timeout_s)
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        if not lines:
+            proc.kill()
+            _, err = proc.communicate(timeout=3)
+            err_tail = err.decode("utf-8", errors="replace").strip()[-240:]
+            return CheckResult(
+                name="vigil_acp",
+                ok=False,
+                detail=f"No ACP initialize response within {timeout_s:.0f}s ({err_tail or 'empty stdout'})",
+                remedy="Check Vigil logs and ensure `vigil engine init` succeeded; Slack Connector will report 'needs attention' until `vigil acp` answers initialize.",
+            )
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        resp = json.loads(lines[0])
+        if "error" in resp:
+            err_obj = resp["error"]
+            detail = err_obj.get("data", {}).get("details") or err_obj.get("message") or str(err_obj)
+            return CheckResult(
+                name="vigil_acp",
+                ok=False,
+                detail=f"ACP initialize error: {detail}",
+                remedy="Check Vigil runtime / engine status (`vigil status`) before connecting Slack.",
+            )
+        result = resp.get("result") or {}
+        agent_info = result.get("agentInfo") or {}
+        mind_on = ((result.get("_meta") or {}).get("dev.vigil") or {}).get("mind") is True
+        if agent_info.get("name") == "vigil" and mind_on:
+            rt_name = (((result.get("_meta") or {}).get("dev.vigil") or {}).get("runtimeAgentInfo") or {}).get("name") or "runtime"
+            return CheckResult(name="vigil_acp", ok=True, detail=f"ACP initialize OK (vigil + mind + {rt_name})")
+        return CheckResult(
+            name="vigil_acp",
+            ok=False,
+            detail=f"Unexpected ACP initialize response (mind={mind_on}, agent={agent_info.get('name')})",
+            remedy="Verify the Vigil daemon is running (otherwise the shim falls back to raw runtime without mind).",
+        )
+    except Exception as exc:
+        proc.kill()
+        proc.wait()
+        return CheckResult(name="vigil_acp", ok=False, detail=f"ACP handshake failed: {exc}")
+
+
+def _probe_mcp_endpoint(name: str, url: str, auth_file: Path, optional: bool, timeout_s: float) -> CheckResult:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2025-06-18",
+    }
+    if auth_file.is_file():
+        headers["Authorization"] = auth_file.read_text(encoding="utf-8").strip()
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            body = raw
+            for line in raw.splitlines():
+                if line.startswith("data:"):
+                    body = line[5:].strip()
+                    break
+            data = json.loads(body)
+            tools = (data.get("result") or {}).get("tools") or []
+            return CheckResult(name=f"mcp:{name}", ok=True, detail=f"HTTP {resp.status} ({len(tools)} tools)", optional=optional)
+    except Exception as exc:
+        remedy = (
+            "Install `workiq-mcp-bridge` (`uv tool install git+https://github.com/bkrabach/workiq-mcp-bridge`) "
+            "and start the bridge service."
+            if name == "workiq"
+            else f"Verify the `{name}` sidecar service is running on {url}."
+        )
+        return CheckResult(name=f"mcp:{name}", ok=False, detail=f"{url} unreachable ({exc})", remedy=remedy, optional=optional)
+
+
+def _check_slack_connector(local: LocalConfig, timeout_s: float) -> CheckResult | None:
+    if not local.slack_home or not local.slack_home.is_dir():
+        return None
+    exe = local.slack_home / "bin" / ("acp-slack-adapter.exe" if sys.platform == "win32" else "acp-slack-adapter")
+    if not exe.is_file():
+        return CheckResult(
+            name="slack_connector",
+            ok=False,
+            optional=True,
+            detail=f"Slack Connector binary not found in {local.slack_home}",
+            remedy="Optional: install Slack Connector from https://github.com/microsoft/amplifier-acp-slack/releases.",
+        )
+    try:
+        proc = subprocess.run(
+            [str(exe), "--home", str(local.slack_home), "api", "GET", "status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if proc.returncode != 0:
+            return CheckResult(
+                name="slack_connector",
+                ok=False,
+                optional=True,
+                detail=(proc.stderr or proc.stdout).strip()[:200] or "status command failed",
+                remedy="Start Slack Connector and open its authenticated one-time setup link.",
+            )
+        doc: dict[str, Any] = json.loads(proc.stdout)
+        conn_state = ((doc.get("state") or {}).get("slack_connection") or {}).get("state") or "unknown"
+        rt_state = (doc.get("runtime") or {}).get("state") or "unknown"
+        healthy = rt_state == "running" and conn_state == "connected"
+        return CheckResult(
+            name="slack_connector",
+            ok=healthy,
+            optional=True,
+            detail=f"runtime={rt_state}, slack={conn_state}",
+            remedy="" if healthy else "Open the Slack Connector's authenticated setup URL to complete authorization.",
+        )
+    except Exception as exc:
+        return CheckResult(name="slack_connector", ok=False, optional=True, detail=f"Slack status check failed: {exc}")
+
+
+def verify_instance(
+    slug: str,
+    *,
+    config_root: Path | None = None,
+    timeout_s: float = 10.0,
+    check_acp: bool = True,
+    check_mcp: bool = True,
+) -> VerifyReport:
+    cfg_dir = config_dir_for(slug, config_root)
+    local = load_local_config(cfg_dir / "local.toml")
+    pack = load_pack(local.repo_path / local.pack)
+    rendered = render_pack(pack, local)
+    report = VerifyReport(slug=local.slug)
+
+    report.checks.append(_check_config_files(local))
+    vigil_bin = _vigil_executable(local.vigil_home)
+    report.checks.append(_check_vigil_status(local, vigil_bin, timeout_s))
+    if check_acp:
+        report.checks.append(_check_vigil_acp(local, vigil_bin, timeout_s))
+
+    if check_mcp:
+        secrets_dir = local.agent_instance_home / "secrets"
+        secret_map = {
+            "workiq": "workiq-bridge-auth",
+            "reach_browser": "reach-browser-auth",
+            "ado": "ado-mcp-auth",
+            "azure_readonly": "azure-mcp-auth",
+        }
+        for sid, spec in rendered.sidecars.items():
+            auth_name = secret_map.get(sid, f"{sid}-auth")
+            report.checks.append(
+                _probe_mcp_endpoint(
+                    str(spec["connection_name"]),
+                    str(spec["url"]),
+                    secrets_dir / auth_name,
+                    optional=bool(spec.get("optional", True)),
+                    timeout_s=timeout_s,
+                )
+            )
+
+    slack_res = _check_slack_connector(local, timeout_s)
+    if slack_res is not None:
+        report.checks.append(slack_res)
+
+    return report

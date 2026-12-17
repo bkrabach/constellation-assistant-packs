@@ -65,6 +65,8 @@ connection_name = "workiq"
 optional = false
 trust_readonly = true
 default_port = 47910
+package = "@microsoft/workiq"
+entrypoint = "node_modules/@microsoft/workiq/bin/workiq.js"
 
 [sidecars.reach_browser]
 connection_name = "reach-browser"

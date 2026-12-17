@@ -1,0 +1,7 @@
+{
+  "name": "microsoft-assistant-workiq-mcp",
+  "private": true,
+  "dependencies": {
+    "@microsoft/workiq": "^1.0.1"
+  }
+}

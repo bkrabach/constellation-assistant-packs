@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import click
 
@@ -20,6 +21,7 @@ from .platform import (
     is_wsl,
 )
 from .sync import sync_instance
+from .verify import verify_instance
 
 
 def _detect_timezone() -> str:
@@ -31,6 +33,12 @@ def _detect_timezone() -> str:
     except OSError:
         pass
     return "America/Los_Angeles"
+
+
+def _port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
 
 
 def _write_local_toml(path: Path, data: dict) -> None:
@@ -65,6 +73,13 @@ def _write_local_toml(path: Path, data: dict) -> None:
         f'github = {"true" if integ["github"] else "false"}',
         "",
     ]
+    if integ.get("workiq") and integ.get("workiq_manage_service"):
+        lines.extend([
+            "[integrations.workiq_config]",
+            "manage_service = true",
+            "port = 47910",
+            "",
+        ])
     if integ.get("ado") and integ.get("ado_org"):
         lines.extend([
             "[integrations.ado_config]",
@@ -106,6 +121,7 @@ def doctor() -> None:
         "gh": shutil.which("gh"),
         "node": shutil.which("node"),
         "npm": shutil.which("npm"),
+        "workiq-bridge": shutil.which("workiq-mcp-bridge"),
         "az": shutil.which("az"),
     }
     if plat == "macos":
@@ -213,6 +229,7 @@ def init(
         "owner": {"name": owner_name, "email": owner_email, "timezone": tz},
         "integrations": {
             "workiq": workiq_on,
+            "workiq_manage_service": bool(workiq_on and not _port_in_use(47910)),
             "reach_browser": reach_on,
             "reach_link_file": reach_link,
             "team_pulse": False,
@@ -286,3 +303,30 @@ def status(slug: str, config_root: Path) -> None:
     click.echo(f"Synced SHA:   {state.get('synced_sha', 'not synced yet')}")
     click.echo(f"Synced At:    {state.get('synced_at', '-')}")
     click.echo(f"Auto-sync:    every {local.sync_interval_seconds // 60} min")
+
+
+@main.command()
+@click.option("--instance", "slug", required=True, help="Instance slug under agent-pack config dir.")
+@click.option("--config-root", type=click.Path(path_type=Path), default=DEFAULT_CONFIG_ROOT, show_default=True)
+@click.option("--timeout", default=10.0, type=float, show_default=True, help="Per-check timeout in seconds.")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON report.")
+def verify(slug: str, config_root: Path, timeout: float, as_json: bool) -> None:
+    """Pre-flight verification of Vigil daemon, `vigil acp` handshake, MCP sidecars, and Slack."""
+    report = verify_instance(slug, config_root=config_root, timeout_s=timeout)
+    if as_json:
+        click.echo(json.dumps({
+            "slug": report.slug,
+            "ok": report.ok,
+            "checks": [
+                {"name": c.name, "ok": c.ok, "optional": c.optional, "detail": c.detail, "remedy": c.remedy}
+                for c in report.checks
+            ],
+        }, indent=2))
+    else:
+        for c in report.checks:
+            tag = "OK" if c.ok else ("WARN" if c.optional else "FAIL")
+            click.echo(f"  [{tag:4s}] {c.name:20s} {c.detail}")
+            if not c.ok and c.remedy:
+                click.echo(f"         fix: {c.remedy}")
+    if not report.ok:
+        raise click.exceptions.Exit(1)
