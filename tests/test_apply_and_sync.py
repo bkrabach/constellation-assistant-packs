@@ -122,12 +122,22 @@ class ApplyAndSyncTests(unittest.TestCase):
             self.assertIn('quiet_hours_start = "21:30"', vtoml)
             self.assertIn('id = "workiq-inbox"', vtoml)
 
-            # 30-minute auto-sync LaunchAgent written with 0600 and StartInterval=1800.
-            sync_plist = la_dir / "io.constellation.agent-pack-sync.nova.plist"
-            self.assertEqual(sync_plist.stat().st_mode & 0o777, 0o600)
-            parsed_sync = plistlib.loads(sync_plist.read_bytes())
-            self.assertEqual(parsed_sync["StartInterval"], 1800)
-            self.assertEqual(parsed_sync["RunAtLoad"], False)
+            # 30-minute auto-sync unit/plist written with private permissions.
+            from agent_pack.platform import detect_platform
+            plat = detect_platform()
+            if plat == "macos":
+                sync_plist = la_dir / "io.constellation.agent-pack-sync.nova.plist"
+                self.assertEqual(sync_plist.stat().st_mode & 0o777, 0o600)
+                parsed_sync = plistlib.loads(sync_plist.read_bytes())
+                self.assertEqual(parsed_sync["StartInterval"], 1800)
+                self.assertEqual(parsed_sync["RunAtLoad"], False)
+            elif plat == "linux":
+                sync_tmr = la_dir / "agent-pack-sync-nova.timer"
+                self.assertEqual(sync_tmr.stat().st_mode & 0o777, 0o600)
+                self.assertIn("OnUnitActiveSec=1800s", sync_tmr.read_text(encoding="utf-8"))
+            else:
+                sync_cmd = la_dir / "agent-pack-sync-nova.cmd"
+                self.assertTrue(sync_cmd.is_file())
 
             # 2. Second sync with unchanged commit is a clean no-op.
             s2 = sync_instance(
