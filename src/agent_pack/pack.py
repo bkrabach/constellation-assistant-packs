@@ -7,7 +7,9 @@ import re
 import tomllib
 from typing import Any
 
-DEFAULT_CONFIG_ROOT = Path.home() / ".config" / "agent-pack"
+from .platform import default_config_root
+
+DEFAULT_CONFIG_ROOT = default_config_root()
 DEFAULT_SYNC_INTERVAL_S = 1800  # 30 minutes
 _VAR_RE = re.compile(r"\$\{([a-zA-Z0-9_]+)\}")
 

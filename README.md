@@ -1,6 +1,8 @@
 # Constellation Assistant Packs
 
-Declarative agent compositions and automatic 30-minute sync for [Amplifier Constellation](https://github.com/microsoft/amplifier-constellation) assistants.
+Declarative agent compositions and automatic 30-minute sync for [Amplifier Constellation](https://github.com/microsoft/amplifier-constellation) assistants on **macOS, Linux / Ubuntu / WSL2, and Windows**.
+
+**End-user onboarding site:** https://bkrabach.github.io/constellation-assistant-packs-docs/ (point your AI agent at the page to have it set up your assistant and Slack connection for you).
 
 ## Structure
 
@@ -8,7 +10,7 @@ Declarative agent compositions and automatic 30-minute sync for [Amplifier Const
 - **`packs/microsoft/`** — Microsoft-employee composition extending `personal-assistant`: WorkIQ monitors (inbox, calendar, Teams), M365 & engineering guidance, guarded Amplifier Reach browser proxy (+ optional Team Pulse), and pinned Azure DevOps / Azure read-only MCP bridges.
 - **`src/agent_pack/`** — Reusable Python library + thin Click CLI (`agent-pack`) that renders layered instructions/configs and keeps installations automatically synced every 30 minutes without touching local preferences, secrets, or learned memory.
 
-## Quick Start (macOS)
+## Quick Start (macOS, Linux / WSL2, Windows)
 
 1. Authenticate with GitHub and clone this private repo:
    ```bash
@@ -16,11 +18,11 @@ Declarative agent compositions and automatic 30-minute sync for [Amplifier Const
    git clone https://github.com/bkrabach/constellation-assistant-packs ~/.local/share/constellation-packs
    uv tool install -e ~/.local/share/constellation-packs
    ```
-2. Check prerequisites (Agent Instance, Vigil, Slack Connector, Node, `az`, `gh`):
+2. Check prerequisites (platform scheduler, `git`, `gh`, `node`, `npm`, `az`):
    ```bash
    agent-pack doctor
    ```
-3. Initialize your personal assistant (prompts for your chosen assistant name, email, timezone, and optional integrations, then installs the 30-minute auto-sync LaunchAgent):
+3. Initialize your personal assistant (interactive, or pass `--yes` with flags for agent-driven setup). Installs the 30-minute OS-native auto-sync (`launchd` on macOS, `systemd --user` timer / cron on Linux & WSL2, Task Scheduler on Windows):
    ```bash
    agent-pack init --repo ~/.local/share/constellation-packs
    ```

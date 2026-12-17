@@ -1,0 +1,260 @@
+"""OS-native background service & 30-minute auto-sync registration.
+
+Supports macOS (launchd), Linux/Ubuntu/WSL (systemd --user + cron note),
+and Windows (per-user Scheduled Tasks via schtasks).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import plistlib
+import shlex
+import shutil
+import subprocess
+from typing import Any, Callable
+
+
+@dataclass
+class ServiceDef:
+    name: str
+    macos_label: str
+    argv: list[str]
+    workdir: Path
+    env: dict[str, str]
+    log_dir: Path
+    log_prefix: str
+    interval_seconds: int | None = None  # None = persistent daemon; int = periodic sync
+
+
+WriteFn = Callable[[Path, bytes, int], bool]
+
+
+def to_launchd_plist(svc: ServiceDef) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "Label": svc.macos_label,
+        "ProgramArguments": svc.argv,
+        "WorkingDirectory": str(svc.workdir),
+        "EnvironmentVariables": svc.env,
+        "StandardOutPath": str(svc.log_dir / f"{svc.log_prefix}.stdout.log"),
+        "StandardErrorPath": str(svc.log_dir / f"{svc.log_prefix}.stderr.log"),
+    }
+    if svc.interval_seconds is not None:
+        payload["RunAtLoad"] = False
+        payload["StartInterval"] = int(svc.interval_seconds)
+    else:
+        payload["RunAtLoad"] = True
+        payload["KeepAlive"] = True
+        payload["ThrottleInterval"] = 5
+    return payload
+
+
+def _reload_launch_agent(label: str, plist_path: Path) -> None:
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=True, capture_output=True)
+
+
+def _systemd_quote(argv: list[str]) -> str:
+    return " ".join(shlex.quote(a) for a in argv)
+
+
+def to_systemd_service(svc: ServiceDef) -> str:
+    lines = [
+        "[Unit]",
+        f"Description=Constellation {svc.name}",
+        "",
+        "[Service]",
+        f"Type={'oneshot' if svc.interval_seconds is not None else 'simple'}",
+        f"WorkingDirectory={svc.workdir}",
+        f"ExecStart={_systemd_quote(svc.argv)}",
+        "UMask=0077",
+    ]
+    for k, v in svc.env.items():
+        lines.append(f'Environment="{k}={v}"')
+    if svc.interval_seconds is None:
+        lines.extend(["Restart=on-failure", "RestartSec=5"])
+    lines.extend([
+        f"StandardOutput=append:{svc.log_dir / f'{svc.log_prefix}.stdout.log'}",
+        f"StandardError=append:{svc.log_dir / f'{svc.log_prefix}.stderr.log'}",
+        "",
+        "[Install]",
+        "WantedBy=default.target",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def to_systemd_timer(svc: ServiceDef) -> str:
+    secs = max(60, int(svc.interval_seconds or 1800))
+    return "\n".join([
+        "[Unit]",
+        f"Description=Periodic auto-sync for {svc.name}",
+        "",
+        "[Timer]",
+        "OnBootSec=2m",
+        f"OnUnitActiveSec={secs}s",
+        "Persistent=true",
+        "",
+        "[Install]",
+        "WantedBy=timers.target",
+        "",
+    ])
+
+
+def _systemd_user_available() -> bool:
+    if not shutil.which("systemctl"):
+        return False
+    probe = subprocess.run(["systemctl", "--user", "is-system-running"], capture_output=True, text=True)
+    return probe.returncode in (0, 1) and probe.stdout.strip() in ("running", "degraded", "starting")
+
+
+def to_windows_cmd(svc: ServiceDef) -> str:
+    lines = ["@echo off", "setlocal"]
+    for k, v in svc.env.items():
+        if k == "HOME":
+            continue
+        lines.append(f'set "{k}={v}"')
+    quoted = " ".join(f'"{a}"' for a in svc.argv)
+    stdout_log = svc.log_dir / f"{svc.log_prefix}.stdout.log"
+    stderr_log = svc.log_dir / f"{svc.log_prefix}.stderr.log"
+    lines.append(f'cd /d "{svc.workdir}"')
+    lines.append(f'{quoted} >> "{stdout_log}" 2>> "{stderr_log}"')
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _reconcile_macos(
+    sidecars: dict[str, ServiceDef],
+    sync_def: ServiceDef,
+    changed_sidecars: set[str],
+    service_dir: Path,
+    manage_services: bool,
+    write_fn: WriteFn,
+    changed_files: list[str],
+    restarted: list[str],
+) -> None:
+    for sid, svc in sidecars.items():
+        ppath = service_dir / f"{svc.macos_label}.plist"
+        changed = write_fn(ppath, plistlib.dumps(to_launchd_plist(svc)), 0o600)
+        if changed:
+            changed_files.append(str(ppath))
+        if manage_services and (changed or sid in changed_sidecars):
+            _reload_launch_agent(svc.macos_label, ppath)
+            restarted.append(svc.macos_label)
+
+    sync_plist = service_dir / f"{sync_def.macos_label}.plist"
+    if write_fn(sync_plist, plistlib.dumps(to_launchd_plist(sync_def)), 0o600):
+        changed_files.append(str(sync_plist))
+        if manage_services:
+            _reload_launch_agent(sync_def.macos_label, sync_plist)
+            restarted.append(sync_def.macos_label)
+
+
+def _reconcile_linux(
+    sidecars: dict[str, ServiceDef],
+    sync_def: ServiceDef,
+    changed_sidecars: set[str],
+    service_dir: Path,
+    manage_services: bool,
+    write_fn: WriteFn,
+    changed_files: list[str],
+    restarted: list[str],
+    notes: list[str],
+) -> None:
+    to_restart: list[str] = []
+    for sid, svc in sidecars.items():
+        spath = service_dir / f"{svc.name}.service"
+        changed = write_fn(spath, to_systemd_service(svc).encode("utf-8"), 0o600)
+        if changed:
+            changed_files.append(str(spath))
+        if changed or sid in changed_sidecars:
+            to_restart.append(f"{svc.name}.service")
+
+    sync_svc = service_dir / f"{sync_def.name}.service"
+    sync_tmr = service_dir / f"{sync_def.name}.timer"
+    s1 = write_fn(sync_svc, to_systemd_service(sync_def).encode("utf-8"), 0o600)
+    s2 = write_fn(sync_tmr, to_systemd_timer(sync_def).encode("utf-8"), 0o600)
+    if s1:
+        changed_files.append(str(sync_svc))
+    if s2:
+        changed_files.append(str(sync_tmr))
+    if s1 or s2:
+        to_restart.append(f"{sync_def.name}.timer")
+
+    if not (manage_services and to_restart):
+        return
+    if _systemd_user_available():
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, capture_output=True)
+        for unit in to_restart:
+            subprocess.run(["systemctl", "--user", "enable", "--now", unit], check=True, capture_output=True)
+            if unit.endswith(".service"):
+                subprocess.run(["systemctl", "--user", "restart", unit], check=True, capture_output=True)
+            restarted.append(unit)
+    else:
+        mins = max(1, int((sync_def.interval_seconds or 1800) // 60))
+        notes.append(
+            f"systemd --user is not running (common on WSL without systemd). "
+            f"Units written to {service_dir}. Cron fallback: */{mins} * * * * {_systemd_quote(sync_def.argv)}"
+        )
+
+
+def _reconcile_windows(
+    sidecars: dict[str, ServiceDef],
+    sync_def: ServiceDef,
+    changed_sidecars: set[str],
+    service_dir: Path,
+    manage_services: bool,
+    write_fn: WriteFn,
+    changed_files: list[str],
+    restarted: list[str],
+) -> None:
+    has_schtasks = bool(shutil.which("schtasks"))
+    for sid, svc in sidecars.items():
+        cpath = service_dir / f"{svc.name}.cmd"
+        changed = write_fn(cpath, to_windows_cmd(svc).encode("utf-8"), 0o600)
+        if changed:
+            changed_files.append(str(cpath))
+        if manage_services and has_schtasks and (changed or sid in changed_sidecars):
+            tname = f"Constellation-{svc.name}"
+            subprocess.run(
+                ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", tname, "/TR", f'"{cpath}"'],
+                check=True,
+                capture_output=True,
+            )
+            restarted.append(tname)
+
+    sync_cmd = service_dir / f"{sync_def.name}.cmd"
+    if write_fn(sync_cmd, to_windows_cmd(sync_def).encode("utf-8"), 0o600):
+        changed_files.append(str(sync_cmd))
+        if manage_services and has_schtasks:
+            tname = f"Constellation-{sync_def.name}"
+            mins = max(1, int((sync_def.interval_seconds or 1800) // 60))
+            subprocess.run(
+                ["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", str(mins), "/TN", tname, "/TR", f'"{sync_cmd}"'],
+                check=True,
+                capture_output=True,
+            )
+            restarted.append(tname)
+
+
+def reconcile_services(
+    platform: str,
+    sidecars: dict[str, ServiceDef],
+    sync_def: ServiceDef,
+    changed_sidecars: set[str],
+    service_dir: Path,
+    manage_services: bool,
+    write_fn: WriteFn,
+    changed_files: list[str],
+    restarted: list[str],
+    notes: list[str],
+) -> None:
+    service_dir.mkdir(parents=True, exist_ok=True)
+    if platform == "macos":
+        _reconcile_macos(sidecars, sync_def, changed_sidecars, service_dir, manage_services, write_fn, changed_files, restarted)
+    elif platform == "linux":
+        _reconcile_linux(sidecars, sync_def, changed_sidecars, service_dir, manage_services, write_fn, changed_files, restarted, notes)
+    elif platform == "windows":
+        _reconcile_windows(sidecars, sync_def, changed_sidecars, service_dir, manage_services, write_fn, changed_files, restarted)
+    else:
+        notes.append(f"No background scheduler backend for platform '{platform}'")

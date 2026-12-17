@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import plistlib
 import secrets
 import shutil
 import subprocess
@@ -14,6 +13,13 @@ import sys
 from typing import Any
 
 from .pack import LocalConfig, RenderedPack, config_dir_for, load_local_config, load_pack, render_pack
+from .platform import (
+    default_env_path,
+    default_service_dir,
+    default_workiq_bridge_bin,
+    detect_platform,
+)
+from .services import ServiceDef, reconcile_services, to_launchd_plist
 
 MONITOR_START = "# --- agent-pack managed monitors (start) ---"
 MONITOR_END = "# --- agent-pack managed monitors (end) ---"
@@ -30,24 +36,26 @@ class ApplyResult:
 
 
 def _private_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> bool:
-    """Write bytes atomically with private mode; return True if content changed."""
+    """Write bytes atomically with private POSIX permissions; return True if content changed."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file() and path.read_bytes() == data:
-        if (path.stat().st_mode & 0o777) != mode:
+        if os.name == "posix" and (path.stat().st_mode & 0o777) != mode:
             os.chmod(path, mode)
         return False
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
+    if os.name == "posix":
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    else:
+        tmp.write_bytes(data)
     os.replace(tmp, path)
     return True
 
 
 def _ensure_bearer_secrets(secrets_dir: Path, token_name: str, auth_name: str) -> None:
-    """Create a loopback bearer token + `Bearer <token>` auth secret once if absent."""
     token_path = secrets_dir / token_name
     auth_path = secrets_dir / auth_name
     if token_path.is_file() and auth_path.is_file():
@@ -117,10 +125,6 @@ def _reconcile_instance_config(
 
 
 def _reconcile_runtime_trust(local: LocalConfig, rendered: RenderedPack, result: ApplyResult) -> None:
-    """Ensure enabled read-only sidecars are trusted in runtime.json.
-
-    Never adds new write mutations to `allowed_mcp_mutations` automatically.
-    """
     rt_path = local.agent_instance_home / "engine" / "runtime.json"
     if not rt_path.is_file():
         result.notes.append(f"Skipped missing engine runtime.json: {rt_path}")
@@ -144,22 +148,25 @@ def _format_monitors_toml(monitors: list[dict[str, Any]]) -> str:
         return ""
     lines = [MONITOR_START]
     for m in monitors:
-        lines.append("[[monitors]]")
-        lines.append(f'id = {json.dumps(str(m["id"]))}')
-        lines.append(f'interval_minutes = {int(m.get("interval_minutes", 30))}')
-        lines.append(f'timezone = {json.dumps(str(m.get("timezone", "America/Los_Angeles")))}')
-        lines.append(f'source_secret = {json.dumps(str(m["source_secret"]))}')
-        lines.append(f'tool = {json.dumps(str(m["tool"]))}')
-        lines.append(f'result_format = {json.dumps(str(m.get("result_format", "json")))}')
+        lines.extend([
+            "[[monitors]]",
+            f'id = {json.dumps(str(m["id"]))}',
+            f'interval_minutes = {int(m.get("interval_minutes", 30))}',
+            f'timezone = {json.dumps(str(m.get("timezone", "America/Los_Angeles")))}',
+            f'source_secret = {json.dumps(str(m["source_secret"]))}',
+            f'tool = {json.dumps(str(m["tool"]))}',
+            f'result_format = {json.dumps(str(m.get("result_format", "json")))}',
+        ])
         if m.get("compared_path"):
             lines.append(f'compared_path = {json.dumps(str(m["compared_path"]))}')
-        lines.append(f'kind = {json.dumps(str(m.get("kind", "briefing")))}')
-        lines.append(f'notify_on_first = {"true" if m.get("notify_on_first") else "false"}')
-        lines.append(f'draft = {"true" if m.get("draft") else "false"}')
-        lines.append(f'untrusted = {"true" if m.get("untrusted", True) else "false"}')
-        entity_urls = list(m.get("entity_urls") or [])
-        lines.append(f"arguments = {{ entityUrls = {json.dumps(entity_urls)} }}")
-        lines.append("")
+        lines.extend([
+            f'kind = {json.dumps(str(m.get("kind", "briefing")))}',
+            f'notify_on_first = {"true" if m.get("notify_on_first") else "false"}',
+            f'draft = {"true" if m.get("draft") else "false"}',
+            f'untrusted = {"true" if m.get("untrusted", True) else "false"}',
+            f"arguments = {{ entityUrls = {json.dumps(list(m.get('entity_urls') or []))} }}",
+            "",
+        ])
     lines.append(MONITOR_END)
     return "\n".join(lines) + "\n"
 
@@ -177,7 +184,6 @@ def _reconcile_vigil_monitors(local: LocalConfig, rendered: RenderedPack, result
         _, after = rest.split(MONITOR_END, 1)
         updated = before.rstrip() + ("\n\n" + block if block else "\n") + after.lstrip("\n")
     elif block:
-        # Avoid duplicating monitors if they already exist with the same ids outside the marker block.
         existing_ids = {m["id"] for m in rendered.monitors if f'id = "{m["id"]}"' in original}
         missing = [m for m in rendered.monitors if m["id"] not in existing_ids]
         if not missing:
@@ -186,9 +192,8 @@ def _reconcile_vigil_monitors(local: LocalConfig, rendered: RenderedPack, result
     else:
         return
 
-    if updated != original:
-        if _private_write_bytes(vigil_toml, updated.encode("utf-8"), 0o600):
-            result.changed_files.append(str(vigil_toml))
+    if updated != original and _private_write_bytes(vigil_toml, updated.encode("utf-8"), 0o600):
+        result.changed_files.append(str(vigil_toml))
 
 
 def _sync_sidecar_assets(
@@ -198,10 +203,6 @@ def _sync_sidecar_assets(
     *,
     run_npm: bool = True,
 ) -> set[str]:
-    """Copy sidecar scripts & install pinned npm packages only when content changed.
-
-    Returns set of sidecar IDs whose runtime code/deps changed.
-    """
     changed_sidecars: set[str] = set()
     tools_dir = local.agent_instance_home / "tools"
     tools_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -242,166 +243,134 @@ def _sync_sidecar_assets(
     return changed_sidecars
 
 
-def build_sync_plist(
+def _build_sidecar_defs(local: LocalConfig, rendered: RenderedPack, platform: str) -> dict[str, ServiceDef]:
+    tools_dir = local.agent_instance_home / "tools"
+    secrets_dir = local.agent_instance_home / "secrets"
+    bridge_bin = default_workiq_bridge_bin(platform)
+    node_bin = shutil.which("node") or ("node.exe" if platform == "windows" else "node")
+    base_env = {"HOME": str(Path.home()), "PATH": default_env_path(platform)}
+    defs: dict[str, ServiceDef] = {}
+
+    if "reach_browser" in rendered.sidecars:
+        spec = rendered.sidecars["reach_browser"]
+        ucfg = spec["user_config"]
+        venv_py = local.vigil_home / "venv" / ("Scripts/python.exe" if platform == "windows" else "bin/python")
+        py_bin = str(venv_py) if venv_py.is_file() else sys.executable
+        tok_name, _ = _sidecar_secret_names("reach_browser")
+        env = {
+            **base_env,
+            "REACH_GUARD_PORT": str(spec["port"]),
+            "REACH_LINK_FILE": str(Path(str(ucfg.get("link_file") or "")).expanduser()),
+            "REACH_GUARD_TOKEN_FILE": str(secrets_dir / tok_name),
+        }
+        if local.integration_enabled("team_pulse"):
+            tp = local.integration_config("team_pulse")
+            if tp.get("base_url") and tp.get("resource"):
+                env["TEAMPULSE_BASE_URL"] = str(tp["base_url"])
+                env["TEAMPULSE_RESOURCE"] = str(tp["resource"])
+        defs["reach_browser"] = ServiceDef(
+            name=f"agent-pack-{local.slug}-reach-guard",
+            macos_label=f"io.constellation.{local.slug}-reach-guard",
+            argv=[py_bin, str(tools_dir / "reach_guard.py")],
+            workdir=tools_dir,
+            env=env,
+            log_dir=tools_dir,
+            log_prefix="reach-guard",
+        )
+
+    if "ado" in rendered.sidecars:
+        spec = rendered.sidecars["ado"]
+        ucfg = spec["user_config"]
+        tok_name, _ = _sidecar_secret_names("ado")
+        args = [
+            bridge_bin, "serve",
+            "--host", "127.0.0.1",
+            "--port", str(spec["port"]),
+            "--token-file", str(secrets_dir / tok_name),
+            "--command", node_bin,
+            "--arg", str(tools_dir / "node-mcp" / str(spec["entrypoint"])),
+            "--arg", str(ucfg.get("org") or ""),
+            "--arg", "--authentication", "--arg", "azcli",
+        ]
+        if ucfg.get("tenant"):
+            args.extend(["--arg", "--tenant", "--arg", str(ucfg["tenant"])])
+        domains = list(ucfg.get("domains") or ["core", "repositories", "pipelines", "work"])
+        if domains:
+            args.extend(["--arg", "-d"])
+            for dom in domains:
+                args.extend(["--arg", str(dom)])
+        defs["ado"] = ServiceDef(
+            name=f"agent-pack-{local.slug}-ado-mcp",
+            macos_label=f"io.constellation.{local.slug}-ado-mcp-bridge",
+            argv=args,
+            workdir=tools_dir,
+            env=dict(base_env),
+            log_dir=tools_dir,
+            log_prefix="ado-mcp",
+        )
+
+    if "azure_readonly" in rendered.sidecars:
+        spec = rendered.sidecars["azure_readonly"]
+        ucfg = spec["user_config"]
+        tok_name, _ = _sidecar_secret_names("azure_readonly")
+        namespaces = list(ucfg.get("namespaces") or ["subscription", "group", "storage", "monitor", "resourcehealth"])
+        args = [
+            bridge_bin, "serve",
+            "--host", "127.0.0.1",
+            "--port", str(spec["port"]),
+            "--token-file", str(secrets_dir / tok_name),
+            "--command", node_bin,
+            "--arg", str(tools_dir / "node-mcp" / str(spec["entrypoint"])),
+            "--arg", "server", "--arg", "start",
+            "--arg", "--mode", "--arg", "namespace",
+            "--arg", "--read-only",
+        ]
+        for ns in namespaces:
+            args.extend(["--arg", "--namespace", "--arg", str(ns)])
+        defs["azure_readonly"] = ServiceDef(
+            name=f"agent-pack-{local.slug}-azure-mcp",
+            macos_label=f"io.constellation.{local.slug}-azure-mcp-bridge",
+            argv=args,
+            workdir=tools_dir,
+            env=dict(base_env),
+            log_dir=tools_dir,
+            log_prefix="azure-mcp",
+        )
+
+    return defs
+
+
+def _build_sync_def(
     local: LocalConfig,
     agent_pack_bin: str,
+    platform: str,
     config_root: Path | None = None,
-) -> tuple[str, dict[str, Any]]:
-    label = f"io.constellation.agent-pack-sync.{local.slug}"
+) -> ServiceDef:
     cfg_dir = config_dir_for(local.slug, config_root)
     logs_dir = cfg_dir / "logs"
     logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     args = [agent_pack_bin, "sync", "--instance", local.slug]
     if config_root is not None:
         args.extend(["--config-root", str(config_root)])
-    payload: dict[str, Any] = {
-        "Label": label,
-        "ProgramArguments": args,
-        "WorkingDirectory": str(local.repo_path),
-        "RunAtLoad": False,
-        "StartInterval": int(local.sync_interval_seconds),
-        "EnvironmentVariables": {
-            "HOME": str(Path.home()),
-            "PATH": f"{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        },
-        "StandardOutPath": str(logs_dir / "sync.stdout.log"),
-        "StandardErrorPath": str(logs_dir / "sync.stderr.log"),
-    }
-    return label, payload
+    return ServiceDef(
+        name=f"agent-pack-sync-{local.slug}",
+        macos_label=f"io.constellation.agent-pack-sync.{local.slug}",
+        argv=args,
+        workdir=local.repo_path,
+        env={"HOME": str(Path.home()), "PATH": default_env_path(platform)},
+        log_dir=logs_dir,
+        log_prefix="sync",
+        interval_seconds=int(local.sync_interval_seconds),
+    )
 
 
-def _launchd_base_path() -> str:
-    return f"{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-
-
-def _sidecar_plist(
-    label: str,
-    argv: list[str],
-    tools_dir: Path,
-    log_prefix: str,
-    env: dict[str, str],
+def build_sync_plist(
+    local: LocalConfig,
+    agent_pack_bin: str,
+    config_root: Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    return (
-        label,
-        {
-            "Label": label,
-            "ProgramArguments": argv,
-            "WorkingDirectory": str(tools_dir),
-            "RunAtLoad": True,
-            "KeepAlive": True,
-            "ThrottleInterval": 5,
-            "EnvironmentVariables": env,
-            "StandardOutPath": str(tools_dir / f"{log_prefix}.stdout.log"),
-            "StandardErrorPath": str(tools_dir / f"{log_prefix}.stderr.log"),
-        },
-    )
-
-
-def _reach_guard_plist(local: LocalConfig, spec: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    tools_dir = local.agent_instance_home / "tools"
-    secrets_dir = local.agent_instance_home / "secrets"
-    ucfg = spec["user_config"]
-    py_bin = str(local.vigil_home / "venv" / "bin" / "python")
-    if not Path(py_bin).is_file():
-        py_bin = sys.executable
-    tok_name, _ = _sidecar_secret_names("reach_browser")
-    env = {
-        "HOME": str(Path.home()),
-        "PATH": _launchd_base_path(),
-        "REACH_GUARD_PORT": str(spec["port"]),
-        "REACH_LINK_FILE": str(Path(str(ucfg.get("link_file") or "")).expanduser()),
-        "REACH_GUARD_TOKEN_FILE": str(secrets_dir / tok_name),
-    }
-    if local.integration_enabled("team_pulse"):
-        tp = local.integration_config("team_pulse")
-        if tp.get("base_url") and tp.get("resource"):
-            env["TEAMPULSE_BASE_URL"] = str(tp["base_url"])
-            env["TEAMPULSE_RESOURCE"] = str(tp["resource"])
-    return _sidecar_plist(
-        f"io.constellation.{local.slug}-reach-guard",
-        [py_bin, str(tools_dir / "reach_guard.py")],
-        tools_dir,
-        "reach-guard",
-        env,
-    )
-
-
-def _ado_plist(local: LocalConfig, spec: dict[str, Any], bridge_bin: str, node_bin: str) -> tuple[str, dict[str, Any]]:
-    tools_dir = local.agent_instance_home / "tools"
-    secrets_dir = local.agent_instance_home / "secrets"
-    ucfg = spec["user_config"]
-    tok_name, _ = _sidecar_secret_names("ado")
-    args = [
-        bridge_bin, "serve",
-        "--host", "127.0.0.1",
-        "--port", str(spec["port"]),
-        "--token-file", str(secrets_dir / tok_name),
-        "--command", node_bin,
-        "--arg", str(tools_dir / "node-mcp" / str(spec["entrypoint"])),
-        "--arg", str(ucfg.get("org") or ""),
-        "--arg", "--authentication", "--arg", "azcli",
-    ]
-    if ucfg.get("tenant"):
-        args.extend(["--arg", "--tenant", "--arg", str(ucfg["tenant"])])
-    domains = list(ucfg.get("domains") or ["core", "repositories", "pipelines", "work"])
-    if domains:
-        args.extend(["--arg", "-d"])
-        for dom in domains:
-            args.extend(["--arg", str(dom)])
-    return _sidecar_plist(
-        f"io.constellation.{local.slug}-ado-mcp-bridge",
-        args,
-        tools_dir,
-        "ado-mcp",
-        {"HOME": str(Path.home()), "PATH": _launchd_base_path()},
-    )
-
-
-def _azure_plist(local: LocalConfig, spec: dict[str, Any], bridge_bin: str, node_bin: str) -> tuple[str, dict[str, Any]]:
-    tools_dir = local.agent_instance_home / "tools"
-    secrets_dir = local.agent_instance_home / "secrets"
-    ucfg = spec["user_config"]
-    tok_name, _ = _sidecar_secret_names("azure_readonly")
-    namespaces = list(ucfg.get("namespaces") or ["subscription", "group", "storage", "monitor", "resourcehealth"])
-    args = [
-        bridge_bin, "serve",
-        "--host", "127.0.0.1",
-        "--port", str(spec["port"]),
-        "--token-file", str(secrets_dir / tok_name),
-        "--command", node_bin,
-        "--arg", str(tools_dir / "node-mcp" / str(spec["entrypoint"])),
-        "--arg", "server", "--arg", "start",
-        "--arg", "--mode", "--arg", "namespace",
-        "--arg", "--read-only",
-    ]
-    for ns in namespaces:
-        args.extend(["--arg", "--namespace", "--arg", str(ns)])
-    return _sidecar_plist(
-        f"io.constellation.{local.slug}-azure-mcp-bridge",
-        args,
-        tools_dir,
-        "azure-mcp",
-        {"HOME": str(Path.home()), "PATH": _launchd_base_path()},
-    )
-
-
-def _build_sidecar_plists(local: LocalConfig, rendered: RenderedPack) -> dict[str, tuple[str, dict[str, Any]]]:
-    bridge_bin = str(Path.home() / "Library/Application Support/WorkIQBridge/venv/bin/workiq-mcp-bridge")
-    node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
-    plists: dict[str, tuple[str, dict[str, Any]]] = {}
-    if "reach_browser" in rendered.sidecars:
-        plists["reach_browser"] = _reach_guard_plist(local, rendered.sidecars["reach_browser"])
-    if "ado" in rendered.sidecars:
-        plists["ado"] = _ado_plist(local, rendered.sidecars["ado"], bridge_bin, node_bin)
-    if "azure_readonly" in rendered.sidecars:
-        plists["azure_readonly"] = _azure_plist(local, rendered.sidecars["azure_readonly"], bridge_bin, node_bin)
-    return plists
-
-
-def _reload_launch_agent(label: str, plist_path: Path) -> None:
-    uid = os.getuid()
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
-    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=True, capture_output=True)
+    svc = _build_sync_def(local, agent_pack_bin, "macos", config_root=config_root)
+    return svc.macos_label, to_launchd_plist(svc)
 
 
 def apply_instance(
@@ -409,10 +378,14 @@ def apply_instance(
     *,
     config_root: Path | None = None,
     launch_agents_dir: Path | None = None,
+    service_dir: Path | None = None,
     manage_launchd: bool = True,
+    manage_services: bool | None = None,
     run_npm: bool = True,
     agent_pack_bin: str | None = None,
+    platform_override: str | None = None,
 ) -> ApplyResult:
+    plat = detect_platform(platform_override)
     cfg_dir = config_dir_for(slug, config_root)
     local = load_local_config(cfg_dir / "local.toml")
     pack = load_pack(local.repo_path / local.pack)
@@ -426,36 +399,31 @@ def apply_instance(
 
     changed_sidecars = _sync_sidecar_assets(local, rendered, result, run_npm=run_npm)
 
-    la_dir = launch_agents_dir or (Path.home() / "Library" / "LaunchAgents")
-    la_dir.mkdir(parents=True, exist_ok=True)
-
-    # Reconcile enabled sidecar LaunchAgents and restart only those whose plist or assets changed.
-    for sid, (label, payload) in _build_sidecar_plists(local, rendered).items():
-        ppath = la_dir / f"{label}.plist"
-        plist_changed = _private_write_bytes(ppath, plistlib.dumps(payload), 0o600)
-        if plist_changed:
-            result.changed_files.append(str(ppath))
-        if manage_launchd and (plist_changed or sid in changed_sidecars):
-            _reload_launch_agent(label, ppath)
-            result.restarted_services.append(label)
-
-    # Reconcile the 30-minute auto-sync LaunchAgent.
+    effective_manage = manage_launchd if manage_services is None else manage_services
+    target_service_dir = service_dir or launch_agents_dir or default_service_dir(plat)
     cli_bin = agent_pack_bin or shutil.which("agent-pack") or str(Path(sys.executable).parent / "agent-pack")
-    sync_label, sync_payload = build_sync_plist(local, cli_bin, config_root=config_root)
-    sync_plist = la_dir / f"{sync_label}.plist"
-    sync_changed = _private_write_bytes(sync_plist, plistlib.dumps(sync_payload), 0o600)
-    if sync_changed:
-        result.changed_files.append(str(sync_plist))
-        if manage_launchd:
-            _reload_launch_agent(sync_label, sync_plist)
-            result.restarted_services.append(sync_label)
+    sidecar_defs = _build_sidecar_defs(local, rendered, plat)
+    sync_def = _build_sync_def(local, cli_bin, plat, config_root=config_root)
 
-    # Save lightweight apply state.
+    reconcile_services(
+        plat,
+        sidecar_defs,
+        sync_def,
+        changed_sidecars,
+        target_service_dir,
+        effective_manage,
+        _private_write_bytes,
+        result.changed_files,
+        result.restarted_services,
+        result.notes,
+    )
+
     state_path = cfg_dir / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     state.update({
         "pack_id": pack.id,
         "pack_version": pack.version,
+        "platform": plat,
         "instructions_sha256": hashlib.sha256(rendered.instructions.encode("utf-8")).hexdigest()[:16],
     })
     _private_write_bytes(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"), 0o600)
