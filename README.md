@@ -4,9 +4,10 @@
 > Follow the complete cross-platform setup playbook at **https://bkrabach.github.io/constellation-assistant-packs-docs/setup-for-agents.md**.
 > Auto-detect the user's OS, timezone, and git name/email so you only ask what they want to name their assistant and which optional integrations they want — handle all installation, 30-minute auto-sync, and turnkey Slack Connector setup on their behalf, pausing only for interactive sign-in clicks.
 
-Declarative agent compositions and automatic 30-minute sync for [Amplifier Constellation](https://github.com/microsoft/amplifier-constellation) assistants on **macOS, Linux / Ubuntu / WSL2, and Windows**.
+Declarative agent compositions and automatic 30-minute sync for [Amplifier Constellation](https://github.com/microsoft/amplifier-constellation) assistants on **macOS, Windows, and Linux**.
 
-**End-user onboarding site:** https://bkrabach.github.io/constellation-assistant-packs-docs/
+- **End-user onboarding site:** https://bkrabach.github.io/constellation-assistant-packs-docs/
+- **WorkIQ HTTP MCP Bridge (public):** https://github.com/bkrabach/workiq-mcp-bridge (`uv tool install git+https://github.com/bkrabach/workiq-mcp-bridge`)
 
 ## Structure
 
@@ -14,13 +15,14 @@ Declarative agent compositions and automatic 30-minute sync for [Amplifier Const
 - **`packs/microsoft/`** — Microsoft-employee composition extending `personal-assistant`: WorkIQ monitors (inbox, calendar, Teams), M365 & engineering guidance, guarded Amplifier Reach browser proxy (+ optional Team Pulse), and pinned Azure DevOps / Azure read-only MCP bridges.
 - **`src/agent_pack/`** — Reusable Python library + thin Click CLI (`agent-pack`) that renders layered instructions/configs and keeps installations automatically synced every 30 minutes without touching local preferences, secrets, or learned memory.
 
-## Quick Start (macOS, Linux / WSL2, Windows)
+## Quick Start (macOS, Windows, Linux)
 
-1. Authenticate with GitHub and clone this private repo:
+1. Authenticate with GitHub, clone this private repo, and install `agent-pack` + `workiq-mcp-bridge`:
    ```bash
    gh auth login && gh auth setup-git
    git clone https://github.com/bkrabach/constellation-assistant-packs ~/.local/share/constellation-packs
    uv tool install -e ~/.local/share/constellation-packs
+   uv tool install git+https://github.com/bkrabach/workiq-mcp-bridge
    ```
 2. Check prerequisites (platform scheduler, `git`, `gh`, `node`, `npm`, `az`):
    ```bash
