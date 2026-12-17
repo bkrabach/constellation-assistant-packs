@@ -12,6 +12,7 @@ import plistlib
 import shlex
 import shutil
 import subprocess
+import time
 from typing import Any, Callable
 
 
@@ -51,8 +52,25 @@ def to_launchd_plist(svc: ServiceDef) -> dict[str, Any]:
 
 def _reload_launch_agent(label: str, plist_path: Path) -> None:
     uid = os.getuid()
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
-    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=True, capture_output=True)
+    domain = f"gui/{uid}"
+    service = f"{domain}/{label}"
+    subprocess.run(["launchctl", "bootout", service], capture_output=True)
+    # launchctl bootout tears down KeepAlive services asynchronously; wait briefly until unloaded.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        probe = subprocess.run(["launchctl", "print", service], capture_output=True)
+        if probe.returncode != 0:
+            break
+        time.sleep(0.2)
+    last_err = ""
+    for attempt in range(5):
+        res = subprocess.run(["launchctl", "bootstrap", domain, str(plist_path)], capture_output=True, text=True)
+        if res.returncode == 0:
+            return
+        last_err = (res.stderr or res.stdout or "").strip()
+        if attempt < 4:
+            time.sleep(0.5)
+    raise RuntimeError(f"launchctl bootstrap failed for {label} ({plist_path}): {last_err}")
 
 
 def _systemd_quote(argv: list[str]) -> str:
