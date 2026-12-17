@@ -1,8 +1,12 @@
-# Constellation Assistant Packs
+# Amplifier Constellation Assistant Packs
+
+> **AI Agent setting this up for a user?**
+> Follow the complete cross-platform setup playbook at **https://bkrabach.github.io/constellation-assistant-packs-docs/setup-for-agents.md**.
+> Auto-detect the user's OS, timezone, and git name/email so you only ask what they want to name their assistant and which optional integrations they want — handle all installation, 30-minute auto-sync, and turnkey Slack Connector setup on their behalf, pausing only for interactive sign-in clicks.
 
 Declarative agent compositions and automatic 30-minute sync for [Amplifier Constellation](https://github.com/microsoft/amplifier-constellation) assistants on **macOS, Linux / Ubuntu / WSL2, and Windows**.
 
-**End-user onboarding site:** https://bkrabach.github.io/constellation-assistant-packs-docs/ (point your AI agent at the page to have it set up your assistant and Slack connection for you).
+**End-user onboarding site:** https://bkrabach.github.io/constellation-assistant-packs-docs/
 
 ## Structure
 
