@@ -11,13 +11,13 @@ Declarative agent compositions and automatic 30-minute sync for [Amplifier Const
 
 ## Structure
 
-- **`packs/personal-assistant/`** — Supplier-neutral personal executive assistant base pack (role, communication style, commitment/proactive discipline, Vigil & Slack defaults). Kept 100% Microsoft-free so it can be extracted to a public repo later.
-- **`packs/microsoft/`** — Microsoft-employee composition extending `personal-assistant`: WorkIQ monitors (inbox, calendar, Teams), M365 & engineering guidance, guarded Amplifier Reach browser proxy (+ optional Team Pulse), and pinned Azure DevOps / Azure read-only MCP bridges.
+- **`packs/personal-assistant/`** — Supplier-neutral personal executive assistant base pack (role, communication style, commitment/proactive discipline, Vigil & Slack defaults). Kept 100% Microsoft-free.
+- **`packs/microsoft/`** — Microsoft 365 & engineering composition extending `personal-assistant`: WorkIQ monitors (inbox, calendar, Teams), M365 & engineering guidance, guarded Amplifier Reach browser proxy (plus optional integration if your team runs [Amplifier Team Pulse](https://github.com/microsoft/amplifier-bundle-team-pulse)), and pinned Azure DevOps / Azure read-only MCP bridges.
 - **`src/agent_pack/`** — Reusable Python library + thin Click CLI (`agent-pack`) that renders layered instructions/configs and keeps installations automatically synced every 30 minutes without touching local preferences, secrets, or learned memory.
 
 ## Quick Start (macOS, Windows, Linux)
 
-1. Authenticate with GitHub, clone this private repo, and install `agent-pack` + `workiq-mcp-bridge`:
+1. Authenticate with GitHub, clone this repo, and install `agent-pack` + `workiq-mcp-bridge`:
    ```bash
    gh auth login && gh auth setup-git
    git clone https://github.com/bkrabach/constellation-assistant-packs ~/.local/share/constellation-packs
@@ -59,4 +59,6 @@ agent-pack init --repo <path>          # Interactive onboarding + install 30-min
 agent-pack apply --instance <slug>     # Re-render and apply immediately
 agent-pack sync --instance <slug>      # git pull --ff-only + apply if commit changed
 agent-pack status --instance <slug>    # Show synced commit, pack version, and auto-sync state
+agent-pack verify --instance <slug>    # Verify Vigil, ACP handshake, MCP bridges, Slack & component versions
+agent-pack upgrade --instance <slug>   # Safely upgrade core binaries without touching personalization
 ```

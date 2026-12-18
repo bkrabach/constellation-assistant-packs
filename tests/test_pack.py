@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -45,7 +46,7 @@ class PackLayeringTests(unittest.TestCase):
 
     def test_personal_assistant_pack_is_microsoft_free(self) -> None:
         pa_dir = REPO_ROOT / "packs" / "personal-assistant"
-        forbidden = ("microsoft", "workiq", "azure", "devops", "team pulse", "msctoproj")
+        forbidden = ("microsoft", "workiq", "azure", "devops", "team pulse")
         for path in pa_dir.rglob("*"):
             if path.is_file():
                 text = path.read_text(encoding="utf-8").lower()
@@ -53,15 +54,23 @@ class PackLayeringTests(unittest.TestCase):
                     self.assertNotIn(term, text, f"Found {term!r} in Microsoft-free base pack: {path}")
 
     def test_repo_contains_no_personal_or_machine_identifiers(self) -> None:
-        forbidden = ("soren", "brkrabac", "/users/", "msctoproj", "u0ad7r2fvfh", "d0ctut9baac", "72f988bf")
+        patterns = (
+            ("hardcoded macOS user path", re.compile(r"/Users/[A-Za-z0-9._-]+")),
+            ("hardcoded Windows user path", re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+")),
+            ("hardcoded corporate email", re.compile(r"[A-Za-z0-9._%+-]+@microsoft\.com", re.IGNORECASE)),
+            ("hardcoded GUID / tenant ID", re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)),
+            ("hardcoded Slack workspace/user/channel ID", re.compile(r"\b[UDCG][A-Z0-9]{9,12}\b")),
+            ("hardcoded deployment URL", re.compile(r"\.(?:azurecontainerapps\.io|sharepoint\.com)\b", re.IGNORECASE)),
+        )
         for path in REPO_ROOT.rglob("*"):
             if any(part in {".git", "__pycache__", ".venv"} for part in path.parts) or not path.is_file():
                 continue
             if path == Path(__file__).resolve():
                 continue
-            text = path.read_text(encoding="utf-8", errors="ignore").lower()
-            for term in forbidden:
-                self.assertNotIn(term, text, f"Personal/private token {term!r} leaked in {path}")
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            for label, rx in patterns:
+                match = rx.search(text)
+                self.assertIsNone(match, f"{label} ({match.group(0) if match else ''}) leaked in {path}")
 
     def test_slugify(self) -> None:
         self.assertEqual(slugify("My Assistant!"), "my-assistant")

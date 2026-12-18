@@ -13,7 +13,7 @@ slack_home = "~/Library/Application Support/acp-slack-adapter/assistant"
 
 [owner]
 name = "Your Name"
-email = "alias@microsoft.com"
+email = "you@example.com"
 timezone = "America/Los_Angeles"
 
 [sync]
@@ -40,6 +40,8 @@ workiq_js = ""  # Optional explicit @microsoft/workiq/bin/workiq.js path
 port = 7334
 link_file = "~/Library/Application Support/Reach/assistant-browser-link.json"
 
+# Optional: only enable if your team runs a deployment of
+# https://github.com/microsoft/amplifier-bundle-team-pulse
 [integrations.team_pulse_config]
 base_url = ""
 resource = ""
