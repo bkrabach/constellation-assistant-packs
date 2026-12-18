@@ -10,6 +10,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 from .pack import LocalConfig, RenderedPack, config_dir_for, load_local_config, load_pack, render_pack
@@ -75,6 +76,48 @@ def _sidecar_secret_names(sid: str) -> tuple[str, str]:
     return mapping.get(sid, (f"{sid}-token", f"{sid}-auth"))
 
 
+def _instance_bin(agent_instance_home: Path) -> Path:
+    return agent_instance_home / "bin" / ("agent-instance.exe" if sys.platform == "win32" else "agent-instance")
+
+
+def _get_live_instance_config(agent_instance_home: Path) -> dict[str, Any] | None:
+    exe = _instance_bin(agent_instance_home)
+    if not exe.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [str(exe), "--home", str(agent_instance_home), "api", "GET", "/api/v1/config"],
+            capture_output=True, text=True, timeout=8,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            doc = json.loads(proc.stdout)
+            if isinstance(doc, dict) and isinstance(doc.get("config"), dict):
+                return doc
+    except Exception:
+        pass
+    return None
+
+
+def _put_live_instance_config(agent_instance_home: Path, expected_revision: int, cfg: dict[str, Any]) -> dict[str, Any] | None:
+    exe = _instance_bin(agent_instance_home)
+    if not exe.is_file():
+        return None
+    payload = json.dumps({"expected_revision": expected_revision, "config": cfg}, indent=2).encode("utf-8")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / "config-update.json"
+        _private_write_bytes(tmp, payload, 0o600)
+        try:
+            proc = subprocess.run(
+                [str(exe), "--home", str(agent_instance_home), "api", "PUT", "/api/v1/config", "--file", str(tmp)],
+                capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return json.loads(proc.stdout)
+        except Exception:
+            pass
+    return None
+
+
 def _reconcile_instance_config(
     local: LocalConfig,
     rendered: RenderedPack,
@@ -85,7 +128,10 @@ def _reconcile_instance_config(
     if not cfg_path.is_file():
         result.notes.append(f"Skipped missing AgentInstance config: {cfg_path}")
         return
-    doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+    disk_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+    live_doc = _get_live_instance_config(local.agent_instance_home)
+    using_live = live_doc is not None
+    doc = live_doc if using_live else disk_doc
     cfg = doc.get("config")
     if not isinstance(cfg, dict):
         raise ValueError(f"Unexpected config.json structure in {cfg_path}")
@@ -122,7 +168,15 @@ def _reconcile_instance_config(
         cfg["tool_connections"] = new_connections
         changed = True
 
-    if changed:
+    # Also repair prior disk-vs-live drift even if live config already matched desired content.
+    rev_drifted = using_live and int(disk_doc.get("revision") or 0) != int(doc.get("revision") or 0)
+    if changed or rev_drifted:
+        if using_live:
+            updated = _put_live_instance_config(local.agent_instance_home, int(doc.get("revision") or 0), cfg)
+            if updated is not None:
+                result.changed_files.append(f"{cfg_path} (live API rev {updated.get('revision')})")
+                return
+            result.notes.append("Live AgentInstance PUT /api/v1/config failed; fell back to disk write (restart AgentInstance to adopt).")
         doc["revision"] = int(doc.get("revision") or 0) + 1
         data = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
         if _private_write_bytes(cfg_path, data, 0o600):

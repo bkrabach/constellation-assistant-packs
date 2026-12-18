@@ -6,9 +6,10 @@ from pathlib import Path
 import plistlib
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from agent_pack.apply import apply_instance
-from agent_pack.verify import verify_instance
+from agent_pack.verify import _probe_mcp_endpoint, _probe_workiq_live_auth, verify_instance
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -103,6 +104,88 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertFalse(by_name["vigil_daemon"].ok)
             self.assertIn("Install Vigil", by_name["vigil_daemon"].remedy)
             self.assertFalse(by_name["vigil_acp"].ok)
+
+    def test_apply_reconciles_through_live_instance_api_when_available(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home, vigil_home, cfg_root, svc_dir = root / "ai", root / "vigil", root / "cfg", root / "svc"
+            (ai_home / "engine").mkdir(parents=True)
+            # Disk ahead of live rev (drifted state!)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 8, "config": {"instructions": "stale-disk", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/personal-assistant"\nrepo_path = "{REPO_ROOT}"\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = "{ai_home}"\nvigil_home = "{vigil_home}"\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[integrations]\nworkiq = false\n',
+                encoding="utf-8",
+            )
+            live_calls: list[tuple[int, str]] = []
+
+            def fake_get(_home: Path):
+                return {"revision": 5, "config": {"instructions": "old-live", "tool_connections": []}}
+
+            def fake_put(_home: Path, expected_rev: int, cfg: dict):
+                live_calls.append((expected_rev, cfg["instructions"]))
+                return {"revision": expected_rev + 1, "config": cfg}
+
+            with patch("agent_pack.apply._get_live_instance_config", side_effect=fake_get), \
+                 patch("agent_pack.apply._put_live_instance_config", side_effect=fake_put):
+                res = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+            self.assertEqual(len(live_calls), 1)
+            self.assertEqual(live_calls[0][0], 5)
+            self.assertIn("You are Nova", live_calls[0][1])
+            self.assertTrue(any("live API rev 6" in c for c in res.changed_files))
+
+    def test_workiq_passive_label_and_live_auth_probe(self) -> None:
+        class _FakeResp:
+            status = 200
+
+            def __init__(self, payload: dict) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            auth = Path(td) / "auth"
+            auth.write_text("Bearer tok", encoding="utf-8")
+            with patch("urllib.request.urlopen", return_value=_FakeResp({"result": {"tools": [{"name": "fetch"}]}})):
+                passive = _probe_mcp_endpoint("workiq", "http://127.0.0.1:47910/mcp", auth, False, 5.0)
+            self.assertTrue(passive.ok)
+            self.assertIn("transport/discovery only", passive.detail)
+
+            with patch("urllib.request.urlopen", return_value=_FakeResp({"result": {"structuredContent": {"results": [{"statusCode": 200, "data": {"mail": "alex@example.com"}}]}}}) ):
+                live_ok = _probe_workiq_live_auth("http://127.0.0.1:47910/mcp", auth, 5.0)
+            self.assertTrue(live_ok.ok)
+            self.assertIn("alex@example.com", live_ok.detail)
+
+            with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+                live_timeout = _probe_workiq_live_auth("http://127.0.0.1:47910/mcp", auth, 5.0)
+            self.assertFalse(live_timeout.ok)
+            self.assertIn("530084", live_timeout.detail)
 
 
 if __name__ == "__main__":

@@ -59,8 +59,34 @@ def _check_config_files(local: LocalConfig) -> CheckResult:
     try:
         doc = json.loads((local.agent_instance_home / "config.json").read_text(encoding="utf-8"))
         conns = len((doc.get("config") or {}).get("tool_connections") or [])
+        disk_rev = doc.get("revision")
     except Exception as exc:
         return CheckResult(name="config_files", ok=False, detail=f"Invalid config.json: {exc}")
+
+    # Detect live AgentInstance config revision drift when the Instance binary is present and running.
+    inst_bin = local.agent_instance_home / "bin" / ("agent-instance.exe" if sys.platform == "win32" else "agent-instance")
+    if inst_bin.is_file():
+        try:
+            proc = subprocess.run(
+                [str(inst_bin), "--home", str(local.agent_instance_home), "api", "GET", "/api/v1/config"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                live_rev = json.loads(proc.stdout).get("revision")
+                if live_rev is not None and disk_rev is not None and int(live_rev) != int(disk_rev):
+                    return CheckResult(
+                        name="config_files",
+                        ok=False,
+                        detail=f"Live AgentInstance config drift (live rev {live_rev} != disk rev {disk_rev})",
+                        remedy=f"Run `agent-pack apply --instance {local.slug}` to reconcile through the live Instance API.",
+                    )
+                return CheckResult(
+                    name="config_files",
+                    ok=True,
+                    detail=f"config.json (rev {live_rev}, {conns} tool connections, live API in sync) + vigil.toml present",
+                )
+        except Exception:
+            pass
     return CheckResult(name="config_files", ok=True, detail=f"config.json ({conns} tool connections) + vigil.toml present")
 
 
@@ -208,7 +234,8 @@ def _probe_mcp_endpoint(name: str, url: str, auth_file: Path, optional: bool, ti
                     break
             data = json.loads(body)
             tools = (data.get("result") or {}).get("tools") or []
-            return CheckResult(name=f"mcp:{name}", ok=True, detail=f"HTTP {resp.status} ({len(tools)} tools)", optional=optional)
+            suffix = "; transport/discovery only — pass --live-auth to verify M365 auth" if name == "workiq" else ""
+            return CheckResult(name=f"mcp:{name}", ok=True, detail=f"HTTP {resp.status} ({len(tools)} tools{suffix})", optional=optional)
     except Exception as exc:
         remedy = (
             "Install `workiq-mcp-bridge` (`uv tool install git+https://github.com/bkrabach/workiq-mcp-bridge`) "
@@ -217,6 +244,69 @@ def _probe_mcp_endpoint(name: str, url: str, auth_file: Path, optional: bool, ti
             else f"Verify the `{name}` sidecar service is running on {url}."
         )
         return CheckResult(name=f"mcp:{name}", ok=False, detail=f"{url} unreachable ({exc})", remedy=remedy, optional=optional)
+
+
+def _probe_workiq_live_auth(url: str, auth_file: Path, timeout_s: float) -> CheckResult:
+    """Explicit opt-in read-only `/me` probe to verify live WorkIQ M365 authentication."""
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2025-06-18",
+    }
+    if auth_file.is_file():
+        headers["Authorization"] = auth_file.read_text(encoding="utf-8").strip()
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "fetch",
+            "arguments": {"entityUrls": ["/me?$select=displayName,mail,userPrincipalName"]},
+        },
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    remedy = (
+        "Run `workiq auth logout` then foreground interactive `workiq auth login --account <email>` "
+        "in Terminal (click Always Allow on macOS Keychain; use Edge/Safari with Platform SSO if Token Protection 530084 appears), "
+        "then restart `workiq-mcp-bridge`."
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            body = raw
+            for line in raw.splitlines():
+                if line.startswith("data:"):
+                    body = line[5:].strip()
+                    break
+            doc = json.loads(body)
+            res = doc.get("result") or {}
+            if res.get("isError"):
+                return CheckResult(name="workiq_live_auth", ok=False, detail=f"WorkIQ tool error: {str(res.get('content'))[:180]}", remedy=remedy)
+            results = (res.get("structuredContent") or {}).get("results") or []
+            first = results[0] if results else {}
+            status = first.get("statusCode")
+            user = first.get("data") if isinstance(first.get("data"), dict) else {}
+            if status == 200 and (user.get("displayName") or user.get("mail") or user.get("userPrincipalName")):
+                who = user.get("mail") or user.get("userPrincipalName") or user.get("displayName")
+                return CheckResult(name="workiq_live_auth", ok=True, detail=f"M365 auth verified ({who})")
+            return CheckResult(name="workiq_live_auth", ok=False, detail=f"Unexpected /me response (status={status})", remedy=remedy)
+    except TimeoutError:
+        return CheckResult(
+            name="workiq_live_auth",
+            ok=False,
+            detail=f"WorkIQ /me timed out after {timeout_s:.0f}s (likely waiting on interactive Entra sign-in or blocked by Token Protection 530084)",
+            remedy=remedy,
+        )
+    except Exception as exc:
+        msg = str(exc)
+        if "timed out" in msg.lower():
+            return CheckResult(
+                name="workiq_live_auth",
+                ok=False,
+                detail=f"WorkIQ /me timed out after {timeout_s:.0f}s (likely waiting on interactive Entra sign-in or blocked by Token Protection 530084)",
+                remedy=remedy,
+            )
+        return CheckResult(name="workiq_live_auth", ok=False, detail=f"WorkIQ live auth probe failed: {msg[:180]}", remedy=remedy)
 
 
 def _check_slack_connector(local: LocalConfig, timeout_s: float) -> CheckResult | None:
@@ -269,6 +359,7 @@ def verify_instance(
     check_acp: bool = True,
     check_mcp: bool = True,
     check_versions: bool = True,
+    live_auth: bool = False,
 ) -> VerifyReport:
     cfg_dir = config_dir_for(slug, config_root)
     local = load_local_config(cfg_dir / "local.toml")
@@ -301,6 +392,14 @@ def verify_instance(
                     timeout_s=timeout_s,
                 )
             )
+            if sid == "workiq" and live_auth:
+                report.checks.append(
+                    _probe_workiq_live_auth(
+                        str(spec["url"]),
+                        secrets_dir / auth_name,
+                        timeout_s=max(timeout_s, 15.0),
+                    )
+                )
 
     slack_res = _check_slack_connector(local, timeout_s)
     if slack_res is not None:

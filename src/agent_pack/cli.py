@@ -311,10 +311,11 @@ def status(slug: str, config_root: Path) -> None:
 @click.option("--config-root", type=click.Path(path_type=Path), default=DEFAULT_CONFIG_ROOT, show_default=True)
 @click.option("--timeout", default=10.0, type=float, show_default=True, help="Per-check timeout in seconds.")
 @click.option("--no-versions", is_flag=True, help="Skip upstream component version checks.")
+@click.option("--live-auth", is_flag=True, help="Run an active read-only WorkIQ `/me` probe to verify M365 sign-in (may trigger sign-in UI if expired).")
 @click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON report.")
-def verify(slug: str, config_root: Path, timeout: float, no_versions: bool, as_json: bool) -> None:
+def verify(slug: str, config_root: Path, timeout: float, no_versions: bool, live_auth: bool, as_json: bool) -> None:
     """Pre-flight verification of Vigil daemon, `vigil acp` handshake, MCP sidecars, Slack, and component versions."""
-    report = verify_instance(slug, config_root=config_root, timeout_s=timeout, check_versions=not no_versions)
+    report = verify_instance(slug, config_root=config_root, timeout_s=timeout, check_versions=not no_versions, live_auth=live_auth)
     if as_json:
         click.echo(json.dumps({
             "slug": report.slug,
