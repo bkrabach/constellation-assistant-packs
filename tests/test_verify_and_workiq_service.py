@@ -453,6 +453,155 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertTrue(by_after["slack_context"].ok)
             self.assertIn("provider=registered", by_after["slack_context"].detail)
 
+    def test_apply_auto_wires_slack_context_provider_and_owner_dm_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home = root / "ai"
+            vigil_home = root / "vigil"
+            slack_home = root / "slack"
+            cfg_root = root / "cfg"
+            svc_dir = root / "services"
+            (ai_home / "bin").mkdir(parents=True)
+            (ai_home / "tls").mkdir(parents=True)
+            (ai_home / "secrets").mkdir(parents=True)
+            (ai_home / "tls" / "root-ca.crt").write_text("FAKE-CA\n", encoding="utf-8")
+            (ai_home / "endpoints.json").write_text(json.dumps({"base_url": "https://127.0.0.1:45567"}), encoding="utf-8")
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": [], "backend": {"env": {}}, "server": {"port": 45567, "public_url": None}}}),
+                encoding="utf-8",
+            )
+            ai_bin = ai_home / "bin" / ("agent-instance.exe" if sys.platform == "win32" else "agent-instance")
+            ai_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            (ai_home / "secrets" / "acp-token").write_text("existing-acp-tok", encoding="utf-8")
+
+            (vigil_home / "engine" / "home").mkdir(parents=True)
+            (vigil_home / "engine" / "home" / "runtime.json").write_text(
+                json.dumps({"trusted_mcp_readonly_urls": [], "allowed_mcp_mutations": []}), encoding="utf-8"
+            )
+            (vigil_home / "vigil.toml").write_text(
+                '[owner]\nname = "Alex"\nidentities = [{ surface = "slack:T123", handle = "U0OWNER99" }]\n\n'
+                '[runtimes.native]\nkind = "native"\ncommand = ["agent-runtime"]\n',
+                encoding="utf-8",
+            )
+            (slack_home / "bin").mkdir(parents=True)
+            (slack_home / "secrets").mkdir(parents=True)
+            slack_bin = slack_home / "bin" / ("acp-slack-adapter.exe" if sys.platform == "win32" else "acp-slack-adapter")
+            slack_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            (slack_home / "endpoints.json").write_text(json.dumps({"base_url": "http://127.0.0.1:39791"}), encoding="utf-8")
+            slack_adapter_doc = {
+                "id": "slack-adapter-test-1",
+                "revision": 3,
+                "participation": "mentions",
+                "slack": {"team_id": "T123", "channels": []},
+                "context": {"enabled": False, "owner_slack_user_id": "", "thread_only_grants": False},
+            }
+            (slack_home / "adapter.json").write_text(json.dumps(slack_adapter_doc), encoding="utf-8")
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/personal-assistant"\nrepo_path = {json.dumps(str(REPO_ROOT))}\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n'
+                f'slack_home = {json.dumps(str(slack_home))}\n'
+                f'[owner]\nname = "Alex"\ntimezone = "America/Los_Angeles"\n'
+                f'[policy]\napproval_policy = "ask"\n'
+                f'[integrations]\n'
+                f'[integrations.slack_config]\n'
+                f'participation = "ambient"\n'
+                f'main_channel_replies = ["C0MYBOTS"]\n',
+                encoding="utf-8",
+            )
+
+            class _Proc:
+                def __init__(self, rc: int, out: str) -> None:
+                    self.returncode = rc
+                    self.stdout = out
+                    self.stderr = ""
+
+            providers_state: list[dict] = [{"id": "other:1", "label": "Other", "url": "http://127.0.0.1:9999", "secret_ref": "other-tok", "enabled": True}]
+            ai_cfg = {"revision": 1, "config": {"instructions": "", "tool_connections": [], "backend": {"env": {}}, "server": {"port": 45567, "public_url": None}}}
+            minted_scopes: list[list[str]] = []
+
+            def _fake_run(argv, **_kw):
+                if str(slack_bin) in argv[0]:
+                    if "GET" in argv and "config" in argv:
+                        return _Proc(0, json.dumps(slack_adapter_doc))
+                    if "PUT" in argv and "config" in argv:
+                        idx = argv.index("--body-file")
+                        body = json.loads(Path(argv[idx + 1]).read_text(encoding="utf-8"))
+                        slack_adapter_doc.clear()
+                        slack_adapter_doc.update(body["config"])
+                        slack_adapter_doc["revision"] = body["expected_revision"] + 1
+                        (slack_home / "adapter.json").write_text(json.dumps(slack_adapter_doc), encoding="utf-8")
+                        return _Proc(0, json.dumps(slack_adapter_doc))
+                    if "POST" in argv and "tokens" in argv:
+                        idx = argv.index("--body-file")
+                        req = json.loads(Path(argv[idx + 1]).read_text(encoding="utf-8"))
+                        minted_scopes.append(list(req.get("scopes") or []))
+                        return _Proc(0, json.dumps({"id": "ctx-tok-1", "token": "scoped-context-only-tok"}))
+                if "GET" in argv and "/api/v1/context/providers" in argv:
+                    return _Proc(0, json.dumps({"providers": providers_state}))
+                if "PUT" in argv and "/api/v1/context/providers" in argv:
+                    idx = argv.index("--file")
+                    providers_state[:] = json.loads(Path(argv[idx + 1]).read_text(encoding="utf-8"))["providers"]
+                    return _Proc(0, json.dumps({"providers": providers_state}))
+                if "GET" in argv and "/api/v1/config" in argv:
+                    return _Proc(0, json.dumps(ai_cfg))
+                if "PUT" in argv and "/api/v1/config" in argv:
+                    idx = argv.index("--file")
+                    body = json.loads(Path(argv[idx + 1]).read_text(encoding="utf-8"))
+                    ai_cfg["revision"] = body["expected_revision"] + 1
+                    ai_cfg["config"] = body["config"]
+                    return _Proc(0, json.dumps(ai_cfg))
+                return _Proc(1, "")
+
+            with patch("agent_pack.apply.subprocess.run", side_effect=_fake_run):
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="linux",
+                )
+
+            # 1. Slack Connector auto-configured from exact-team vigil.toml owner identity + slack_config
+            self.assertTrue(slack_adapter_doc["context"]["enabled"])
+            self.assertEqual(slack_adapter_doc["context"]["owner_slack_user_id"], "U0OWNER99")
+            self.assertEqual(slack_adapter_doc["participation"], "ambient")
+            self.assertEqual(slack_adapter_doc["slack"]["main_channel_replies"], ["C0MYBOTS"])
+            # 2. Least-privilege ["context"] token minted (NOT admin control-token!) & adapter-scoped provider registered
+            self.assertEqual(minted_scopes, [["context"]])
+            self.assertEqual((ai_home / "secrets" / "slack-context-slack-adapte").read_text(encoding="utf-8"), "scoped-context-only-tok")
+            self.assertEqual([p["id"] for p in providers_state], ["other:1", "slack:slack-adapter-test-1"])
+            # 3. Under default personal-assistant approval_policy='ask', NO internal mutations are silently added
+            rt_ask = json.loads((vigil_home / "engine" / "home" / "runtime.json").read_text(encoding="utf-8"))
+            self.assertEqual(rt_ask["allowed_mcp_mutations"], [])
+            # 4. Opting into preapprove_internal_context = true adds safe internal context + owner-DM mutations
+            (inst_cfg / "local.toml").write_text(
+                (inst_cfg / "local.toml").read_text(encoding="utf-8") + "preapprove_internal_context = true\n",
+                encoding="utf-8",
+            )
+            with patch("agent_pack.apply.subprocess.run", side_effect=_fake_run):
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="linux",
+                )
+            rt = json.loads((vigil_home / "engine" / "home" / "runtime.json").read_text(encoding="utf-8"))
+            self.assertIn("http://127.0.0.1:39791/context/mcp#slack_owner_message", rt["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:39791/context/mcp#slack_follow_up", rt["allowed_mcp_mutations"])
+            self.assertIn("https://127.0.0.1:45567/context/mcp#memory_remember", rt["allowed_mcp_mutations"])
+            # 5. Loopback server.public_url defaulted automatically
+            self.assertEqual(ai_cfg["config"]["server"]["public_url"], "https://127.0.0.1:45567")
+
 
 if __name__ == "__main__":
     unittest.main()

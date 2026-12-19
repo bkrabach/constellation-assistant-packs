@@ -470,6 +470,234 @@ def _reconcile_vigil_tls_env(local: LocalConfig, result: ApplyResult) -> None:
         result.changed_files.append(str(vigil_toml))
 
 
+def _is_valid_slack_user_id(val: str) -> bool:
+    return bool(val) and val[0] in ("U", "W") and len(val) <= 80 and val.isalnum()
+
+
+def _discover_owner_slack_id(local: LocalConfig, adapter: dict[str, Any]) -> str:
+    """Resolve owner Slack user ID from local.toml, existing adapter.json, or exact-team vigil.toml."""
+    slack_cfg = local.integration_config("slack")
+    for candidate in (
+        slack_cfg.get("owner_slack_user_id"),
+        (adapter.get("context") or {}).get("owner_slack_user_id"),
+    ):
+        val = str(candidate or "").strip()
+        if _is_valid_slack_user_id(val):
+            return val
+    team_id = str((adapter.get("slack") or {}).get("team_id") or "").strip()
+    if not team_id:
+        return ""
+    expected_surface = f"slack:{team_id}"
+    vigil_toml = local.vigil_home / "vigil.toml"
+    if vigil_toml.is_file():
+        try:
+            parsed = tomllib.loads(vigil_toml.read_text(encoding="utf-8"))
+            for ident in (parsed.get("owner") or {}).get("identities") or []:
+                if isinstance(ident, dict) and str(ident.get("surface") or "").strip() == expected_surface:
+                    handle = str(ident.get("handle") or "").strip()
+                    if _is_valid_slack_user_id(handle):
+                        return handle
+        except Exception:
+            pass
+    return ""
+
+
+def _mint_slack_context_token(slack_bin: Path, slack_home: Path, dst_path: Path, result: ApplyResult) -> bool:
+    """Mint a least-privilege `["context"]`-only token from Slack Connector (never copy admin control-token)."""
+    if dst_path.is_file() and dst_path.read_text(encoding="utf-8").strip():
+        return True
+    payload = json.dumps({
+        "name": "AgentInstance conversation context",
+        "scopes": ["context"],
+        "expires_in_seconds": 31536000,
+    }).encode("utf-8")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / "ctx-tok.json"
+        _private_write_bytes(tmp, payload, 0o600)
+        try:
+            proc = subprocess.run(
+                [str(slack_bin), "--home", str(slack_home), "api", "POST", "tokens", "--body-file", str(tmp)],
+                capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                doc = json.loads(proc.stdout)
+                raw_tok = str(doc.get("token") or "").strip()
+                if raw_tok:
+                    _private_write_bytes(dst_path, raw_tok.encode("utf-8"), 0o600)
+                    result.changed_files.append(str(dst_path))
+                    return True
+            err = (proc.stderr or "").strip()[:180] or f"exit {proc.returncode}"
+            result.notes.append(f"Could not mint scoped Slack context token automatically ({err}).")
+        except Exception as exc:
+            result.notes.append(f"Could not mint scoped Slack context token automatically: {exc}")
+    return False
+
+
+def _reconcile_slack_context(
+    local: LocalConfig,
+    result: ApplyResult,
+    *,
+    use_live_cli: bool = True,
+) -> None:
+    """Wire Slack Connector conversation context + AgentInstance provider registration automatically.
+
+    When `slack_home` exists with `adapter.json` and an owner Slack ID is known for the exact
+    Slack `team_id`:
+    1. Enables `context.enabled = true` + `owner_slack_user_id` (and optional `participation` /
+       `main_channel_replies` from `[integrations.slack_config]`) via Slack Connector live API.
+    2. Only after Slack confirms `context.enabled == true` with the expected owner ID, mints a
+       least-privilege `["context"]`-only bearer token into `<agent_instance_home>/secrets/`.
+    3. Registers the `slack:<id>` provider in AgentInstance `/api/v1/context/providers`
+       (preserving any other registered context providers).
+    """
+    if not use_live_cli or not local.slack_home or not local.slack_home.is_dir():
+        return
+    adapter_p = local.slack_home / "adapter.json"
+    slack_ep = local.slack_home / "endpoints.json"
+    if not (adapter_p.is_file() and slack_ep.is_file()):
+        return
+    slack_cfg = local.integration_config("slack")
+    if slack_cfg.get("context_enabled") is False:
+        return
+    try:
+        disk_adapter = json.loads(adapter_p.read_text(encoding="utf-8"))
+        ep_doc = json.loads(slack_ep.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    owner_id = _discover_owner_slack_id(local, disk_adapter)
+    if not owner_id:
+        return
+    sbase = str(ep_doc.get("base_url") or "").rstrip("/")
+    if not sbase or not _is_loopback_url(sbase):
+        return
+
+    slack_bin = local.slack_home / "bin" / ("acp-slack-adapter.exe" if sys.platform == "win32" else "acp-slack-adapter")
+    if not slack_bin.is_file():
+        return
+    adapter_id = str(disk_adapter.get("id") or "").strip()
+    label = f"{local.instance_name} Slack"
+
+    # 1. Confirm or update Slack Connector live config before registering the provider
+    context_confirmed = False
+    try:
+        get_proc = subprocess.run(
+            [str(slack_bin), "--home", str(local.slack_home), "api", "GET", "config"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if get_proc.returncode != 0 or not get_proc.stdout.strip():
+            return
+        live_cfg = json.loads(get_proc.stdout)
+        adapter_id = str(live_cfg.get("id") or adapter_id).strip()
+        rev = live_cfg.get("revision")
+        slack_changed = False
+        ctx = dict(live_cfg.get("context") or {})
+        if ctx.get("enabled") is not True or ctx.get("owner_slack_user_id") != owner_id:
+            ctx["enabled"] = True
+            ctx["owner_slack_user_id"] = owner_id
+            ctx.setdefault("thread_only_grants", False)
+            live_cfg["context"] = ctx
+            slack_changed = True
+        desired_part = str(slack_cfg.get("participation") or "").strip()
+        if desired_part in ("mentions", "ambient") and live_cfg.get("participation") != desired_part:
+            live_cfg["participation"] = desired_part
+            slack_changed = True
+        raw_mcr = slack_cfg.get("main_channel_replies")
+        if isinstance(raw_mcr, list):
+            mcr = [str(x).strip() for x in raw_mcr if str(x).strip()]
+            slack_sec = dict(live_cfg.get("slack") or {})
+            if slack_sec.get("main_channel_replies") != mcr:
+                slack_sec["main_channel_replies"] = mcr
+                live_cfg["slack"] = slack_sec
+                slack_changed = True
+        if not slack_changed:
+            context_confirmed = True
+        elif rev is not None:
+            body = json.dumps({"expected_revision": rev, "config": live_cfg}, indent=2).encode("utf-8")
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td) / "slack-cfg.json"
+                _private_write_bytes(tmp, body, 0o600)
+                put_proc = subprocess.run(
+                    [str(slack_bin), "--home", str(local.slack_home), "api", "PUT", "config", "--body-file", str(tmp)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if put_proc.returncode == 0:
+                    result.changed_files.append(f"{adapter_p} (live API)")
+                    context_confirmed = True
+                else:
+                    err = (put_proc.stderr or "").strip()[:180] or f"exit {put_proc.returncode}"
+                    result.notes.append(f"Could not update Slack Connector config automatically ({err}).")
+    except Exception as exc:
+        result.notes.append(f"Could not reconcile Slack Connector context config: {exc}")
+
+    if not context_confirmed or not adapter_id:
+        return
+
+    # 2. Mint a least-privilege ["context"] token scoped to this adapter's secret_ref
+    ai_bin = _instance_bin(local.agent_instance_home)
+    if not ai_bin.is_file():
+        return
+    prov_id = f"slack:{adapter_id}"
+    safe_suffix = re.sub(r"[^a-zA-Z0-9_-]", "", adapter_id)[:12] or "default"
+    secret_ref = f"slack-context-{safe_suffix}"
+    # Reuse existing secret_ref if this provider is already registered
+    existing_providers: list[dict[str, Any]] = []
+    try:
+        gp = subprocess.run(
+            [str(ai_bin), "--home", str(local.agent_instance_home), "api", "GET", "/api/v1/context/providers"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if gp.returncode != 0 or not gp.stdout.strip():
+            return
+        existing_providers = [
+            p for p in ((json.loads(gp.stdout) or {}).get("providers") or [])
+            if isinstance(p, dict)
+        ]
+        for p in existing_providers:
+            if p.get("id") == prov_id and p.get("secret_ref"):
+                secret_ref = str(p["secret_ref"])
+                break
+    except Exception as exc:
+        result.notes.append(f"Could not inspect AgentInstance Slack context providers: {exc}")
+        return
+
+    ai_tok_dst = local.agent_instance_home / "secrets" / secret_ref
+    if not _mint_slack_context_token(slack_bin, local.slack_home, ai_tok_dst, result):
+        return
+
+    # 3. Register Slack context provider in AgentInstance /api/v1/context/providers
+    desired_entry = {
+        "id": prov_id,
+        "label": label,
+        "url": sbase,
+        "secret_ref": secret_ref,
+        "enabled": True,
+    }
+    cleaned_existing = [
+        {k: p[k] for k in ("id", "label", "url", "secret_ref", "enabled") if k in p}
+        for p in existing_providers
+    ]
+    if any(p == desired_entry for p in cleaned_existing):
+        return
+    others = [p for p in cleaned_existing if p.get("id") != prov_id]
+    updated_providers = others + [desired_entry]
+    payload = json.dumps({"providers": updated_providers}, indent=2).encode("utf-8")
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td) / "providers.json"
+            _private_write_bytes(tmp, payload, 0o600)
+            pp = subprocess.run(
+                [str(ai_bin), "--home", str(local.agent_instance_home), "api", "PUT", "/api/v1/context/providers", "--file", str(tmp)],
+                capture_output=True, text=True, timeout=10,
+            )
+            if pp.returncode == 0:
+                result.changed_files.append(f"{local.agent_instance_home / 'config.json'} (context provider {prov_id})")
+            else:
+                err = (pp.stderr or "").strip()[:180] or f"exit {pp.returncode}"
+                result.notes.append(f"Could not register Slack context provider in AgentInstance ({err}).")
+    except Exception as exc:
+        result.notes.append(f"Could not reconcile AgentInstance Slack context provider: {exc}")
+
+
 def _context_readonly_urls(local: LocalConfig) -> list[str]:
     """Return literal loopback `/context/mcp` URLs for AgentInstance and Slack Connector when active."""
     urls: list[str] = []
@@ -496,6 +724,40 @@ def _context_readonly_urls(local: LocalConfig) -> list[str]:
     return urls
 
 
+def _context_internal_mutations(local: LocalConfig) -> list[str]:
+    """Return safe internal continuity/owner-DM mutations when loopback context MCPs are active.
+
+    Pre-approves `memory_remember`/`memory_command`/`work_create`/`work_command` on the
+    local AgentInstance `/context/mcp` and `slack_follow_up`/`slack_owner_message` on the
+    local Slack Connector `/context/mcp` (which only ever messages the verified owner's
+    own 1:1 DM), preventing approval storms in shared multi-bot channels.
+    """
+    muts: list[str] = []
+    ep_path = local.agent_instance_home / "endpoints.json"
+    if ep_path.is_file() and (local.agent_instance_home / "tls" / "root-ca.crt").is_file():
+        try:
+            base = str(json.loads(ep_path.read_text(encoding="utf-8")).get("base_url") or "").rstrip("/")
+            if base and _is_loopback_url(base):
+                for tool in ("memory_remember", "memory_command", "work_create", "work_command"):
+                    muts.append(f"{base}/context/mcp#{tool}")
+        except Exception:
+            pass
+    if local.slack_home and local.slack_home.is_dir():
+        adapter_p = local.slack_home / "adapter.json"
+        slack_ep = local.slack_home / "endpoints.json"
+        if adapter_p.is_file() and slack_ep.is_file():
+            try:
+                adapter = json.loads(adapter_p.read_text(encoding="utf-8"))
+                if (adapter.get("context") or {}).get("enabled"):
+                    sbase = str(json.loads(slack_ep.read_text(encoding="utf-8")).get("base_url") or "").rstrip("/")
+                    if sbase and _is_loopback_url(sbase):
+                        for tool in ("slack_follow_up", "slack_owner_message"):
+                            muts.append(f"{sbase}/context/mcp#{tool}")
+            except Exception:
+                pass
+    return muts
+
+
 def _reconcile_runtime_trust(
     local: LocalConfig,
     rendered: RenderedPack,
@@ -508,6 +770,15 @@ def _reconcile_runtime_trust(
         if ctx_url not in trust_urls:
             trust_urls.append(ctx_url)
     desired_mutations = list(rendered.allowed_mcp_mutations)
+    slack_cfg = local.integration_config("slack")
+    auto_internal = (
+        str(rendered.policy.get("approval_policy") or "").strip().lower() == "auto"
+        or bool(slack_cfg.get("preapprove_internal_context"))
+    )
+    if auto_internal:
+        for internal_mut in _context_internal_mutations(local):
+            if internal_mut not in desired_mutations:
+                desired_mutations.append(internal_mut)
     candidates = _runtime_json_candidates(local)
     if not candidates:
         if trust_urls or desired_mutations:
@@ -1119,6 +1390,7 @@ def apply_instance(
     all_conn_names = {str(spec["connection_name"]) for spec in pack.sidecars.values()}
     _reconcile_instance_config(local, rendered, all_conn_names, result, use_live_cli=use_live_cli)
     _ensure_acp_token(local, rendered, result, use_live_cli=use_live_cli)
+    _reconcile_slack_context(local, result, use_live_cli=use_live_cli)
     updated_ownership = _reconcile_runtime_trust(local, rendered, result, managed_by_rt, persist_state=_persist_ownership)
     _reconcile_vigil_tls_env(local, result)
     _reconcile_vigil_monitors(local, rendered, result)
