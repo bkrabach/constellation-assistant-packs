@@ -625,6 +625,96 @@ class ApplyAndSyncTests(unittest.TestCase):
             self.assertNotIn("http://127.0.0.1:47910/mcp#create_entity", rt_recovered["allowed_mcp_mutations"])
             self.assertIn("http://127.0.0.1:47910/mcp#do_action", rt_recovered["allowed_mcp_mutations"])
 
+    def test_approval_policy_delegation_exact_id_opt_out_and_stale_filtering(self) -> None:
+        from agent_pack.apply import ApplyResult, _reconcile_approval_policy_delegation
+        from agent_pack.pack import LocalConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ai_home = tmp / "ai"
+            slack_home = tmp / "slack"
+            (ai_home / "bin").mkdir(parents=True)
+            (ai_home / "secrets").mkdir(parents=True)
+            slack_home.mkdir(parents=True)
+            ai_bin = ai_home / "bin" / "agent-instance"
+            ai_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            ai_bin.chmod(0o755)
+            (ai_home / "secrets" / "acp-token").write_text("tok-secret", encoding="utf-8")
+            (ai_home / "secrets" / "acp-token.id").write_text("tok-local-1\n", encoding="utf-8")
+
+            def make_local(slack_cfg: dict[str, object] | None = None) -> LocalConfig:
+                return LocalConfig(
+                    pack="packs/personal-assistant",
+                    repo_path=tmp,
+                    slug="nova",
+                    instance_name="Nova",
+                    agent_instance_home=ai_home,
+                    vigil_home=tmp / "vigil",
+                    owner_name="Alex",
+                    owner_email="alex@example.com",
+                    timezone="UTC",
+                    slack_home=slack_home,
+                    integrations={"slack": True, "slack_config": slack_cfg or {}},
+                )
+
+            # 1. Delegates exact recorded token ID, strips expired existing ID, preserves valid existing ID and mode
+            put_bodies: list[dict[str, object]] = []
+            pol_doc: dict[str, object] = {
+                "revision": 4,
+                "mode": "ask",
+                "delegated_clients": ["tok-expired", "tok-kept"],
+                "clients": [
+                    {"id": "tok-local-1", "name": "Renamed custom token", "delegated": False},
+                    {"id": "tok-kept", "name": "Other valid delegate", "delegated": True},
+                    {"id": "tok-rogue", "name": "Remote Slack ACP laptop", "delegated": False},
+                ],
+            }
+
+            def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if "GET" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(pol_doc), stderr="")
+                if "PUT" in cmd:
+                    body = json.loads(Path(cmd[cmd.index("--file") + 1]).read_text(encoding="utf-8"))
+                    put_bodies.append(body)
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+                raise AssertionError(cmd)
+
+            res = ApplyResult(slug="nova", pack_id="personal-assistant", pack_version="1.0")
+            with mock.patch("agent_pack.apply.subprocess.run", side_effect=fake_run):
+                _reconcile_approval_policy_delegation(make_local(), res, use_live_cli=True)
+            self.assertEqual(len(put_bodies), 1)
+            self.assertEqual(put_bodies[0]["expected_revision"], 4)
+            self.assertEqual(put_bodies[0]["mode"], "ask")
+            self.assertEqual(put_bodies[0]["delegated_clients"], ["tok-kept", "tok-local-1"])
+
+            # 2. Already-delegated local token alongside a stale expired ID still prunes the stale ID
+            pol_doc["delegated_clients"] = ["tok-local-1", "tok-expired"]
+            res_stale = ApplyResult(slug="nova", pack_id="personal-assistant", pack_version="1.0")
+            with mock.patch("agent_pack.apply.subprocess.run", side_effect=fake_run):
+                _reconcile_approval_policy_delegation(make_local(), res_stale, use_live_cli=True)
+            self.assertEqual(len(put_bodies), 2)
+            self.assertEqual(put_bodies[1]["delegated_clients"], ["tok-local-1"])
+
+            # 3. Explicit opt-out (delegate_slack_approvals = false) skips without calling CLI
+            res_opt = ApplyResult(slug="nova", pack_id="personal-assistant", pack_version="1.0")
+            with mock.patch("agent_pack.apply.subprocess.run") as mrun:
+                _reconcile_approval_policy_delegation(
+                    make_local({"delegate_slack_approvals": False}), res_opt, use_live_cli=True
+                )
+            mrun.assert_not_called()
+
+            # 4. Without acp-token.id and with two identical default names -> skips with diagnostic note
+            (ai_home / "secrets" / "acp-token.id").unlink()
+            pol_doc["clients"] = [
+                {"id": "tok-a", "name": "Local default ACP (Tools + Owner Context)", "delegated": False},
+                {"id": "tok-b", "name": "Local default ACP (Tools + Owner Context)", "delegated": False},
+            ]
+            res_ambig = ApplyResult(slug="nova", pack_id="personal-assistant", pack_version="1.0")
+            with mock.patch("agent_pack.apply.subprocess.run", side_effect=fake_run):
+                _reconcile_approval_policy_delegation(make_local(), res_ambig, use_live_cli=True)
+            self.assertEqual(len(put_bodies), 2)  # no new PUT!
+            self.assertTrue(any("could not uniquely identify" in n for n in res_ambig.notes))
+
 
 if __name__ == "__main__":
     unittest.main()

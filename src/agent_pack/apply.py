@@ -407,8 +407,15 @@ def _ensure_acp_token(
             if proc.returncode == 0 and proc.stdout.strip():
                 doc = json.loads(proc.stdout)
                 raw_tok = str(doc.get("token") or "").strip()
+                raw_id = str(doc.get("id") or "").strip()
                 if raw_tok:
                     _private_write_bytes(token_path, raw_tok.encode("utf-8"), 0o600)
+                    if raw_id:
+                        _private_write_bytes(
+                            local.agent_instance_home / "secrets" / "acp-token.id",
+                            (raw_id + "\n").encode("utf-8"),
+                            0o600,
+                        )
                     result.changed_files.append(str(token_path))
                     return
             err = (proc.stderr or "").strip()[:200] or f"exit {proc.returncode}"
@@ -696,6 +703,95 @@ def _reconcile_slack_context(
                 result.notes.append(f"Could not register Slack context provider in AgentInstance ({err}).")
     except Exception as exc:
         result.notes.append(f"Could not reconcile AgentInstance Slack context provider: {exc}")
+
+
+def _reconcile_approval_policy_delegation(
+    local: LocalConfig,
+    result: ApplyResult,
+    *,
+    use_live_cli: bool = True,
+) -> None:
+    """Delegate the exact local ACP token in AgentInstance /api/v1/approval-policy.
+
+    AgentInstance only offers 'Always allow' (`allow_always`) on Slack/ACP permission
+    cards when the connecting ACP token ID is listed in `delegated_clients`.
+
+    Safety constraints:
+    - Opt-out via `[integrations.slack_config] delegate_slack_approvals = false`.
+    - Matches ONLY the verified local token ID recorded in `secrets/acp-token.id`, or
+      when `secrets/acp-token` exists, a unique exact name match on
+      `"Local default ACP (Tools + Owner Context)"` — never broad substring matches.
+    - Preserves existing `mode` and valid existing `delegated_clients` (filtering out
+      expired/revoked IDs so optimistic-locked PUTs converge cleanly).
+    """
+    if not use_live_cli or not (local.slack_home and local.slack_home.is_dir()):
+        return
+    slack_cfg = local.integration_config("slack")
+    if slack_cfg.get("delegate_slack_approvals") is False:
+        return
+    ai_bin = _instance_bin(local.agent_instance_home)
+    if not ai_bin.is_file():
+        return
+    token_path = local.agent_instance_home / "secrets" / "acp-token"
+    token_id_path = local.agent_instance_home / "secrets" / "acp-token.id"
+    if not token_path.is_file() or not token_path.read_text(encoding="utf-8").strip():
+        return
+    try:
+        gp = subprocess.run(
+            [str(ai_bin), "--home", str(local.agent_instance_home), "api", "GET", "/api/v1/approval-policy"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if gp.returncode != 0 or not gp.stdout.strip():
+            err = (gp.stderr or "").strip()[:180] or f"exit {gp.returncode}"
+            result.notes.append(f"Could not read AgentInstance approval-policy ({err}).")
+            return
+        pol = json.loads(gp.stdout)
+        clients = [c for c in (pol.get("clients") or []) if isinstance(c, dict) and c.get("id")]
+        valid_ids = {str(c["id"]) for c in clients}
+
+        target_id = ""
+        if token_id_path.is_file():
+            recorded = token_id_path.read_text(encoding="utf-8").strip()
+            if recorded in valid_ids:
+                target_id = recorded
+        if not target_id:
+            exact = [
+                str(c["id"])
+                for c in clients
+                if str(c.get("name") or "") == "Local default ACP (Tools + Owner Context)"
+            ]
+            if len(exact) == 1:
+                target_id = exact[0]
+        if not target_id:
+            result.notes.append(
+                "Skipped automatic approval-policy delegation: could not uniquely identify the local ACP token ID."
+            )
+            return
+
+        existing_raw = [str(x) for x in (pol.get("delegated_clients") or []) if str(x)]
+        existing_valid = [x for x in existing_raw if x in valid_ids]
+        desired = sorted(set(existing_valid) | {target_id})
+        if desired == sorted(existing_raw):
+            return
+        payload = json.dumps({
+            "expected_revision": pol["revision"],
+            "mode": pol.get("mode", "ask"),
+            "delegated_clients": desired,
+        }, indent=2).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td) / "approval-policy.json"
+            _private_write_bytes(tmp, payload, 0o600)
+            pp = subprocess.run(
+                [str(ai_bin), "--home", str(local.agent_instance_home), "api", "PUT", "/api/v1/approval-policy", "--file", str(tmp)],
+                capture_output=True, text=True, timeout=10,
+            )
+            if pp.returncode == 0:
+                result.changed_files.append("AgentInstance approval-policy (delegated_clients)")
+            else:
+                err = (pp.stderr or "").strip()[:180] or f"exit {pp.returncode}"
+                result.notes.append(f"Could not update AgentInstance approval-policy delegated_clients ({err}).")
+    except Exception as exc:
+        result.notes.append(f"Could not reconcile AgentInstance approval-policy delegated_clients: {exc}")
 
 
 def _context_readonly_urls(local: LocalConfig) -> list[str]:
@@ -1391,6 +1487,7 @@ def apply_instance(
     _reconcile_instance_config(local, rendered, all_conn_names, result, use_live_cli=use_live_cli)
     _ensure_acp_token(local, rendered, result, use_live_cli=use_live_cli)
     _reconcile_slack_context(local, result, use_live_cli=use_live_cli)
+    _reconcile_approval_policy_delegation(local, result, use_live_cli=use_live_cli)
     updated_ownership = _reconcile_runtime_trust(local, rendered, result, managed_by_rt, persist_state=_persist_ownership)
     _reconcile_vigil_tls_env(local, result)
     _reconcile_vigil_monitors(local, rendered, result)
