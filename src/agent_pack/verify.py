@@ -345,10 +345,82 @@ def _check_slack_connector(local: LocalConfig, timeout_s: float) -> CheckResult 
             ok=healthy,
             optional=True,
             detail=f"runtime={rt_state}, slack={conn_state}",
-            remedy="" if healthy else "Open the Slack Connector's authenticated setup URL to complete authorization.",
+            remedy="" if healthy else (
+                f'Run `"{exe}" --home "{local.slack_home}" api POST setup/slack --body-file <authorize.json>` '
+                '(with `{"action":"authorize"}`; works locally or remotely) or open the connector\'s authenticated setup URL.'
+            ),
         )
     except Exception as exc:
         return CheckResult(name="slack_connector", ok=False, optional=True, detail=f"Slack status check failed: {exc}")
+
+
+def _extract_home_arg(args: list[Any]) -> str | None:
+    for i, arg in enumerate(args):
+        s = str(arg)
+        if s == "--home" and i + 1 < len(args):
+            return str(args[i + 1])
+        if s.startswith("--home="):
+            return s.split("=", 1)[1]
+    return None
+
+
+def _check_slack_acp_target(local: LocalConfig) -> CheckResult | None:
+    if not local.slack_home or not local.slack_home.is_dir():
+        return None
+    adapter_path = local.slack_home / "adapter.json"
+    if not adapter_path.is_file():
+        return None
+    try:
+        adapter = json.loads(adapter_path.read_text(encoding="utf-8"))
+        acp = adapter.get("acp") or {}
+        cmd = str(acp.get("command") or "").strip()
+        args = list(acp.get("args") or [])
+    except Exception as exc:
+        return CheckResult(
+            name="slack_acp_target",
+            ok=False,
+            optional=True,
+            detail=f"Invalid adapter.json: {exc}",
+            remedy=f"Repair or regenerate {adapter_path}.",
+        )
+    if not cmd:
+        return CheckResult(
+            name="slack_acp_target",
+            ok=False,
+            optional=True,
+            detail="Slack Connector acp.command is empty",
+            remedy=f"Configure acp.command in {adapter_path} before completing Slack setup.",
+        )
+    cmd_path = Path(cmd).expanduser()
+    cmd_name = cmd_path.name.lower()
+    ai_bin = local.agent_instance_home / "bin" / ("agent-instance.exe" if sys.platform == "win32" else "agent-instance")
+    if ai_bin.is_file() and "vigil" in cmd_name and "agent-instance" not in cmd_name:
+        return CheckResult(
+            name="slack_acp_target",
+            ok=False,
+            optional=True,
+            detail=f"Slack points directly to {cmd_name} (bypasses AgentInstance config.json pack instructions)",
+            remedy=f'Point Slack Connector acp.command to "{ai_bin}" with args ["acp", "--home", "{local.agent_instance_home}"], and point AgentInstance backend at Vigil.',
+        )
+    if not cmd_path.is_file():
+        return CheckResult(
+            name="slack_acp_target",
+            ok=False,
+            optional=True,
+            detail=f"Slack Connector acp.command does not exist: {cmd}",
+            remedy=f"Update acp.command in {adapter_path} to a valid executable.",
+        )
+    if "agent-instance" in cmd_name:
+        home_arg = _extract_home_arg(args)
+        if not home_arg or Path(home_arg).expanduser().resolve() != local.agent_instance_home.resolve():
+            return CheckResult(
+                name="slack_acp_target",
+                ok=False,
+                optional=True,
+                detail=f"Slack Connector agent-instance --home ({home_arg or 'missing'}) does not match {local.agent_instance_home}",
+                remedy=f'Set acp.args to ["acp", "--home", "{local.agent_instance_home}"] in {adapter_path}.',
+            )
+    return CheckResult(name="slack_acp_target", ok=True, optional=True, detail=f"ACP target: {cmd_name}")
 
 
 def verify_instance(
@@ -404,6 +476,9 @@ def verify_instance(
     slack_res = _check_slack_connector(local, timeout_s)
     if slack_res is not None:
         report.checks.append(slack_res)
+    slack_target = _check_slack_acp_target(local)
+    if slack_target is not None:
+        report.checks.append(slack_target)
 
     if check_versions:
         for cv in check_component_versions(local, check_remote=True, timeout_s=min(timeout_s, 8.0)):

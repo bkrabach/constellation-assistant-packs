@@ -14,7 +14,7 @@ from .pack import config_dir_for, load_local_config
 @dataclass
 class SyncResult:
     slug: str
-    status: str  # "up_to_date" | "updated" | "offline"
+    status: str  # "up_to_date" | "updated" | "deferred" | "offline"
     previous_sha: str | None
     current_sha: str | None
     applied: ApplyResult | None = None
@@ -74,6 +74,16 @@ def sync_instance(
         run_npm=run_npm,
         agent_pack_bin=agent_pack_bin,
     )
+    if applied.incomplete:
+        return SyncResult(
+            slug=slug,
+            status="deferred",
+            previous_sha=last_sha,
+            current_sha=last_sha,
+            applied=applied,
+            message=f"Deferred {head[:8]} (incomplete apply; will retry on next sync)",
+        )
+
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     state["synced_sha"] = head
     state["synced_at"] = datetime.now(timezone.utc).isoformat()

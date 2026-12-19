@@ -94,6 +94,13 @@ def _write_local_toml(path: Path, data: dict) -> None:
             f'link_file = {json.dumps(integ["reach_link_file"])}',
             "",
         ])
+    if integ.get("github"):
+        lines.extend([
+            "[integrations.github_config]",
+            f'identity = {json.dumps(integ.get("github_identity") or "gh", ensure_ascii=False)}',
+            f'repos = {json.dumps(list(integ.get("github_repos") or []), ensure_ascii=False)}',
+            "",
+        ])
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     body = ("\n".join(lines) + "\n").encode("utf-8")
     if os.name == "posix":
@@ -148,7 +155,7 @@ def doctor() -> None:
 @click.option("--interval", "interval_seconds", default=DEFAULT_SYNC_INTERVAL_S, show_default=True, help="Auto-sync interval in seconds (default 1800 = 30m).")
 @click.option("--name", "instance_name", default=None, help="Assistant display name.")
 @click.option("--owner-name", default=None, help="Your display name.")
-@click.option("--owner-email", default=None, help="Your work email.")
+@click.option("--owner-email", default=None, help="Your email (optional for personal pack).")
 @click.option("--timezone", "tz", default=None, help="IANA timezone (e.g. America/Los_Angeles).")
 @click.option("--agent-instance-home", default=None, help="Override AgentInstance home directory.")
 @click.option("--vigil-home", default=None, help="Override Vigil home directory.")
@@ -161,6 +168,8 @@ def doctor() -> None:
 @click.option("--ado-tenant", default="", help="Optional Azure Entra tenant ID.")
 @click.option("--azure-readonly/--no-azure-readonly", default=None, help="Enable Azure read-only MCP.")
 @click.option("--github/--no-github", default=None, help="Enable Vigil built-in GitHub integration.")
+@click.option("--github-identity", default="gh", type=click.Choice(["gh", "token", "app"]), show_default=True, help="Vigil GitHub identity.")
+@click.option("--github-repo", "github_repos", multiple=True, help="Allowed read-only GitHub repo glob (repeatable, e.g. owner/*).")
 @click.option("--yes", "-y", is_flag=True, help="Non-interactive mode: accept defaults for any omitted options.")
 @click.option("--no-apply", is_flag=True, help="Write local.toml without applying immediately.")
 def init(
@@ -183,6 +192,8 @@ def init(
     ado_tenant: str,
     azure_readonly: bool | None,
     github: bool | None,
+    github_identity: str,
+    github_repos: tuple[str, ...],
     yes: bool,
     no_apply: bool,
 ) -> None:
@@ -191,7 +202,7 @@ def init(
     instance_name = instance_name or ("Assistant" if yes else click.prompt("Assistant name", default="Assistant"))
     slug = slugify(instance_name)
     owner_name = owner_name or (os.environ.get("USER") or os.environ.get("USERNAME") or "Owner" if yes else click.prompt("Your display name"))
-    owner_email = owner_email if owner_email is not None else ("" if yes else click.prompt("Work email", default=""))
+    owner_email = owner_email if owner_email is not None else ("" if yes else click.prompt("Email (optional for personal pack)", default=""))
     tz = tz or (_detect_timezone() if yes else click.prompt("Timezone", default=_detect_timezone()))
 
     def_ai = str(default_agent_instance_home(slug, plat))
@@ -213,6 +224,7 @@ def init(
         ado_tenant = click.prompt("Azure Entra tenant ID (optional)", default="")
     azure_on = (False if yes else click.confirm("Enable Azure read-only MCP?", default=False)) if azure_readonly is None else azure_readonly
     github_on = (False if yes else click.confirm("Enable Vigil built-in GitHub?", default=False)) if github is None else github
+    gh_repos = [r.strip() for r in github_repos if r.strip()]
 
     cfg_dir = config_dir_for(slug, config_root)
     local_toml = cfg_dir / "local.toml"
@@ -239,6 +251,8 @@ def init(
             "ado_tenant": ado_tenant,
             "azure_readonly": azure_on,
             "github": github_on,
+            "github_identity": github_identity,
+            "github_repos": gh_repos,
         },
     })
     local_instr = cfg_dir / "local-instructions.md"
@@ -285,6 +299,8 @@ def sync(slug: str, config_root: Path, force: bool, no_services: bool) -> None:
             click.echo(f"  updated: {f}")
         for svc in res.applied.restarted_services:
             click.echo(f"  reloaded: {svc}")
+        for note in res.applied.notes:
+            click.echo(f"  note: {note}")
 
 
 @main.command()

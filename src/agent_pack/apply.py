@@ -6,11 +6,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from typing import Any
 
 from .pack import LocalConfig, RenderedPack, config_dir_for, load_local_config, load_pack, render_pack
@@ -24,6 +26,8 @@ from .services import ServiceDef, reconcile_services, to_launchd_plist
 
 MONITOR_START = "# --- agent-pack managed monitors (start) ---"
 MONITOR_END = "# --- agent-pack managed monitors (end) ---"
+GITHUB_START = "# --- agent-pack managed github (start) ---"
+GITHUB_END = "# --- agent-pack managed github (end) ---"
 
 
 @dataclass
@@ -34,6 +38,7 @@ class ApplyResult:
     changed_files: list[str] = field(default_factory=list)
     restarted_services: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    incomplete: bool = False
 
 
 def _private_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> bool:
@@ -87,12 +92,14 @@ def _get_live_instance_config(agent_instance_home: Path) -> dict[str, Any] | Non
     try:
         proc = subprocess.run(
             [str(exe), "--home", str(agent_instance_home), "api", "GET", "/api/v1/config"],
-            capture_output=True, text=True, timeout=8,
+            capture_output=True, text=True, timeout=10,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             doc = json.loads(proc.stdout)
             if isinstance(doc, dict) and isinstance(doc.get("config"), dict):
                 return doc
+    except subprocess.TimeoutExpired:
+        return {"_timeout": True}
     except Exception:
         pass
     return None
@@ -118,20 +125,21 @@ def _put_live_instance_config(agent_instance_home: Path, expected_revision: int,
     return None
 
 
-def _reconcile_instance_config(
+def _toml_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _toml_str_list(values: list[str]) -> str:
+    return "[" + ", ".join(_toml_str(v) for v in values) + "]"
+
+
+def _compute_instance_config_update(
+    doc: dict[str, Any],
     local: LocalConfig,
     rendered: RenderedPack,
     all_pack_connection_names: set[str],
-    result: ApplyResult,
-) -> None:
-    cfg_path = local.agent_instance_home / "config.json"
-    if not cfg_path.is_file():
-        result.notes.append(f"Skipped missing AgentInstance config: {cfg_path}")
-        return
-    disk_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
-    live_doc = _get_live_instance_config(local.agent_instance_home)
-    using_live = live_doc is not None
-    doc = live_doc if using_live else disk_doc
+    cfg_path: Path,
+) -> tuple[dict[str, Any], bool]:
     cfg = doc.get("config")
     if not isinstance(cfg, dict):
         raise ValueError(f"Unexpected config.json structure in {cfg_path}")
@@ -167,39 +175,210 @@ def _reconcile_instance_config(
     if existing != new_connections:
         cfg["tool_connections"] = new_connections
         changed = True
+    return cfg, changed
 
-    # Also repair prior disk-vs-live drift even if live config already matched desired content.
-    rev_drifted = using_live and int(disk_doc.get("revision") or 0) != int(doc.get("revision") or 0)
-    if changed or rev_drifted:
-        if using_live:
-            updated = _put_live_instance_config(local.agent_instance_home, int(doc.get("revision") or 0), cfg)
+
+def _reconcile_instance_config(
+    local: LocalConfig,
+    rendered: RenderedPack,
+    all_pack_connection_names: set[str],
+    result: ApplyResult,
+    *,
+    use_live_cli: bool = True,
+) -> None:
+    cfg_path = local.agent_instance_home / "config.json"
+    if not cfg_path.is_file():
+        result.notes.append(f"Skipped missing AgentInstance config: {cfg_path}")
+        return
+    disk_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+    live_doc = _get_live_instance_config(local.agent_instance_home) if use_live_cli else None
+
+    if isinstance(live_doc, dict) and live_doc.get("_timeout"):
+        result.incomplete = True
+        result.notes.append(
+            f"Live AgentInstance GET /api/v1/config timed out for {cfg_path}; skipped blind disk overwrite."
+        )
+        return
+
+    if live_doc is not None:
+        for attempt in range(2):
+            current = live_doc if attempt == 0 else _get_live_instance_config(local.agent_instance_home)
+            if current is None or current.get("_timeout"):
+                result.incomplete = True
+                result.notes.append(
+                    f"Live AgentInstance GET /api/v1/config failed on retry for {cfg_path}; skipped blind disk overwrite."
+                )
+                return
+            cfg, changed = _compute_instance_config_update(
+                current, local, rendered, all_pack_connection_names, cfg_path
+            )
+            rev_drifted = int(disk_doc.get("revision") or 0) != int(current.get("revision") or 0)
+            if not (changed or rev_drifted):
+                return
+            updated = _put_live_instance_config(
+                local.agent_instance_home,
+                int(current.get("revision") or 0),
+                cfg,
+            )
             if updated is not None:
                 result.changed_files.append(f"{cfg_path} (live API rev {updated.get('revision')})")
                 return
-            result.notes.append("Live AgentInstance PUT /api/v1/config failed; fell back to disk write (restart AgentInstance to adopt).")
+        result.incomplete = True
+        result.notes.append(
+            "Live AgentInstance PUT /api/v1/config rejected update; skipped blind disk overwrite to preserve concurrent edits."
+        )
+        return
+
+    doc = disk_doc
+    _, changed = _compute_instance_config_update(
+        doc, local, rendered, all_pack_connection_names, cfg_path
+    )
+    if changed:
         doc["revision"] = int(doc.get("revision") or 0) + 1
         data = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
         if _private_write_bytes(cfg_path, data, 0o600):
             result.changed_files.append(str(cfg_path))
 
 
+def _runtime_json_candidates(local: LocalConfig) -> list[Path]:
+    raw = [
+        local.agent_instance_home / "engine" / "runtime.json",
+        local.agent_instance_home / "engine" / "home" / "runtime.json",
+        local.vigil_home / "engine" / "home" / "runtime.json",
+    ]
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for p in raw:
+        if p.is_file():
+            resolved = p.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(p)
+    return found
+
+
 def _reconcile_runtime_trust(local: LocalConfig, rendered: RenderedPack, result: ApplyResult) -> None:
-    rt_path = local.agent_instance_home / "engine" / "runtime.json"
-    if not rt_path.is_file():
-        result.notes.append(f"Skipped missing engine runtime.json: {rt_path}")
+    trust_urls = [str(spec["url"]) for spec in rendered.sidecars.values() if spec.get("trust_readonly")]
+    candidates = _runtime_json_candidates(local)
+    if not candidates:
+        if trust_urls:
+            result.notes.append(
+                f"Skipped missing engine runtime.json (checked {local.agent_instance_home / 'engine'} and {local.vigil_home / 'engine' / 'home'})"
+            )
         return
-    rt = json.loads(rt_path.read_text(encoding="utf-8"))
-    trusted = list(rt.get("trusted_mcp_readonly_urls") or [])
-    added = False
-    for spec in rendered.sidecars.values():
-        if spec.get("trust_readonly") and spec["url"] not in trusted:
-            trusted.append(spec["url"])
-            added = True
-    if added:
-        rt["trusted_mcp_readonly_urls"] = trusted
-        data = (json.dumps(rt, indent=2) + "\n").encode("utf-8")
-        if _private_write_bytes(rt_path, data, 0o600):
-            result.changed_files.append(str(rt_path))
+    if not trust_urls:
+        return
+    for rt_path in candidates:
+        rt = json.loads(rt_path.read_text(encoding="utf-8"))
+        trusted = list(rt.get("trusted_mcp_readonly_urls") or [])
+        added = False
+        for url in trust_urls:
+            if url not in trusted:
+                trusted.append(url)
+                added = True
+        if added:
+            rt["trusted_mcp_readonly_urls"] = trusted
+            data = (json.dumps(rt, indent=2) + "\n").encode("utf-8")
+            if _private_write_bytes(rt_path, data, 0o600):
+                result.changed_files.append(str(rt_path))
+
+
+def _splice_managed_block(original: str, start_marker: str, end_marker: str, block: str) -> str:
+    """Insert, replace, or remove a marker-delimited TOML block with canonical blank-line spacing."""
+    if start_marker in original and end_marker in original:
+        before, rest = original.split(start_marker, 1)
+        _, after = rest.split(end_marker, 1)
+        head = before.rstrip()
+        tail = after.strip("\n")
+        parts = [p for p in (head, block.strip("\n"), tail) if p]
+        return "\n\n".join(parts) + "\n"
+    if not block:
+        return original
+    head = original.rstrip()
+    parts = [p for p in (head, block.strip("\n")) if p]
+    return "\n\n".join(parts) + "\n"
+
+
+def _format_github_toml(identity: str, repos: list[str]) -> str:
+    lines = [
+        GITHUB_START,
+        "[github]",
+        "enabled = true",
+        f"identity = {_toml_str(identity)}",
+        f"repos = {_toml_str_list(repos)}",
+        GITHUB_END,
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _has_unmanaged_github_section(text: str) -> bool:
+    stripped = _splice_managed_block(text, GITHUB_START, GITHUB_END, "")
+    try:
+        parsed = tomllib.loads(stripped)
+        return "github" in parsed
+    except tomllib.TOMLDecodeError:
+        return bool(re.search(r'^\s*(\[\s*"?github"?\s*\]|github\s*[.=])', stripped, re.MULTILINE))
+
+
+def _reconcile_vigil_github(local: LocalConfig, result: ApplyResult) -> None:
+    vigil_toml = local.vigil_home / "vigil.toml"
+    if not vigil_toml.is_file():
+        return
+    original = vigil_toml.read_text(encoding="utf-8")
+    enabled = local.integration_enabled("github")
+
+    if not enabled:
+        if GITHUB_START in original and GITHUB_END in original:
+            updated = _splice_managed_block(original, GITHUB_START, GITHUB_END, "")
+            try:
+                tomllib.loads(updated)
+            except tomllib.TOMLDecodeError as exc:
+                result.incomplete = True
+                result.notes.append(f"Skipped removing [github] from {vigil_toml}: merged TOML would be invalid ({exc}).")
+                return
+            if updated != original and _private_write_bytes(vigil_toml, updated.encode("utf-8"), 0o600):
+                result.changed_files.append(str(vigil_toml))
+                result.notes.append("Removed managed [github] section from vigil.toml; run `vigil engine apply` and restart Vigil.")
+        return
+
+    gh_cfg = local.integration_config("github")
+    if _has_unmanaged_github_section(original):
+        if gh_cfg.get("repos"):
+            result.notes.append(
+                f"Preserved hand-edited [github] section in {vigil_toml} (ignored [integrations.github_config] in local.toml)."
+            )
+        return
+
+    identity = str(gh_cfg.get("identity") or "gh").strip() or "gh"
+    if identity not in ("gh", "token", "app"):
+        raise ValueError(f"Unsupported [integrations.github_config] identity: {identity!r} (expected 'gh', 'token', or 'app')")
+    raw_repos = gh_cfg.get("repos")
+    if raw_repos is None:
+        repos: list[str] = []
+    elif isinstance(raw_repos, list):
+        repos = [str(r).strip() for r in raw_repos if str(r).strip()]
+    else:
+        raise ValueError(f"[integrations.github_config] repos must be a list of 'owner/repo' globs, got {type(raw_repos).__name__}")
+    for repo_glob in repos:
+        if "/" not in repo_glob:
+            raise ValueError(f"Invalid GitHub repo entry {repo_glob!r}: expected 'owner/repo' or 'owner/prefix*'")
+
+    block = _format_github_toml(identity, repos)
+    if not repos:
+        result.notes.append(
+            "GitHub integration enabled in vigil.toml with repos = []; set [integrations.github_config] repos = [\"owner/*\"] in local.toml to grant read-only repo access."
+        )
+
+    updated = _splice_managed_block(original, GITHUB_START, GITHUB_END, block)
+    try:
+        tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        result.incomplete = True
+        result.notes.append(f"Skipped updating [github] in {vigil_toml}: merged TOML would be invalid ({exc}).")
+        return
+    if updated != original and _private_write_bytes(vigil_toml, updated.encode("utf-8"), 0o600):
+        result.changed_files.append(str(vigil_toml))
+        result.notes.append("Updated [github] in vigil.toml; run `vigil engine apply` and restart Vigil for changes to take effect.")
 
 
 def _format_monitors_toml(monitors: list[dict[str, Any]]) -> str:
@@ -209,25 +388,40 @@ def _format_monitors_toml(monitors: list[dict[str, Any]]) -> str:
     for m in monitors:
         lines.extend([
             "[[monitors]]",
-            f'id = {json.dumps(str(m["id"]))}',
+            f'id = {_toml_str(str(m["id"]))}',
             f'interval_minutes = {int(m.get("interval_minutes", 30))}',
-            f'timezone = {json.dumps(str(m.get("timezone", "America/Los_Angeles")))}',
-            f'source_secret = {json.dumps(str(m["source_secret"]))}',
-            f'tool = {json.dumps(str(m["tool"]))}',
-            f'result_format = {json.dumps(str(m.get("result_format", "json")))}',
+            f'timezone = {_toml_str(str(m.get("timezone", "America/Los_Angeles")))}',
+            f'source_secret = {_toml_str(str(m["source_secret"]))}',
+            f'tool = {_toml_str(str(m["tool"]))}',
+            f'result_format = {_toml_str(str(m.get("result_format", "json")))}',
         ])
         if m.get("compared_path"):
-            lines.append(f'compared_path = {json.dumps(str(m["compared_path"]))}')
+            lines.append(f'compared_path = {_toml_str(str(m["compared_path"]))}')
         lines.extend([
-            f'kind = {json.dumps(str(m.get("kind", "briefing")))}',
+            f'kind = {_toml_str(str(m.get("kind", "briefing")))}',
             f'notify_on_first = {"true" if m.get("notify_on_first") else "false"}',
             f'draft = {"true" if m.get("draft") else "false"}',
             f'untrusted = {"true" if m.get("untrusted", True) else "false"}',
-            f"arguments = {{ entityUrls = {json.dumps(list(m.get('entity_urls') or []))} }}",
+            f"arguments = {{ entityUrls = {_toml_str_list([str(u) for u in (m.get('entity_urls') or [])])} }}",
             "",
         ])
     lines.append(MONITOR_END)
     return "\n".join(lines) + "\n"
+
+
+def _unmanaged_monitor_ids(original: str) -> set[str]:
+    stripped = _splice_managed_block(original, MONITOR_START, MONITOR_END, "")
+    try:
+        parsed = tomllib.loads(stripped)
+    except tomllib.TOMLDecodeError:
+        return {
+            m.group(1)
+            for m in re.finditer(r'^\s*id\s*=\s*"([^"]+)"', stripped, re.MULTILINE)
+        }
+    raw = parsed.get("monitors")
+    if not isinstance(raw, list):
+        return set()
+    return {str(item["id"]) for item in raw if isinstance(item, dict) and item.get("id")}
 
 
 def _reconcile_vigil_monitors(local: LocalConfig, rendered: RenderedPack, result: ApplyResult) -> None:
@@ -236,19 +430,24 @@ def _reconcile_vigil_monitors(local: LocalConfig, rendered: RenderedPack, result
         result.notes.append(f"Skipped missing vigil.toml: {vigil_toml}")
         return
     original = vigil_toml.read_text(encoding="utf-8")
-    block = _format_monitors_toml(rendered.monitors)
+    unmanaged_ids = _unmanaged_monitor_ids(original)
+    managed_monitors = [m for m in rendered.monitors if m["id"] not in unmanaged_ids]
+    block = _format_monitors_toml(managed_monitors)
 
     if MONITOR_START in original and MONITOR_END in original:
-        before, rest = original.split(MONITOR_START, 1)
-        _, after = rest.split(MONITOR_END, 1)
-        updated = before.rstrip() + ("\n\n" + block if block else "\n") + after.lstrip("\n")
+        updated = _splice_managed_block(original, MONITOR_START, MONITOR_END, block)
     elif block:
-        existing_ids = {m["id"] for m in rendered.monitors if f'id = "{m["id"]}"' in original}
-        missing = [m for m in rendered.monitors if m["id"] not in existing_ids]
-        if not missing:
-            return
-        updated = original.rstrip() + "\n\n" + _format_monitors_toml(missing)
+        updated = _splice_managed_block(original, MONITOR_START, MONITOR_END, block)
     else:
+        return
+
+    try:
+        tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        result.incomplete = True
+        result.notes.append(
+            f"Skipped updating monitors in {vigil_toml}: merged TOML would be invalid ({exc})."
+        )
         return
 
     if updated != original and _private_write_bytes(vigil_toml, updated.encode("utf-8"), 0o600):
@@ -525,6 +724,7 @@ def apply_instance(
     service_dir: Path | None = None,
     manage_launchd: bool = True,
     manage_services: bool | None = None,
+    use_live_cli: bool = True,
     run_npm: bool = True,
     agent_pack_bin: str | None = None,
     platform_override: str | None = None,
@@ -536,14 +736,15 @@ def apply_instance(
     rendered = render_pack(pack, local)
     result = ApplyResult(slug=local.slug, pack_id=pack.id, pack_version=pack.version)
 
+    effective_manage = manage_launchd if manage_services is None else manage_services
     all_conn_names = {str(spec["connection_name"]) for spec in pack.sidecars.values()}
-    _reconcile_instance_config(local, rendered, all_conn_names, result)
+    _reconcile_instance_config(local, rendered, all_conn_names, result, use_live_cli=use_live_cli)
     _reconcile_runtime_trust(local, rendered, result)
     _reconcile_vigil_monitors(local, rendered, result)
+    _reconcile_vigil_github(local, result)
 
     changed_sidecars = _sync_sidecar_assets(local, rendered, result, run_npm=run_npm)
 
-    effective_manage = manage_launchd if manage_services is None else manage_services
     target_service_dir = service_dir or launch_agents_dir or default_service_dir(plat)
     cli_bin = agent_pack_bin or shutil.which("agent-pack") or str(Path(sys.executable).parent / "agent-pack")
     sidecar_defs = _build_sidecar_defs(local, rendered, plat, notes=result.notes)
@@ -568,7 +769,8 @@ def apply_instance(
         "pack_id": pack.id,
         "pack_version": pack.version,
         "platform": plat,
-        "instructions_sha256": hashlib.sha256(rendered.instructions.encode("utf-8")).hexdigest()[:16],
     })
+    if not result.incomplete:
+        state["instructions_sha256"] = hashlib.sha256(rendered.instructions.encode("utf-8")).hexdigest()[:16]
     _private_write_bytes(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"), 0o600)
     return result

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import plistlib
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -186,6 +187,72 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                 live_timeout = _probe_workiq_live_auth("http://127.0.0.1:47910/mcp", auth, 5.0)
             self.assertFalse(live_timeout.ok)
             self.assertIn("530084", live_timeout.detail)
+
+    def test_verify_slack_acp_target_checks_bypass_home_match_and_invalid_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home = root / "ai"
+            vigil_home = root / "vigil"
+            slack_home = root / "slack"
+            cfg_root = root / "cfg"
+            exe_name = "agent-instance.exe" if sys.platform == "win32" else "agent-instance"
+            (ai_home / "bin").mkdir(parents=True)
+            ai_bin = ai_home / "bin" / exe_name
+            ai_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "hi", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text("schema = 1\n", encoding="utf-8")
+            slack_home.mkdir(parents=True)
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/personal-assistant"\nrepo_path = {json.dumps(str(REPO_ROOT))}\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n'
+                f'slack_home = {json.dumps(str(slack_home))}\n'
+                f'[owner]\nname = "Alex"\ntimezone = "UTC"\n[integrations]\nworkiq = false\n',
+                encoding="utf-8",
+            )
+
+            # 1. Bypassing AgentInstance (pointing directly to Vigil) -> WARN
+            (slack_home / "adapter.json").write_text(
+                json.dumps({"acp": {"command": str(vigil_home / "venv" / "bin" / "vigil")}}),
+                encoding="utf-8",
+            )
+            r1 = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            by1 = {c.name: c for c in r1.checks}
+            self.assertFalse(by1["slack_acp_target"].ok)
+            self.assertIn("bypasses AgentInstance", by1["slack_acp_target"].detail)
+
+            # 2. Pointing to AgentInstance with matching --home -> OK
+            (slack_home / "adapter.json").write_text(
+                json.dumps({"acp": {"command": str(ai_bin), "args": ["acp", "--home", str(ai_home)]}}),
+                encoding="utf-8",
+            )
+            r2 = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            by2 = {c.name: c for c in r2.checks}
+            self.assertTrue(by2["slack_acp_target"].ok)
+
+            # 3. Pointing to AgentInstance with wrong --home -> WARN
+            (slack_home / "adapter.json").write_text(
+                json.dumps({"acp": {"command": str(ai_bin), "args": ["acp", "--home", str(root / "other")]}}),
+                encoding="utf-8",
+            )
+            r3 = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            by3 = {c.name: c for c in r3.checks}
+            self.assertFalse(by3["slack_acp_target"].ok)
+            self.assertIn("does not match", by3["slack_acp_target"].detail)
+
+            # 4. Invalid adapter.json -> WARN (not silently suppressed)
+            (slack_home / "adapter.json").write_text("{not-json", encoding="utf-8")
+            r4 = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            by4 = {c.name: c for c in r4.checks}
+            self.assertFalse(by4["slack_acp_target"].ok)
+            self.assertIn("Invalid adapter.json", by4["slack_acp_target"].detail)
 
 
 if __name__ == "__main__":

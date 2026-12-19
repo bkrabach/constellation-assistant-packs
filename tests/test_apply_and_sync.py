@@ -6,8 +6,11 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
+import tomllib
 import unittest
+from unittest import mock
 
 from agent_pack.apply import apply_instance
 from agent_pack.sync import sync_instance
@@ -184,6 +187,331 @@ class ApplyAndSyncTests(unittest.TestCase):
                 agent_pack_bin="/usr/local/bin/agent-pack",
             )
             self.assertEqual(a2.changed_files, [])
+
+    def test_apply_reconciles_vigil_github_monitors_idempotently_and_vigil_runtime_trust(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _, clone = self._seed_git_pair(tmp)
+
+            ai_home = tmp / "AgentInstance" / "nova"
+            ai_home.mkdir(parents=True)
+            (ai_home / "config.json").write_text(json.dumps({
+                "revision": 1,
+                "config": {"name": "Nova", "instructions": "", "tool_connections": []},
+            }), encoding="utf-8")
+
+            # Vigil owns engine/home/runtime.json (not AgentInstance/engine/runtime.json)
+            vigil_home = tmp / "vigil" / "nova"
+            (vigil_home / "engine" / "home").mkdir(parents=True)
+            vigil_rt = vigil_home / "engine" / "home" / "runtime.json"
+            vigil_rt.write_text(
+                json.dumps({"trusted_mcp_readonly_urls": ["http://127.0.0.1:47821/mcp"]}),
+                encoding="utf-8",
+            )
+            (vigil_home / "vigil.toml").write_text(
+                'schema = 1\n[agent]\nname = "Nova"\n',
+                encoding="utf-8",
+            )
+
+            cfg_root = tmp / "cfg"
+            cfg_dir = cfg_root / "nova"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(clone))}\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "America/Los_Angeles"\n'
+                f'[integrations]\nworkiq = true\ngithub = true\n'
+                f'[integrations.github_config]\nidentity = "gh"\nrepos = ["alex/*"]\n',
+                encoding="utf-8",
+            )
+
+            res = apply_instance(
+                "nova",
+                config_root=cfg_root,
+                service_dir=tmp / "svc",
+                manage_services=False,
+                use_live_cli=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+            )
+            # Vigil engine/home/runtime.json receives trusted WorkIQ URL while preserving existing entry
+            rt_data = json.loads(vigil_rt.read_text(encoding="utf-8"))
+            self.assertIn("http://127.0.0.1:47821/mcp", rt_data["trusted_mcp_readonly_urls"])
+            self.assertIn("http://127.0.0.1:47910/mcp", rt_data["trusted_mcp_readonly_urls"])
+            self.assertFalse(any("Skipped missing engine runtime.json" in n for n in res.notes))
+
+            # Both monitors and [github] exist in valid TOML
+            vtoml_text = (vigil_home / "vigil.toml").read_text(encoding="utf-8")
+            parsed = tomllib.loads(vtoml_text)
+            self.assertEqual(parsed["github"], {"enabled": True, "identity": "gh", "repos": ["alex/*"]})
+            self.assertTrue(any(m["id"] == "workiq-inbox" for m in parsed.get("monitors", [])))
+
+            # Second apply with BOTH monitors and GitHub is 100% idempotent (zero changes)
+            res2 = apply_instance(
+                "nova",
+                config_root=cfg_root,
+                service_dir=tmp / "svc",
+                manage_services=False,
+                use_live_cli=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+            )
+            self.assertEqual(res2.changed_files, [])
+
+            # Disabling github cleanly removes only the managed [github] block while keeping monitors intact
+            (cfg_dir / "local.toml").write_text(
+                (cfg_dir / "local.toml").read_text(encoding="utf-8").replace("github = true", "github = false"),
+                encoding="utf-8",
+            )
+            apply_instance(
+                "nova",
+                config_root=cfg_root,
+                service_dir=tmp / "svc",
+                manage_services=False,
+                use_live_cli=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+            )
+            parsed2 = tomllib.loads((vigil_home / "vigil.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("github", parsed2)
+            self.assertTrue(any(m["id"] == "workiq-inbox" for m in parsed2.get("monitors", [])))
+
+    def test_apply_preserves_all_unmanaged_vigil_github_toml_variants(self) -> None:
+        variants = [
+            'schema = 1\n\n[github]\nenabled = true\nidentity = "token"\nrepos = ["custom/repo"]\n',
+            'schema = 1\n\n[github] # manual\nenabled = true\nrepos = ["custom/repo"]\n',
+            'schema = 1\n\n[ github ]\nenabled = true\nrepos = ["custom/repo"]\n',
+            'schema = 1\n\n["github"]\nenabled = true\nrepos = ["custom/repo"]\n',
+            'schema = 1\n\ngithub = { enabled = true, identity = "gh", repos = ["custom/repo"] }\n',
+            'schema = 1\n\ngithub.enabled = true\ngithub.repos = ["custom/repo"]\n',
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _, clone = self._seed_git_pair(tmp)
+            for idx, manual_toml in enumerate(variants):
+                sub = tmp / f"v{idx}"
+                ai_home = sub / "ai"
+                ai_home.mkdir(parents=True)
+                (ai_home / "config.json").write_text(json.dumps({"revision": 1, "config": {}}), encoding="utf-8")
+                vigil_home = sub / "vigil"
+                vigil_home.mkdir(parents=True)
+                (vigil_home / "vigil.toml").write_text(manual_toml, encoding="utf-8")
+                cfg_root = sub / "cfg"
+                (cfg_root / "nova").mkdir(parents=True)
+                (cfg_root / "nova" / "local.toml").write_text(
+                    f'pack = "packs/personal-assistant"\nrepo_path = {json.dumps(str(clone))}\n'
+                    f'[instance]\nslug = "nova"\nname = "Nova"\nagent_instance_home = {json.dumps(str(ai_home))}\nvigil_home = {json.dumps(str(vigil_home))}\n'
+                    f'[owner]\nname = "Alex"\ntimezone = "UTC"\n[integrations]\ngithub = true\n'
+                    f'[integrations.github_config]\nidentity = "gh"\nrepos = ["alex/*"]\n',
+                    encoding="utf-8",
+                )
+                res = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=sub / "svc",
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                )
+                actual = (vigil_home / "vigil.toml").read_text(encoding="utf-8")
+                self.assertEqual(actual, manual_toml, f"variant {idx} was modified")
+                tomllib.loads(actual)
+                self.assertTrue(any("Preserved hand-edited [github]" in n for n in res.notes))
+
+    def test_apply_live_agent_instance_cli_retries_conflict_and_never_blindly_overwrites(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _, clone = self._seed_git_pair(tmp)
+            ai_home = tmp / "ai"
+            (ai_home / "bin").mkdir(parents=True)
+            exe_name = "agent-instance.exe" if sys.platform == "win32" else "agent-instance"
+            (ai_home / "bin" / exe_name).write_text("stub", encoding="utf-8")
+            cfg_path = ai_home / "config.json"
+            disk_initial = {"revision": 7, "config": {"name": "Nova", "instructions": "old"}}
+            cfg_path.write_text(json.dumps(disk_initial), encoding="utf-8")
+            vigil_home = tmp / "vigil"
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text("schema = 1\n", encoding="utf-8")
+            cfg_root = tmp / "cfg"
+            (cfg_root / "nova").mkdir(parents=True)
+            (cfg_root / "nova" / "local.toml").write_text(
+                f'pack = "packs/personal-assistant"\nrepo_path = {json.dumps(str(clone))}\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\nagent_instance_home = {json.dumps(str(ai_home))}\nvigil_home = {json.dumps(str(vigil_home))}\n'
+                f'[owner]\nname = "Alex"\ntimezone = "UTC"\n[integrations]\nworkiq = false\n',
+                encoding="utf-8",
+            )
+
+            # Case 1: Binary present but daemon STOPPED (api GET fails) -> falls back cleanly to disk write
+            def fake_run_stopped(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if "GET" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Connection refused")
+                raise AssertionError(f"Should not call PUT when daemon is stopped: {cmd}")
+
+            with mock.patch("agent_pack.apply.subprocess.run", side_effect=fake_run_stopped):
+                res_off = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=tmp / "svc",
+                    manage_services=False,
+                    use_live_cli=True,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                )
+            self.assertFalse(res_off.incomplete)
+            self.assertIn(str(cfg_path), res_off.changed_files)
+            off_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(off_doc["revision"], 8)
+            self.assertIn("You are Nova, Alex's personal executive", off_doc["config"]["instructions"])
+
+            # Case 2: Live daemon running; first PUT hits 409 Conflict -> re-reads fresh revision -> succeeds on retry
+            live_state = {"revision": 7, "config": {"name": "Nova", "instructions": "old", "purpose": "keep"}}
+            put_revs: list[int] = []
+
+            def fake_run_retry(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if "GET" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(live_state), stderr="")
+                if "PUT" in cmd:
+                    body = json.loads(Path(cmd[cmd.index("--file") + 1]).read_text(encoding="utf-8"))
+                    exp = int(body["expected_revision"])
+                    put_revs.append(exp)
+                    if len(put_revs) == 1:
+                        live_state["revision"] = 8
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="409 Conflict")
+                    live_state["revision"] = exp + 1
+                    live_state["config"] = body["config"]
+                    cfg_path.write_text(json.dumps(live_state), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(live_state), stderr="")
+                raise AssertionError(f"Unexpected subprocess call: {cmd}")
+
+            with mock.patch("agent_pack.apply.subprocess.run", side_effect=fake_run_retry):
+                res = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=tmp / "svc",
+                    manage_services=False,
+                    use_live_cli=True,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                )
+            self.assertFalse(res.incomplete)
+            self.assertEqual(put_revs, [7, 8])
+            self.assertTrue(any("live API rev 9" in c for c in res.changed_files))
+            self.assertEqual(live_state["revision"], 9)
+            self.assertIn("You are Nova, Alex's personal executive", live_state["config"]["instructions"])
+
+            # Case 3: Persistent rejection from live daemon MUST NOT blindly overwrite disk AND sync_instance defers synced_sha
+            sentinel = {"revision": 10, "config": {"name": "Nova", "instructions": "concurrent-user-edit"}}
+            cfg_path.write_text(json.dumps(sentinel), encoding="utf-8")
+            (cfg_root / "nova" / "state.json").write_text(json.dumps({"synced_sha": "00000000", "instructions_sha256": "oldhash"}), encoding="utf-8")
+
+            orig_run = subprocess.run
+
+            def fake_run_reject(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                if cmd and cmd[0] == "git":
+                    return orig_run(cmd, **kw)  # type: ignore[arg-type]
+                if "GET" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(sentinel), stderr="")
+                if "PUT" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="409 Conflict")
+                raise AssertionError(f"Unexpected subprocess call: {cmd}")
+
+            with mock.patch("agent_pack.apply.subprocess.run", side_effect=fake_run_reject):
+                sync_res = sync_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    launch_agents_dir=tmp / "svc",
+                    manage_launchd=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                )
+            self.assertEqual(sync_res.status, "deferred")
+            self.assertIsNotNone(sync_res.applied)
+            assert sync_res.applied is not None
+            self.assertTrue(sync_res.applied.incomplete)
+            self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8")), sentinel)
+            state_after = json.loads((cfg_root / "nova" / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state_after["synced_sha"], "00000000")
+            self.assertEqual(state_after["instructions_sha256"], "oldhash")
+            self.assertTrue(any("skipped blind disk overwrite" in n for n in sync_res.applied.notes))
+
+            # Case 4: Live GET times out -> treated as unknown, MUST NOT overwrite disk
+            def fake_run_timeout(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if "GET" in cmd:
+                    raise subprocess.TimeoutExpired(cmd, 10.0)
+                raise AssertionError(f"Unexpected subprocess call: {cmd}")
+
+            with mock.patch("agent_pack.apply.subprocess.run", side_effect=fake_run_timeout):
+                res_to = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=tmp / "svc",
+                    manage_services=False,
+                    use_live_cli=True,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                )
+            self.assertTrue(res_to.incomplete)
+            self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8")), sentinel)
+
+    def test_apply_handles_partial_unmanaged_monitors_idempotently_and_rejects_invalid_monitors_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _, clone = self._seed_git_pair(tmp)
+
+            # Part A: Partially unmanaged workiq-inbox + WorkIQ + GitHub -> no duplicates on 2nd apply
+            sub_a = tmp / "partial"
+            ai_a = sub_a / "ai"
+            ai_a.mkdir(parents=True)
+            (ai_a / "config.json").write_text(json.dumps({"revision": 1, "config": {}}), encoding="utf-8")
+            vigil_a = sub_a / "vigil"
+            vigil_a.mkdir(parents=True)
+            (vigil_a / "vigil.toml").write_text(
+                'schema = 1\n\n[[monitors]]\nid = "workiq-inbox"\ninterval_minutes = 15\n',
+                encoding="utf-8",
+            )
+            cfg_a = sub_a / "cfg"
+            (cfg_a / "nova").mkdir(parents=True)
+            (cfg_a / "nova" / "local.toml").write_text(
+                f'pack = "packs/microsoft"\nrepo_path = {json.dumps(str(clone))}\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\nagent_instance_home = {json.dumps(str(ai_a))}\nvigil_home = {json.dumps(str(vigil_a))}\n'
+                f'[owner]\nname = "Alex"\ntimezone = "America/Los_Angeles"\n[integrations]\nworkiq = true\ngithub = true\n'
+                f'[integrations.github_config]\nidentity = "gh"\nrepos = ["alex/*"]\n',
+                encoding="utf-8",
+            )
+            apply_instance("nova", config_root=cfg_a, service_dir=sub_a / "svc", manage_services=False, use_live_cli=False, run_npm=False, agent_pack_bin="/usr/local/bin/agent-pack")
+            r2 = apply_instance("nova", config_root=cfg_a, service_dir=sub_a / "svc", manage_services=False, use_live_cli=False, run_npm=False, agent_pack_bin="/usr/local/bin/agent-pack")
+            self.assertEqual(r2.changed_files, [])
+            parsed_a = tomllib.loads((vigil_a / "vigil.toml").read_text(encoding="utf-8"))
+            ids = [m["id"] for m in parsed_a["monitors"]]
+            self.assertEqual(ids.count("workiq-inbox"), 1)
+            self.assertEqual(set(ids), {"workiq-inbox", "workiq-calendar", "workiq-teams"})
+
+            # Part B: Existing `monitors = []` makes appending `[[monitors]]` invalid TOML -> skipped safely, file stays valid
+            sub_b = tmp / "invalid"
+            ai_b = sub_b / "ai"
+            ai_b.mkdir(parents=True)
+            (ai_b / "config.json").write_text(json.dumps({"revision": 1, "config": {}}), encoding="utf-8")
+            vigil_b = sub_b / "vigil"
+            vigil_b.mkdir(parents=True)
+            orig_b = "schema = 1\nmonitors = []\n"
+            (vigil_b / "vigil.toml").write_text(orig_b, encoding="utf-8")
+            cfg_b = sub_b / "cfg"
+            (cfg_b / "nova").mkdir(parents=True)
+            (cfg_b / "nova" / "local.toml").write_text(
+                f'pack = "packs/microsoft"\nrepo_path = {json.dumps(str(clone))}\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\nagent_instance_home = {json.dumps(str(ai_b))}\nvigil_home = {json.dumps(str(vigil_b))}\n'
+                f'[owner]\nname = "Alex"\ntimezone = "America/Los_Angeles"\n[integrations]\nworkiq = true\n',
+                encoding="utf-8",
+            )
+            rb = apply_instance("nova", config_root=cfg_b, service_dir=sub_b / "svc", manage_services=False, use_live_cli=False, run_npm=False, agent_pack_bin="/usr/local/bin/agent-pack")
+            self.assertTrue(rb.incomplete)
+            self.assertTrue(any("merged TOML would be invalid" in n for n in rb.notes))
+            self.assertEqual((vigil_b / "vigil.toml").read_text(encoding="utf-8"), orig_b)
+            tomllib.loads((vigil_b / "vigil.toml").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
