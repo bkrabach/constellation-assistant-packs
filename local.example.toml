@@ -1,6 +1,7 @@
 # Copy or generate via `agent-pack init`.
 # Stored per-user at ~/.config/agent-pack/<slug>/local.toml (mode 0600, never committed).
 
+# Pack choices: "packs/microsoft" (M365), "packs/google-workspace" (Gmail/Calendar/Drive), or "packs/personal-assistant"
 pack = "packs/microsoft"
 repo_path = "~/.local/share/constellation-packs"
 
@@ -32,12 +33,19 @@ allowed_mcp_mutations = []
 node_bin = ""
 
 [integrations]
+google_workspace = false
 workiq = true
 reach_browser = false
 team_pulse = false
 ado = false
 azure_readonly = false
 github = false
+
+[integrations.google_workspace_config]
+port = 47920
+# Optional custom paths (default inside agent_instance_home/secrets/):
+# oauth_file = ""
+# client_secret_file = ""
 
 [integrations.workiq_config]
 port = 47910

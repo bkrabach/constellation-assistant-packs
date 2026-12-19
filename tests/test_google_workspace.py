@@ -5,6 +5,7 @@ import asyncio
 import base64
 import importlib.util
 import json
+import os
 from pathlib import Path
 import time
 import tomllib
@@ -740,6 +741,123 @@ class GoogleWorkspaceSidecarTests(unittest.TestCase):
                     self.assertNotIn("gmail", after["accounts"])
 
         asyncio.run(_run())
+
+    def test_cli_init_google_workspace_and_google_setup(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+        try:
+            from click.testing import CliRunner
+            from agent_pack.cli import main as cli_main
+        except ModuleNotFoundError:
+            self.skipTest("click not installed in this python environment")
+
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_root = root / "cfg"
+            inst_home = root / "inst"
+            vigil_home = root / "vigil"
+            (inst_home / "secrets").mkdir(parents=True)
+            (inst_home / "secrets" / "google-workspace-token").write_text("tok123\n", encoding="utf-8")
+
+            r_init = runner.invoke(
+                cli_main,
+                [
+                    "init",
+                    "--repo", str(REPO_ROOT),
+                    "--pack", "packs/google-workspace",
+                    "--config-root", str(cfg_root),
+                    "--name", "CLU",
+                    "--owner-name", "Alex",
+                    "--owner-email", "alex@example.com",
+                    "--timezone", "America/Los_Angeles",
+                    "--agent-instance-home", str(inst_home),
+                    "--vigil-home", str(vigil_home),
+                    "--slack-home", "",
+                    "--yes",
+                    "--no-apply",
+                ],
+            )
+            self.assertEqual(r_init.exit_code, 0, r_init.output)
+            local = load_local_config(cfg_root / "clu" / "local.toml")
+            self.assertTrue(local.integration_enabled("google_workspace"))
+            self.assertFalse(local.integration_enabled("workiq"))
+
+            # Reject evil auth_uri and token_uri in --client-secret
+            for bad_doc in (
+                {"installed": {"client_id": "c", "auth_uri": "https://evil.example/a"}},
+                {"installed": {"client_id": "c", "token_uri": "https://evil.example/t"}},
+            ):
+                bad_cs = root / "bad.json"
+                bad_cs.write_text(json.dumps(bad_doc), encoding="utf-8")
+                r_bad = runner.invoke(
+                    cli_main,
+                    ["google-setup", "--instance", "clu", "--config-root", str(cfg_root), "--client-secret", str(bad_cs), "--no-browser"],
+                )
+                self.assertNotEqual(r_bad.exit_code, 0)
+                self.assertFalse((inst_home / "secrets" / "google-client-secret.json").is_file())
+
+            # Missing instance produces a clean Click error, not FileNotFoundError
+            r_missing = runner.invoke(cli_main, ["google-setup", "--instance", "nope", "--config-root", str(cfg_root)])
+            self.assertNotEqual(r_missing.exit_code, 0)
+            self.assertIn("No assistant pack config found", r_missing.output)
+
+            # Valid --client-secret installs 0600, rejects bogus setup_url, and prints URL when webbrowser.open returns False
+            good_cs = root / "good.json"
+            good_cs.write_text(json.dumps({"installed": {"client_id": "cid-1", "client_secret": "csec-1"}}), encoding="utf-8")
+
+            class FakeURLResp:
+                def __init__(self, body: dict) -> None:
+                    self._body = body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self):
+                    return json.dumps(self._body).encode()
+
+            class FakeOpener:
+                def __init__(self, body: dict) -> None:
+                    self._body = body
+
+                def open(self, req, timeout=10):
+                    return FakeURLResp(self._body)
+
+            with patch("agent_pack.cli.urllib.request.build_opener", return_value=FakeOpener({"setup_url": "file:///etc/passwd"})):
+                r_evil_url = runner.invoke(
+                    cli_main,
+                    ["google-setup", "--instance", "clu", "--config-root", str(cfg_root), "--json"],
+                )
+                self.assertNotEqual(r_evil_url.exit_code, 0)
+
+            valid_payload = {"setup_url": "http://127.0.0.1:47920/setup/login?ticket=t1", "expires_in": 180}
+            with patch("agent_pack.cli.urllib.request.build_opener", return_value=FakeOpener(valid_payload)):
+                r_ok = runner.invoke(
+                    cli_main,
+                    ["google-setup", "--instance", "clu", "--config-root", str(cfg_root), "--client-secret", str(good_cs), "--json"],
+                )
+            self.assertEqual(r_ok.exit_code, 0, r_ok.output)
+            out = json.loads(r_ok.output)
+            self.assertEqual(out["port"], 47920)
+            self.assertIn("/setup/login?ticket=t1", out["setup_url"])
+            dst_cs = inst_home / "secrets" / "google-client-secret.json"
+            self.assertTrue(dst_cs.is_file())
+            if os.name == "posix":
+                self.assertEqual(dst_cs.stat().st_mode & 0o777, 0o600)
+
+            with (
+                patch("agent_pack.cli.urllib.request.build_opener", return_value=FakeOpener(valid_payload)),
+                patch("agent_pack.cli.webbrowser.open", return_value=False),
+            ):
+                r_headless = runner.invoke(
+                    cli_main,
+                    ["google-setup", "--instance", "clu", "--config-root", str(cfg_root)],
+                )
+                self.assertEqual(r_headless.exit_code, 0, r_headless.output)
+                self.assertIn("http://127.0.0.1:47920/setup/login?ticket=t1", r_headless.output)
 
 
 if __name__ == "__main__":

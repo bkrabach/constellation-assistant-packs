@@ -7,10 +7,13 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import urllib.error
+import urllib.request
+import webbrowser
 import click
 
-from .apply import apply_instance
-from .pack import DEFAULT_CONFIG_ROOT, DEFAULT_SYNC_INTERVAL_S, config_dir_for, load_local_config, slugify
+from .apply import _private_write_bytes, apply_instance
+from .pack import DEFAULT_CONFIG_ROOT, DEFAULT_SYNC_INTERVAL_S, config_dir_for, load_local_config, load_pack, render_pack, slugify
 from .platform import (
     default_agent_instance_home,
     default_packs_repo_dir,
@@ -66,6 +69,7 @@ def _write_local_toml(path: Path, data: dict) -> None:
         f'interval_seconds = {int(data["sync_interval_seconds"])}',
         "",
         "[integrations]",
+        f'google_workspace = {"true" if integ.get("google_workspace") else "false"}',
         f'workiq = {"true" if integ["workiq"] else "false"}',
         f'reach_browser = {"true" if integ["reach_browser"] else "false"}',
         f'team_pulse = {"true" if integ["team_pulse"] else "false"}',
@@ -161,6 +165,7 @@ def doctor() -> None:
 @click.option("--vigil-home", default=None, help="Override Vigil home directory.")
 @click.option("--slack-home", default=None, help="Override Slack connector home directory.")
 @click.option("--workiq/--no-workiq", default=None, help="Enable Microsoft 365 WorkIQ integration.")
+@click.option("--google-workspace/--no-google-workspace", "google_workspace", default=None, help="Enable Google Workspace / Gmail MCP integration.")
 @click.option("--reach/--no-reach", default=None, help="Enable guarded browser integration.")
 @click.option("--reach-link-file", default=None, help="Guarded browser link file path.")
 @click.option("--ado/--no-ado", default=None, help="Enable Azure DevOps MCP.")
@@ -185,6 +190,7 @@ def init(
     vigil_home: str | None,
     slack_home: str | None,
     workiq: bool | None,
+    google_workspace: bool | None,
     reach: bool | None,
     reach_link_file: str | None,
     ado: bool | None,
@@ -212,7 +218,10 @@ def init(
     v_home = vigil_home or (def_vigil if yes else click.prompt("Vigil home", default=def_vigil))
     s_home = slack_home if slack_home is not None else (def_slack if yes else click.prompt("Slack connector home (blank if unused)", default=def_slack))
 
-    workiq_on = (True if yes else click.confirm("Enable WorkIQ (Microsoft 365)?", default=True)) if workiq is None else workiq
+    is_google_pack = "google" in pack.lower()
+    is_ms_pack = "microsoft" in pack.lower()
+    gws_on = (is_google_pack if yes else click.confirm("Enable Google Workspace (Gmail, Calendar, Drive, Tasks, Contacts)?", default=is_google_pack)) if google_workspace is None else google_workspace
+    workiq_on = (is_ms_pack if yes else click.confirm("Enable WorkIQ (Microsoft 365)?", default=is_ms_pack)) if workiq is None else workiq
     reach_on = (False if yes else click.confirm("Enable guarded Amplifier Reach browser?", default=False)) if reach is None else reach
     reach_link = reach_link_file or ""
     if reach_on and not reach_link:
@@ -241,6 +250,7 @@ def init(
         },
         "owner": {"name": owner_name, "email": owner_email, "timezone": tz},
         "integrations": {
+            "google_workspace": gws_on,
             "workiq": workiq_on,
             "workiq_manage_service": bool(workiq_on and not _port_in_use(47910)),
             "reach_browser": reach_on,
@@ -364,3 +374,116 @@ def upgrade(slug: str, only: tuple[str, ...], dry_run: bool, force: bool, config
         click.echo(f"  [{s.action.upper():10s}] {s.component:18s} {s.detail}")
     if not report.ok:
         raise click.exceptions.Exit(1)
+
+
+def _install_google_client_secret(src: Path, dst: Path) -> None:
+    from urllib.parse import urlparse
+
+    raw_bytes = src.read_bytes()
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError("JSON must be an object")
+        inner = doc.get("installed") or doc.get("web") or doc
+        if not isinstance(inner, dict) or not str(inner.get("client_id") or "").strip():
+            raise ValueError("missing client_id")
+        auth_uri = str(inner.get("auth_uri") or "https://accounts.google.com/o/oauth2/v2/auth").strip()
+        token_uri = str(inner.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+        if urlparse(auth_uri).scheme != "https" or urlparse(auth_uri).hostname != "accounts.google.com":
+            raise ValueError(f"non-Google auth_uri: {auth_uri!r}")
+        if urlparse(token_uri).scheme != "https" or urlparse(token_uri).hostname != "oauth2.googleapis.com":
+            raise ValueError(f"non-Google token_uri: {token_uri!r}")
+    except Exception as exc:
+        raise click.ClickException(f"Invalid Google OAuth client JSON ({src}): {exc}") from exc
+    _private_write_bytes(dst, raw_bytes, 0o600)
+
+
+@main.command("google-setup")
+@click.option("--instance", "slug", required=True, help="Instance slug under agent-pack config dir.")
+@click.option("--config-root", type=click.Path(path_type=Path), default=DEFAULT_CONFIG_ROOT, show_default=True)
+@click.option(
+    "--client-secret",
+    "client_secret_src",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional Google Desktop OAuth client_secret.json to install into instance secrets (0600).",
+)
+@click.option("--no-browser", is_flag=True, help="Print the one-time setup URL instead of opening a local browser.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON payload with setup_url and port.")
+def google_setup(
+    slug: str,
+    config_root: Path,
+    client_secret_src: Path | None,
+    no_browser: bool,
+    as_json: bool,
+) -> None:
+    """Open or print a one-time setup link for the Google Workspace MCP connector."""
+    cfg_dir = config_dir_for(slug, config_root)
+    local_path = cfg_dir / "local.toml"
+    if not local_path.is_file():
+        raise click.ClickException(f"No assistant pack config found for {slug!r} ({local_path}). Run `agent-pack init` first.")
+    try:
+        local = load_local_config(local_path)
+    except Exception as exc:
+        raise click.ClickException(f"Could not load {local_path}: {exc}") from exc
+    if not local.integration_enabled("google_workspace"):
+        raise click.ClickException(
+            f'Google Workspace integration is not enabled for {slug}. Set `pack = "packs/google-workspace"` and `google_workspace = true` in {local_path}, then run `agent-pack apply --instance {slug}`.'
+        )
+    try:
+        rendered = render_pack(load_pack(local.repo_path / local.pack), local)
+    except Exception as exc:
+        raise click.ClickException(f"Could not load pack {local.pack!r}: {exc}") from exc
+    spec = rendered.sidecars.get("google_workspace")
+    if not spec:
+        raise click.ClickException(f"Pack {local.pack} does not declare a google_workspace sidecar.")
+    port = int(spec["port"])
+    secrets_dir = local.agent_instance_home / "secrets"
+
+    if client_secret_src is not None:
+        dst = Path(str(spec["user_config"].get("client_secret_file") or (secrets_dir / "google-client-secret.json"))).expanduser()
+        _install_google_client_secret(client_secret_src, dst)
+        if not as_json:
+            click.echo(f"Installed OAuth client JSON (0600) -> {dst}")
+
+    tok_path = secrets_dir / "google-workspace-token"
+    if not tok_path.is_file():
+        raise click.ClickException(
+            f"Missing bearer token at {tok_path}. Run `agent-pack apply --instance {slug}` first."
+        )
+    token = tok_path.read_text(encoding="utf-8").strip()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/setup/session",
+        data=b"",
+        headers={"Authorization": f"Bearer {token}", "Host": f"127.0.0.1:{port}"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise click.ClickException(
+            f"Google Workspace sidecar on 127.0.0.1:{port} returned HTTP {exc.code}. "
+            f"Verify bearer token sync with `agent-pack apply --instance {slug}`."
+        ) from exc
+    except Exception as exc:
+        raise click.ClickException(
+            f"Could not reach google-workspace sidecar on 127.0.0.1:{port} ({exc}). "
+            f"Verify `agent-pack verify --instance {slug}`."
+        ) from exc
+
+    expected_prefix = f"http://127.0.0.1:{port}/setup/login?ticket="
+    if not isinstance(payload, dict) or not isinstance(payload.get("setup_url"), str) or not payload["setup_url"].startswith(expected_prefix):
+        raise click.ClickException(f"Unexpected setup response from google-workspace sidecar on 127.0.0.1:{port}.")
+
+    setup_url = payload["setup_url"]
+    expires_in = payload.get("expires_in", 180)
+    if as_json:
+        click.echo(json.dumps({"port": port, "setup_url": setup_url, "expires_in": expires_in}))
+        return
+    if not no_browser and webbrowser.open(setup_url):
+        click.echo(f"Opening Google Workspace setup UI on http://127.0.0.1:{port}/setup ...")
+        return
+    click.echo(f"One-time setup URL (valid {expires_in}s):\n{setup_url}")
+    click.echo(f"\nRemote host tip: forward port {port} from your laptop (`ssh -L {port}:127.0.0.1:{port} <host>`) before opening.")
