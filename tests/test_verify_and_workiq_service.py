@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import plistlib
 import sys
@@ -66,11 +67,59 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertIn("--account", parsed["ProgramArguments"])
             self.assertIn("alex@example.com", parsed["ProgramArguments"])
             self.assertIn("/custom/node22/bin/node", parsed["ProgramArguments"])
-            # Vigil's workiq-bridge-auth secret synced with AgentInstance's secret
-            self.assertEqual(
-                (ai_home / "secrets" / "workiq-bridge-auth").read_text(encoding="utf-8"),
-                (vigil_home / "secrets" / "workiq-bridge-auth").read_text(encoding="utf-8"),
+            # Vigil's workiq-bridge-auth secret synced with AgentInstance's secret and free of trailing CR/LF
+            auth_bytes = (ai_home / "secrets" / "workiq-bridge-auth").read_bytes()
+            self.assertFalse(auth_bytes.endswith((b"\n", b"\r")))
+            self.assertEqual(auth_bytes, (vigil_home / "secrets" / "workiq-bridge-auth").read_bytes())
+
+    def test_apply_strips_trailing_newlines_from_unmanaged_and_new_sidecar_auth(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_root = root / "config"
+            ai_home = root / "AgentInstance" / "nova"
+            vigil_home = root / "vigil" / "nova"
+            slack_home = root / "slack" / "nova"
+            (ai_home / "secrets").mkdir(parents=True)
+            vigil_home.mkdir(parents=True)
+            slack_home.mkdir(parents=True)
+            # Pre-seed an unmanaged workiq-bridge-auth with legacy trailing CRLF + loose mode
+            legacy_auth = ai_home / "secrets" / "workiq-bridge-auth"
+            legacy_auth.write_bytes(b"Bearer preexisting-token\r\n")
+            legacy_auth.chmod(0o644)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
             )
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\nrepo_path = "{REPO_ROOT}"\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = "{ai_home}"\nvigil_home = "{vigil_home}"\nslack_home = "{slack_home}"\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[integrations]\nworkiq = true\nreach_browser = true\n\n'
+                f'[integrations.workiq_config]\nmanage_service = false\n',
+                encoding="utf-8",
+            )
+
+            apply_instance(
+                "nova",
+                config_root=cfg_root,
+                service_dir=root / "services",
+                manage_services=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+                platform_override="macos",
+            )
+
+            # Unmanaged legacy workiq-bridge-auth was sanitized without rotating the token
+            self.assertEqual(legacy_auth.read_bytes(), b"Bearer preexisting-token")
+            if os.name == "posix":
+                self.assertEqual(legacy_auth.stat().st_mode & 0o777, 0o600)
+            # Newly created reach-browser-auth has no trailing CR/LF
+            reach_auth = (ai_home / "secrets" / "reach-browser-auth").read_bytes()
+            self.assertTrue(reach_auth.startswith(b"Bearer "))
+            self.assertFalse(reach_auth.endswith((b"\n", b"\r")))
 
     def test_verify_instance_reports_clear_failures_when_vigil_is_not_running(self) -> None:
         with tempfile.TemporaryDirectory() as td:

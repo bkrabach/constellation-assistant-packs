@@ -5,11 +5,13 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 import zipfile
 
 from agent_pack.upgrade import (
+    _bridge_venv_python,
     is_outdated,
     parse_semver,
     upgrade_instance,
@@ -96,6 +98,29 @@ class UpgradeTests(unittest.TestCase):
             self.assertTrue(report.dry_run)
             self.assertEqual([s.component for s in report.steps], ["vigil", "agent-runtime", "slack-connector"])
             self.assertTrue(all(s.action == "skipped" for s in report.steps))
+
+    def test_bridge_venv_python_resolves_uv_tool_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            venv_dir = root / "uv-tools" / "workiq-mcp-bridge"
+            venv_bin = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
+            venv_bin.mkdir(parents=True)
+            venv_py = venv_bin / ("python.exe" if sys.platform == "win32" else "python")
+            venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            target_exe = venv_bin / "workiq-mcp-bridge"
+            target_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            local_bin = root / "local-bin"
+            local_bin.mkdir()
+            link_exe = local_bin / "workiq-mcp-bridge"
+            link_exe.symlink_to(target_exe)
+
+            resolved_py = _bridge_venv_python(link_exe)
+            self.assertEqual(resolved_py.resolve(), venv_py.resolve())
+
+            # A standalone #!/bin/sh wrapper without a sibling venv python must NOT return /bin/sh
+            standalone = local_bin / "standalone-bridge"
+            standalone.write_text("#!/bin/sh\nexec python3 -m workiq_mcp_bridge\n", encoding="utf-8")
+            self.assertFalse(_bridge_venv_python(standalone).is_file())
 
 
 if __name__ == "__main__":
