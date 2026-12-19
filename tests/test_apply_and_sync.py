@@ -596,7 +596,8 @@ class ApplyAndSyncTests(unittest.TestCase):
                 '\n[policy]\napproval_policy = false\n',
                 '\n[policy]\naproval_policy = "ask"\n',
                 '\n[policy]\nallowed_mcp_mutations = "http://127.0.0.1:47910/mcp#ask"\n',
-                '\n[owner]\napproval_policy = "ask"\n',
+                '\n[tools]\napproval_policy = "ask"\n',
+                '\n[integrations.workiq_config]\napproval_policy = "ask"\n',
             ):
                 local_toml.write_text(base_cfg + bad_snippet, encoding="utf-8")
                 with self.assertRaises(ValueError):

@@ -93,6 +93,22 @@ def _expand(path_str: str) -> Path:
     return Path(path_str).expanduser()
 
 
+def _find_misplaced_approval_policy(node: Any, where: str) -> str | None:
+    if isinstance(node, dict):
+        if "approval_policy" in node:
+            return where
+        for key, val in node.items():
+            found = _find_misplaced_approval_policy(val, f"{where}.{key}")
+            if found:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_misplaced_approval_policy(item, where)
+            if found:
+                return found
+    return None
+
+
 def load_local_config(path: Path) -> LocalConfig:
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
     inst = raw.get("instance") or {}
@@ -105,9 +121,12 @@ def load_local_config(path: Path) -> LocalConfig:
             "Top-level 'approval_policy' is ignored; place it under a [policy] section in local.toml."
         )
     for section_name, section_val in raw.items():
-        if section_name != "policy" and isinstance(section_val, dict) and "approval_policy" in section_val:
+        if section_name == "policy":
+            continue
+        where = _find_misplaced_approval_policy(section_val, section_name)
+        if where:
             raise ValueError(
-                f"'approval_policy' under [{section_name}] is ignored; place it under a [policy] section in local.toml."
+                f"'approval_policy' under [{where}] is ignored; place it under a [policy] section in local.toml."
             )
     raw_policy = raw.get("policy")
     if raw_policy is not None and not isinstance(raw_policy, dict):
