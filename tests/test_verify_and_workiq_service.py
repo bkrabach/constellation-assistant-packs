@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import plistlib
 import tempfile
@@ -83,6 +84,7 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             # Pre-seed an unmanaged workiq-bridge-auth with legacy trailing CRLF + loose mode
             legacy_auth = ai_home / "secrets" / "workiq-bridge-auth"
             legacy_auth.write_bytes(b"Bearer preexisting-token\r\n")
+            legacy_auth.chmod(0o644)
             (ai_home / "config.json").write_text(
                 json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
                 encoding="utf-8",
@@ -95,14 +97,24 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                 f'agent_instance_home = "{ai_home}"\nvigil_home = "{vigil_home}"\nslack_home = "{slack_home}"\n\n'
                 f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
                 f'[integrations]\nworkiq = true\nreach_browser = true\n\n'
-                f'[workiq]\nmanage_service = false\n',
+                f'[integrations.workiq_config]\nmanage_service = false\n',
                 encoding="utf-8",
             )
 
-            apply_instance("nova", config_root=cfg_root)
+            apply_instance(
+                "nova",
+                config_root=cfg_root,
+                service_dir=root / "services",
+                manage_services=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+                platform_override="macos",
+            )
 
             # Unmanaged legacy workiq-bridge-auth was sanitized without rotating the token
             self.assertEqual(legacy_auth.read_bytes(), b"Bearer preexisting-token")
+            if os.name == "posix":
+                self.assertEqual(legacy_auth.stat().st_mode & 0o777, 0o600)
             # Newly created reach-browser-auth has no trailing CR/LF
             reach_auth = (ai_home / "secrets" / "reach-browser-auth").read_bytes()
             self.assertTrue(reach_auth.startswith(b"Bearer "))
