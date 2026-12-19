@@ -147,13 +147,27 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            report = verify_instance("nova", config_root=cfg_root, check_mcp=False, timeout_s=2.0)
+            def fake_github_fetch(url: str, _timeout: float) -> str:
+                if "pyproject.toml" in url:
+                    return 'version = "0.1.34"\n'
+                if "commits/main" in url:
+                    return json.dumps({"sha": "0123456789abcdef"})
+                if "engine.py" in url:
+                    return 'DEFAULT_VERSION = "0.15.21"\n'
+                if "releases/latest" in url:
+                    return json.dumps({"tag_name": "v0.18.4", "assets": []})
+                raise AssertionError(f"Unexpected remote URL in test: {url}")
+
+            with patch("urllib.request.urlopen", side_effect=AssertionError("Live network call forbidden in unit tests")), \
+                 patch("agent_pack.upgrade._http_get_text", side_effect=fake_github_fetch):
+                report = verify_instance("nova", config_root=cfg_root, check_mcp=False, timeout_s=2.0)
             self.assertFalse(report.ok)
             by_name = {c.name: c for c in report.checks}
             self.assertTrue(by_name["config_files"].ok)
             self.assertFalse(by_name["vigil_daemon"].ok)
             self.assertIn("Install Vigil", by_name["vigil_daemon"].remedy)
             self.assertFalse(by_name["vigil_acp"].ok)
+            self.assertIn("version:vigil", by_name)
 
     def test_apply_reconciles_through_live_instance_api_when_available(self) -> None:
         with tempfile.TemporaryDirectory() as td:

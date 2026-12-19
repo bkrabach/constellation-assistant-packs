@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from typing import Any, Callable
@@ -88,22 +89,27 @@ def is_outdated(
     return False if (v_inst is not None and v_lat is not None) else (installed.strip() != latest.strip())
 
 
-def _github_headers() -> dict[str, str]:
+_GITHUB_TOKEN_HOSTS = {"api.github.com", "raw.githubusercontent.com", "github.com"}
+
+
+def _github_headers(url: str = "") -> dict[str, str]:
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "constellation-agent-pack"}
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    host = (urllib.parse.urlparse(url).hostname or "").lower() if url else ""
+    if not url or host in _GITHUB_TOKEN_HOSTS:
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
     return headers
 
 
 def _http_get_text(url: str, timeout_s: float) -> str:
-    req = urllib.request.Request(url, headers=_github_headers(), method="GET")
+    req = urllib.request.Request(url, headers=_github_headers(url), method="GET")
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
 
 def _http_get_bytes(url: str, timeout_s: float) -> bytes:
-    req = urllib.request.Request(url, headers=_github_headers(), method="GET")
+    req = urllib.request.Request(url, headers=_github_headers(url), method="GET")
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         return resp.read()
 

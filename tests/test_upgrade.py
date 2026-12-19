@@ -12,6 +12,7 @@ import zipfile
 
 from agent_pack.upgrade import (
     _bridge_venv_python,
+    _github_headers,
     is_outdated,
     parse_semver,
     upgrade_instance,
@@ -121,6 +122,17 @@ class UpgradeTests(unittest.TestCase):
             standalone = local_bin / "standalone-bridge"
             standalone.write_text("#!/bin/sh\nexec python3 -m workiq_mcp_bridge\n", encoding="utf-8")
             self.assertFalse(_bridge_venv_python(standalone).is_file())
+
+    def test_github_headers_only_attach_token_for_github_hosts(self) -> None:
+        from unittest.mock import patch
+
+        with patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_dummy_token_for_test"}, clear=True):
+            gh_api = _github_headers("https://api.github.com/repos/example/repo/releases/latest")
+            gh_raw = _github_headers("https://raw.githubusercontent.com/example/repo/main/pyproject.toml")
+            other = _github_headers("https://objects.githubusercontent.com/release-asset")
+            self.assertEqual(gh_api.get("Authorization"), "Bearer ghp_dummy_token_for_test")
+            self.assertEqual(gh_raw.get("Authorization"), "Bearer ghp_dummy_token_for_test")
+            self.assertNotIn("Authorization", other)
 
 
 if __name__ == "__main__":
