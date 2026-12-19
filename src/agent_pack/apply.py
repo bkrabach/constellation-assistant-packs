@@ -56,15 +56,20 @@ def _private_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> bool:
     return True
 
 
+def _strip_auth_newlines(auth_path: Path) -> None:
+    """Ensure *-auth files have no trailing CR/LF (AgentInstance rejects \\r/\\n in header_secrets)."""
+    if auth_path.is_file():
+        raw = auth_path.read_bytes()
+        clean = raw.strip(b"\r\n")
+        if clean != raw or (os.name == "posix" and (auth_path.stat().st_mode & 0o777) != 0o600):
+            _private_write_bytes(auth_path, clean, 0o600)
+
+
 def _ensure_bearer_secrets(secrets_dir: Path, token_name: str, auth_name: str) -> None:
     token_path = secrets_dir / token_name
     auth_path = secrets_dir / auth_name
     if token_path.is_file() and auth_path.is_file():
-        # Sanitize any legacy trailing CR/LF in *-auth files (AgentInstance rejects \r/\n in header_secrets).
-        raw_auth = auth_path.read_bytes()
-        clean_auth = raw_auth.strip(b"\r\n")
-        if clean_auth != raw_auth:
-            _private_write_bytes(auth_path, clean_auth, 0o600)
+        _strip_auth_newlines(auth_path)
         return
     token = token_path.read_text(encoding="utf-8").strip() if token_path.is_file() else secrets.token_hex(32)
     _private_write_bytes(token_path, (token + "\n").encode("utf-8"), 0o600)
@@ -161,6 +166,8 @@ def _reconcile_instance_config(
         tok_name, auth_name = _sidecar_secret_names(sid)
         if sid != "workiq" or not (secrets_dir / auth_name).is_file():
             _ensure_bearer_secrets(secrets_dir, tok_name, auth_name)
+        else:
+            _strip_auth_newlines(secrets_dir / auth_name)
         managed.append({
             "name": str(spec["connection_name"]),
             "url": str(spec["url"]),

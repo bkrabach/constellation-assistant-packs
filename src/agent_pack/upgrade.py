@@ -116,22 +116,12 @@ def _bridge_venv_python(exe: Path | None) -> Path:
     """Resolve the Python interpreter for a workiq-mcp-bridge entrypoint (handling uv tool symlinks)."""
     if not exe:
         return Path("")
-    # 1. Follow symlinks (e.g. ~/.local/bin/workiq-mcp-bridge -> ~/.local/share/uv/tools/.../bin/workiq-mcp-bridge)
     try:
         resolved = exe.resolve()
         candidate = _venv_python(resolved.parent.parent)
         if candidate.is_file():
             return candidate
     except OSError:
-        pass
-    # 2. Fallback: read #! interpreter from POSIX console-script wrapper
-    try:
-        first_line = exe.read_bytes().splitlines()[0].decode("utf-8", errors="ignore").strip()
-        if first_line.startswith("#!"):
-            shebang_py = Path(first_line[2:].strip().split()[0])
-            if shebang_py.is_file():
-                return shebang_py
-    except Exception:
         pass
     return _venv_python(exe.parent.parent)
 
