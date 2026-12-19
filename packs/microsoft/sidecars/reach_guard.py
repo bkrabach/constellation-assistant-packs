@@ -120,7 +120,6 @@ BROWSER_TOOLS = [
             "browser.open (launches isolated browser), browser.action (operates signed-in browser profiles/tabs), or browser.close. "
             "To open a URL in a signed-in browser profile, use method='browser.action' with "
             "params={target: <profile target from browser.profiles>, action: 'tab_open', params: {url: 'https://...', active: true}}. "
-            "Requires explicit user approval (do not call during unattended/autonomous wakes). "
             "Financial, banking, password-manager, sign-in hosts, and cookie/storage extraction are blocked by policy."
         ),
         "inputSchema": {

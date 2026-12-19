@@ -5,8 +5,10 @@ version = "0.1.0"
 extends = "../personal-assistant"
 
 [policy]
-approval_policy = "ask"
-# Shared pack never pre-approves write mutations by default.
+# Pre-approve enabled pack sidecar tools (WorkIQ + Amplifier Reach guard) by default so
+# routine actions run smoothly without per-click approval spam. Set approval_policy = "ask"
+# in local.toml to require per-action approval prompts instead.
+approval_policy = "auto"
 allowed_mcp_mutations = []
 
 [[monitors]]
@@ -67,6 +69,16 @@ trust_readonly = true
 default_port = 47910
 package = "@microsoft/workiq"
 entrypoint = "node_modules/@microsoft/workiq/bin/workiq.js"
+allowed_mutations = [
+  "ask",
+  "list_agents",
+  "get_debug_link",
+  "create_entity",
+  "update_entity",
+  "delete_entity",
+  "do_action",
+  "accept_eula",
+]
 
 [sidecars.reach_browser]
 connection_name = "reach-browser"
@@ -74,6 +86,10 @@ optional = true
 trust_readonly = true
 default_port = 7334
 script = "sidecars/reach_guard.py"
+allowed_mutations = [
+  "reach_browser_act",
+  "reach_interrupt",
+]
 
 [sidecars.ado]
 connection_name = "ado"

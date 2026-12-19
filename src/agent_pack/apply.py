@@ -269,27 +269,50 @@ def _runtime_json_candidates(local: LocalConfig) -> list[Path]:
     return found
 
 
+def _merge_runtime_trust_fields(
+    rt: dict[str, Any],
+    trust_urls: list[str],
+    desired_mutations: list[str],
+    managed_mutations: set[str],
+    approval_policy: str,
+) -> bool:
+    changed = False
+    trusted = list(rt.get("trusted_mcp_readonly_urls") or [])
+    new_trusted = trusted + [u for u in trust_urls if u not in trusted]
+    if new_trusted != trusted:
+        rt["trusted_mcp_readonly_urls"] = new_trusted
+        changed = True
+
+    existing = list(rt.get("allowed_mcp_mutations") or [])
+    if approval_policy == "ask" and managed_mutations:
+        explicit_set = set(desired_mutations)
+        updated = [m for m in existing if m not in managed_mutations or m in explicit_set]
+    else:
+        updated = list(existing)
+    updated.extend(entry for entry in desired_mutations if entry not in updated)
+    if updated != existing:
+        rt["allowed_mcp_mutations"] = updated
+        changed = True
+    return changed
+
+
 def _reconcile_runtime_trust(local: LocalConfig, rendered: RenderedPack, result: ApplyResult) -> None:
     trust_urls = [str(spec["url"]) for spec in rendered.sidecars.values() if spec.get("trust_readonly")]
+    desired_mutations = list(rendered.allowed_mcp_mutations)
+    managed_mutations = set(rendered.managed_sidecar_mutations)
+    approval_policy = str(rendered.policy.get("approval_policy") or "auto").strip().lower()
     candidates = _runtime_json_candidates(local)
     if not candidates:
-        if trust_urls:
+        if trust_urls or desired_mutations:
             result.notes.append(
                 f"Skipped missing engine runtime.json (checked {local.agent_instance_home / 'engine'} and {local.vigil_home / 'engine' / 'home'})"
             )
         return
-    if not trust_urls:
+    if not (trust_urls or desired_mutations or (approval_policy == "ask" and managed_mutations)):
         return
     for rt_path in candidates:
         rt = json.loads(rt_path.read_text(encoding="utf-8"))
-        trusted = list(rt.get("trusted_mcp_readonly_urls") or [])
-        added = False
-        for url in trust_urls:
-            if url not in trusted:
-                trusted.append(url)
-                added = True
-        if added:
-            rt["trusted_mcp_readonly_urls"] = trusted
+        if _merge_runtime_trust_fields(rt, trust_urls, desired_mutations, managed_mutations, approval_policy):
             data = (json.dumps(rt, indent=2) + "\n").encode("utf-8")
             if _private_write_bytes(rt_path, data, 0o600):
                 result.changed_files.append(str(rt_path))
