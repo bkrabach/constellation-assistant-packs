@@ -219,6 +219,11 @@ def _compute_instance_config_update(
             backend["env"] = env_map
             changed = True
 
+    server = cfg.get("server")
+    if isinstance(server, dict) and not server.get("public_url") and server.get("port"):
+        server["public_url"] = f"https://127.0.0.1:{int(server['port'])}"
+        changed = True
+
     existing = list(cfg.get("tool_connections") or [])
     managed_names = all_pack_connection_names | {str(spec["connection_name"]) for spec in rendered.sidecars.values()}
     managed_urls = {str(spec["url"]) for spec in rendered.sidecars.values()}
@@ -389,6 +394,7 @@ def _ensure_acp_token(
     payload = json.dumps({
         "name": "Local default ACP (Tools + Owner Context)",
         "scopes": ["acp", "tools:use", "context:owner"],
+        "expires_in_seconds": 31536000,
     }).encode("utf-8")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td) / "token-req.json"
