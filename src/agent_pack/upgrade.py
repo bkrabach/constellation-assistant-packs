@@ -112,6 +112,30 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 
 
+def _bridge_venv_python(exe: Path | None) -> Path:
+    """Resolve the Python interpreter for a workiq-mcp-bridge entrypoint (handling uv tool symlinks)."""
+    if not exe:
+        return Path("")
+    # 1. Follow symlinks (e.g. ~/.local/bin/workiq-mcp-bridge -> ~/.local/share/uv/tools/.../bin/workiq-mcp-bridge)
+    try:
+        resolved = exe.resolve()
+        candidate = _venv_python(resolved.parent.parent)
+        if candidate.is_file():
+            return candidate
+    except OSError:
+        pass
+    # 2. Fallback: read #! interpreter from POSIX console-script wrapper
+    try:
+        first_line = exe.read_bytes().splitlines()[0].decode("utf-8", errors="ignore").strip()
+        if first_line.startswith("#!"):
+            shebang_py = Path(first_line[2:].strip().split()[0])
+            if shebang_py.is_file():
+                return shebang_py
+    except Exception:
+        pass
+    return _venv_python(exe.parent.parent)
+
+
 def _dist_version_and_sha(python_bin: Path, dist_name: str, timeout_s: float) -> tuple[str | None, str | None]:
     if not python_bin.is_file():
         return None, None
@@ -247,7 +271,7 @@ def check_component_versions(
 
     if local.integration_enabled("workiq"):
         wb_exe = _discover_workiq_bridge_exe(local, plat)
-        wb_py = _venv_python(wb_exe.parent.parent) if wb_exe else Path("")
+        wb_py = _bridge_venv_python(wb_exe)
         wb_inst, wb_sha = _dist_version_and_sha(wb_py, "workiq-mcp-bridge", timeout_s) if wb_exe else (None, None)
         wb_lat, wb_lat_sha = _fetch_repo_version_and_sha(WORKIQ_BRIDGE_REPO, timeout_s, fetcher) if check_remote else (None, None)
         wb_status = _status_from_compare(wb_inst, wb_lat, wb_sha, wb_lat_sha)
@@ -362,8 +386,8 @@ def _upgrade_runtime(local: LocalConfig, v: ComponentVersion, plat: str, timeout
 
 def _upgrade_workiq_bridge(local: LocalConfig, v: ComponentVersion, plat: str, timeout_s: float) -> UpgradeStepResult:
     wb_exe = _discover_workiq_bridge_exe(local, plat)
-    if wb_exe and _venv_python(wb_exe.parent.parent).is_file():
-        wb_py = _venv_python(wb_exe.parent.parent)
+    wb_py = _bridge_venv_python(wb_exe)
+    if wb_exe and wb_py.is_file():
         _pip_install_git(wb_py, f"https://github.com/{WORKIQ_BRIDGE_REPO}.git", "workiq-mcp-bridge", timeout_s)
         after, sha = _dist_version_and_sha(wb_py, "workiq-mcp-bridge", 10.0)
     else:

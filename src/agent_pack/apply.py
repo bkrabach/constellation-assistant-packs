@@ -60,10 +60,15 @@ def _ensure_bearer_secrets(secrets_dir: Path, token_name: str, auth_name: str) -
     token_path = secrets_dir / token_name
     auth_path = secrets_dir / auth_name
     if token_path.is_file() and auth_path.is_file():
+        # Sanitize any legacy trailing CR/LF in *-auth files (AgentInstance rejects \r/\n in header_secrets).
+        raw_auth = auth_path.read_bytes()
+        clean_auth = raw_auth.strip(b"\r\n")
+        if clean_auth != raw_auth:
+            _private_write_bytes(auth_path, clean_auth, 0o600)
         return
     token = token_path.read_text(encoding="utf-8").strip() if token_path.is_file() else secrets.token_hex(32)
     _private_write_bytes(token_path, (token + "\n").encode("utf-8"), 0o600)
-    _private_write_bytes(auth_path, f"Bearer {token}\n".encode("utf-8"), 0o600)
+    _private_write_bytes(auth_path, f"Bearer {token}".encode("utf-8"), 0o600)
 
 
 def _sidecar_secret_names(sid: str) -> tuple[str, str]:

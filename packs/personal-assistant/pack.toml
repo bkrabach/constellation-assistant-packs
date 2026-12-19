@@ -17,7 +17,9 @@ max_interrupts_per_day = 3
 briefing_times = ["08:00", "16:00"]
 
 [slack]
-context_enabled = true
+# Keep false on loopback AgentInstance installs (enabling continuity requires
+# AgentInstance server.public_url + registered /api/v1/context/providers).
+context_enabled = false
 autostart = true
 restart_on_failure = true
 

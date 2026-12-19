@@ -65,11 +65,10 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertIn("--account", parsed["ProgramArguments"])
             self.assertIn("alex@example.com", parsed["ProgramArguments"])
             self.assertIn("/custom/node22/bin/node", parsed["ProgramArguments"])
-            # Vigil's workiq-bridge-auth secret synced with AgentInstance's secret
-            self.assertEqual(
-                (ai_home / "secrets" / "workiq-bridge-auth").read_text(encoding="utf-8"),
-                (vigil_home / "secrets" / "workiq-bridge-auth").read_text(encoding="utf-8"),
-            )
+            # Vigil's workiq-bridge-auth secret synced with AgentInstance's secret and free of trailing CR/LF
+            auth_bytes = (ai_home / "secrets" / "workiq-bridge-auth").read_bytes()
+            self.assertFalse(auth_bytes.endswith((b"\n", b"\r")))
+            self.assertEqual(auth_bytes, (vigil_home / "secrets" / "workiq-bridge-auth").read_bytes())
 
     def test_verify_instance_reports_clear_failures_when_vigil_is_not_running(self) -> None:
         with tempfile.TemporaryDirectory() as td:
