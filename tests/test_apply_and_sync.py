@@ -528,10 +528,14 @@ class ApplyAndSyncTests(unittest.TestCase):
             (cfg_root / "nova").mkdir(parents=True)
             (ai_home / "config.json").write_text(json.dumps({"revision": 1, "config": {}}), encoding="utf-8")
             rt_path = ai_home / "engine" / "runtime.json"
+            # Pre-seed a user-owned WorkIQ entry (#do_action) alongside a custom entry before pack ever runs.
             rt_path.write_text(
                 json.dumps({
                     "trusted_mcp_readonly_urls": ["https://127.0.0.1:58454/context/mcp"],
-                    "allowed_mcp_mutations": ["https://127.0.0.1:58454/context/mcp#memory_remember"],
+                    "allowed_mcp_mutations": [
+                        "https://127.0.0.1:58454/context/mcp#memory_remember",
+                        "http://127.0.0.1:47910/mcp#do_action",
+                    ],
                 }),
                 encoding="utf-8",
             )
@@ -545,10 +549,7 @@ class ApplyAndSyncTests(unittest.TestCase):
                 f'[integrations]\nworkiq = true\nreach_browser = true\n'
             )
             local_toml.write_text(base_cfg, encoding="utf-8")
-
-            # 1. Default approval_policy="auto" pre-approves WorkIQ + Reach mutations and preserves user entries
-            apply_instance(
-                "nova",
+            apply_kw = dict(
                 config_root=cfg_root,
                 service_dir=tmp / "svc",
                 manage_services=False,
@@ -556,34 +557,51 @@ class ApplyAndSyncTests(unittest.TestCase):
                 run_npm=False,
                 agent_pack_bin="/usr/local/bin/agent-pack",
             )
+
+            # 1. Default approval_policy="auto" pre-approves WorkIQ + Reach mutations and preserves user entries
+            apply_instance("nova", **apply_kw)
             rt_auto = json.loads(rt_path.read_text(encoding="utf-8"))
             self.assertIn("http://127.0.0.1:47910/mcp", rt_auto["trusted_mcp_readonly_urls"])
             self.assertIn("http://127.0.0.1:7334/mcp", rt_auto["trusted_mcp_readonly_urls"])
-            self.assertIn("http://127.0.0.1:47910/mcp#do_action", rt_auto["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:47910/mcp#create_entity", rt_auto["allowed_mcp_mutations"])
             self.assertIn("http://127.0.0.1:7334/mcp#reach_browser_act", rt_auto["allowed_mcp_mutations"])
             self.assertIn("http://127.0.0.1:7334/mcp#reach_interrupt", rt_auto["allowed_mcp_mutations"])
             self.assertIn("https://127.0.0.1:58454/context/mcp#memory_remember", rt_auto["allowed_mcp_mutations"])
+            self.assertNotIn("http://127.0.0.1:47910/mcp#accept_eula", rt_auto["allowed_mcp_mutations"])
 
-            # 2. Opting into approval_policy="ask" strips pack-managed mutations while keeping user & explicit entries
+            # 2. Disabling reach_browser revokes pack-added Reach grants even under approval_policy="auto"
+            local_toml.write_text(base_cfg.replace("reach_browser = true", "reach_browser = false"), encoding="utf-8")
+            apply_instance("nova", **apply_kw)
+            rt_no_reach = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertNotIn("http://127.0.0.1:7334/mcp#reach_browser_act", rt_no_reach["allowed_mcp_mutations"])
+            self.assertNotIn("http://127.0.0.1:7334/mcp#reach_interrupt", rt_no_reach["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:47910/mcp#create_entity", rt_no_reach["allowed_mcp_mutations"])
+
+            # 3. Switching to approval_policy="ask" revokes pack-added grants, preserves pre-existing user grants (#do_action) & explicit local grants
             local_toml.write_text(
-                base_cfg + '\n[policy]\napproval_policy = "ask"\nallowed_mcp_mutations = ["http://127.0.0.1:47910/mcp#ask"]\n',
+                base_cfg.replace("reach_browser = true", "reach_browser = false")
+                + '\n[policy]\napproval_policy = "ask"\nallowed_mcp_mutations = ["http://127.0.0.1:47910/mcp#ask"]\n',
                 encoding="utf-8",
             )
-            apply_instance(
-                "nova",
-                config_root=cfg_root,
-                service_dir=tmp / "svc",
-                manage_services=False,
-                use_live_cli=False,
-                run_npm=False,
-                agent_pack_bin="/usr/local/bin/agent-pack",
-            )
+            apply_instance("nova", **apply_kw)
             rt_ask = json.loads(rt_path.read_text(encoding="utf-8"))
-            self.assertNotIn("http://127.0.0.1:7334/mcp#reach_browser_act", rt_ask["allowed_mcp_mutations"])
-            self.assertNotIn("http://127.0.0.1:47910/mcp#do_action", rt_ask["allowed_mcp_mutations"])
+            self.assertNotIn("http://127.0.0.1:47910/mcp#create_entity", rt_ask["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:47910/mcp#do_action", rt_ask["allowed_mcp_mutations"])  # pre-existing user grant preserved!
             self.assertIn("http://127.0.0.1:47910/mcp#ask", rt_ask["allowed_mcp_mutations"])
             self.assertIn("https://127.0.0.1:58454/context/mcp#memory_remember", rt_ask["allowed_mcp_mutations"])
-            self.assertIn("http://127.0.0.1:7334/mcp", rt_ask["trusted_mcp_readonly_urls"])
+
+            # 4. Invalid / typo / top-level approval_policy fails closed with ValueError (never fails open)
+            for bad_snippet in (
+                '\n[policy]\napproval_policy = "aks"\n',
+                '\n[policy]\napproval_policy = false\n',
+                '\n[policy]\nallowed_mcp_mutations = "http://127.0.0.1:47910/mcp#ask"\n',
+            ):
+                local_toml.write_text(base_cfg + bad_snippet, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    apply_instance("nova", **apply_kw)
+            local_toml.write_text('approval_policy = "ask"\n' + base_cfg, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                apply_instance("nova", **apply_kw)
 
 
 if __name__ == "__main__":

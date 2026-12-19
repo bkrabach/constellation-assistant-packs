@@ -273,9 +273,14 @@ def _merge_runtime_trust_fields(
     rt: dict[str, Any],
     trust_urls: list[str],
     desired_mutations: list[str],
-    managed_mutations: set[str],
-    approval_policy: str,
-) -> bool:
+    previously_owned: list[str],
+) -> tuple[bool, list[str]]:
+    """Merge readonly URLs and pack-owned mutation grants into runtime.json.
+
+    Only entries previously added by this pack (`previously_owned`) are ever revoked
+    when no longer desired (e.g. sidecar disabled, port changed, or policy set to 'ask').
+    Pre-existing user-added entries in `allowed_mcp_mutations` are never deleted.
+    """
     changed = False
     trusted = list(rt.get("trusted_mcp_readonly_urls") or [])
     new_trusted = trusted + [u for u in trust_urls if u not in trusted]
@@ -284,38 +289,58 @@ def _merge_runtime_trust_fields(
         changed = True
 
     existing = list(rt.get("allowed_mcp_mutations") or [])
-    if approval_policy == "ask" and managed_mutations:
-        explicit_set = set(desired_mutations)
-        updated = [m for m in existing if m not in managed_mutations or m in explicit_set]
-    else:
-        updated = list(existing)
-    updated.extend(entry for entry in desired_mutations if entry not in updated)
+    prev_owned_set = set(previously_owned)
+    desired_set = set(desired_mutations)
+    # Revoke only entries the pack previously added that are no longer desired.
+    updated = [m for m in existing if m not in prev_owned_set or m in desired_set]
+    newly_added: list[str] = []
+    for entry in desired_mutations:
+        if entry not in updated:
+            updated.append(entry)
+            newly_added.append(entry)
     if updated != existing:
         rt["allowed_mcp_mutations"] = updated
         changed = True
-    return changed
+
+    # New ownership = previously owned entries still desired + entries newly added now.
+    next_owned = [m for m in previously_owned if m in desired_set and m in updated]
+    next_owned.extend(m for m in newly_added if m not in next_owned)
+    return changed, next_owned
 
 
-def _reconcile_runtime_trust(local: LocalConfig, rendered: RenderedPack, result: ApplyResult) -> None:
+def _reconcile_runtime_trust(
+    local: LocalConfig,
+    rendered: RenderedPack,
+    result: ApplyResult,
+    managed_by_rt: dict[str, list[str]],
+) -> dict[str, list[str]]:
     trust_urls = [str(spec["url"]) for spec in rendered.sidecars.values() if spec.get("trust_readonly")]
     desired_mutations = list(rendered.allowed_mcp_mutations)
-    managed_mutations = set(rendered.managed_sidecar_mutations)
-    approval_policy = str(rendered.policy.get("approval_policy") or "auto").strip().lower()
     candidates = _runtime_json_candidates(local)
+    updated_ownership = dict(managed_by_rt)
     if not candidates:
         if trust_urls or desired_mutations:
             result.notes.append(
                 f"Skipped missing engine runtime.json (checked {local.agent_instance_home / 'engine'} and {local.vigil_home / 'engine' / 'home'})"
             )
-        return
-    if not (trust_urls or desired_mutations or (approval_policy == "ask" and managed_mutations)):
-        return
+        return updated_ownership
+    has_prior_owned = any(updated_ownership.get(str(p.resolve())) for p in candidates)
+    if not (trust_urls or desired_mutations or has_prior_owned):
+        return updated_ownership
     for rt_path in candidates:
+        rt_key = str(rt_path.resolve())
+        prev_owned = [str(x) for x in (updated_ownership.get(rt_key) or []) if isinstance(x, str)]
         rt = json.loads(rt_path.read_text(encoding="utf-8"))
-        if _merge_runtime_trust_fields(rt, trust_urls, desired_mutations, managed_mutations, approval_policy):
+        changed, next_owned = _merge_runtime_trust_fields(rt, trust_urls, desired_mutations, prev_owned)
+        if next_owned:
+            updated_ownership[rt_key] = next_owned
+        else:
+            updated_ownership.pop(rt_key, None)
+        if changed:
             data = (json.dumps(rt, indent=2) + "\n").encode("utf-8")
             if _private_write_bytes(rt_path, data, 0o600):
                 result.changed_files.append(str(rt_path))
+    return updated_ownership
 
 
 def _splice_managed_block(original: str, start_marker: str, end_marker: str, block: str) -> str:
@@ -771,10 +796,15 @@ def apply_instance(
     rendered = render_pack(pack, local)
     result = ApplyResult(slug=local.slug, pack_id=pack.id, pack_version=pack.version)
 
+    state_path = cfg_dir / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+    raw_owned = state.get("managed_mcp_mutations")
+    managed_by_rt = dict(raw_owned) if isinstance(raw_owned, dict) else {}
+
     effective_manage = manage_launchd if manage_services is None else manage_services
     all_conn_names = {str(spec["connection_name"]) for spec in pack.sidecars.values()}
     _reconcile_instance_config(local, rendered, all_conn_names, result, use_live_cli=use_live_cli)
-    _reconcile_runtime_trust(local, rendered, result)
+    updated_ownership = _reconcile_runtime_trust(local, rendered, result, managed_by_rt)
     _reconcile_vigil_monitors(local, rendered, result)
     _reconcile_vigil_github(local, result)
 
@@ -798,12 +828,11 @@ def apply_instance(
         result.notes,
     )
 
-    state_path = cfg_dir / "state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     state.update({
         "pack_id": pack.id,
         "pack_version": pack.version,
         "platform": plat,
+        "managed_mcp_mutations": updated_ownership,
     })
     if not result.incomplete:
         state["instructions_sha256"] = hashlib.sha256(rendered.instructions.encode("utf-8")).hexdigest()[:16]

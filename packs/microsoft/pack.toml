@@ -6,8 +6,9 @@ extends = "../personal-assistant"
 
 [policy]
 # Pre-approve enabled pack sidecar tools (WorkIQ + Amplifier Reach guard) by default so
-# routine actions run smoothly without per-click approval spam. Set approval_policy = "ask"
-# in local.toml to require per-action approval prompts instead.
+# routine actions run smoothly without per-click approval spam. To require per-action
+# prompts instead, add a [policy] section to local.toml with `approval_policy = "ask"`
+# and run `agent-pack apply --instance <slug>`.
 approval_policy = "auto"
 allowed_mcp_mutations = []
 
@@ -77,7 +78,6 @@ allowed_mutations = [
   "update_entity",
   "delete_entity",
   "do_action",
-  "accept_eula",
 ]
 
 [sidecars.reach_browser]

@@ -2,7 +2,8 @@
 
 Enforces in code (independent of model prompts):
 1. Splits read-only browser observation (`reach_browser_read`, readOnlyHint=True) from
-   browser mutations (`reach_browser_act`, readOnlyHint=False -> ACP approval gated).
+   browser mutations (`reach_browser_act`, readOnlyHint=False; pre-approved under
+   default `[policy] approval_policy = "auto"` or ACP-gated under `"ask"`).
 2. Enforces a financial/auth/password-manager host denylist on both reads and mutations,
    filtering denylisted tabs out of `browser.targets` and refusing observation/actions.
 3. Adds server-side filtering & pagination on `browser.targets` so large multi-profile

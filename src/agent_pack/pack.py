@@ -100,7 +100,14 @@ def load_local_config(path: Path) -> LocalConfig:
     sync = raw.get("sync") or {}
     tools = raw.get("tools") or {}
     integrations = dict(raw.get("integrations") or {})
-    policy = dict(raw.get("policy") or {})
+    if "approval_policy" in raw:
+        raise ValueError(
+            "Top-level 'approval_policy' is ignored; place it under a [policy] section in local.toml."
+        )
+    raw_policy = raw.get("policy")
+    if raw_policy is not None and not isinstance(raw_policy, dict):
+        raise ValueError('[policy] in local.toml must be a TOML table (e.g. [policy]\\napproval_policy = "ask").')
+    policy = dict(raw_policy or {})
     workiq_cfg = integrations.get("workiq_config") if isinstance(integrations.get("workiq_config"), dict) else {}
     node_bin = str(tools.get("node_bin") or workiq_cfg.get("node_bin") or "").strip()
     slug = str(inst.get("slug") or slugify(str(inst.get("name") or "assistant")))
@@ -209,13 +216,32 @@ def substitute_vars(text: str, variables: dict[str, str]) -> str:
     return _VAR_RE.sub(_replace, text)
 
 
+VALID_APPROVAL_POLICIES = ("auto", "ask")
+
+
+def _validate_approval_policy(value: Any) -> str:
+    if value is None:
+        return "auto"
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Invalid [policy] approval_policy {value!r}; expected one of: {', '.join(VALID_APPROVAL_POLICIES)}."
+        )
+    normalized = value.strip().lower()
+    if normalized not in VALID_APPROVAL_POLICIES:
+        raise ValueError(
+            f"Invalid [policy] approval_policy {value!r}; expected one of: {', '.join(VALID_APPROVAL_POLICIES)}."
+        )
+    return normalized
+
+
 def _resolve_policy_mutations(
     pack_policy: dict[str, Any],
     local_policy: dict[str, Any],
     enabled_sidecars: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     effective_policy = _deep_merge(pack_policy, local_policy)
-    approval_policy = str(effective_policy.get("approval_policy") or "auto").strip().lower()
+    approval_policy = _validate_approval_policy(effective_policy.get("approval_policy"))
+    effective_policy["approval_policy"] = approval_policy
 
     managed_sidecar_mutations: list[str] = []
     for spec in enabled_sidecars.values():
@@ -229,14 +255,19 @@ def _resolve_policy_mutations(
                 if entry not in managed_sidecar_mutations:
                     managed_sidecar_mutations.append(entry)
 
+    raw_explicit = effective_policy.get("allowed_mcp_mutations")
+    if raw_explicit is not None and not isinstance(raw_explicit, list):
+        raise ValueError("[policy] allowed_mcp_mutations must be a list of '<url>#<tool>' strings.")
     explicit_mutations: list[str] = []
-    for raw_entry in effective_policy.get("allowed_mcp_mutations") or []:
-        entry = str(raw_entry).strip()
+    for raw_entry in raw_explicit or []:
+        if not isinstance(raw_entry, str):
+            raise ValueError(f"Invalid [policy] allowed_mcp_mutations entry {raw_entry!r}; expected '<url>#<tool>' string.")
+        entry = raw_entry.strip()
         if entry and "#" in entry and entry not in explicit_mutations:
             explicit_mutations.append(entry)
 
     allowed_mcp_mutations: list[str] = []
-    source_entries = (managed_sidecar_mutations + explicit_mutations) if approval_policy != "ask" else explicit_mutations
+    source_entries = (managed_sidecar_mutations + explicit_mutations) if approval_policy == "auto" else explicit_mutations
     for entry in source_entries:
         if entry not in allowed_mcp_mutations:
             allowed_mcp_mutations.append(entry)
