@@ -590,11 +590,13 @@ class ApplyAndSyncTests(unittest.TestCase):
             self.assertIn("http://127.0.0.1:47910/mcp#ask", rt_ask["allowed_mcp_mutations"])
             self.assertIn("https://127.0.0.1:58454/context/mcp#memory_remember", rt_ask["allowed_mcp_mutations"])
 
-            # 4. Invalid / typo / top-level approval_policy fails closed with ValueError (never fails open)
+            # 4. Invalid / typo / misplaced approval_policy fails closed with ValueError (never fails open)
             for bad_snippet in (
                 '\n[policy]\napproval_policy = "aks"\n',
                 '\n[policy]\napproval_policy = false\n',
+                '\n[policy]\naproval_policy = "ask"\n',
                 '\n[policy]\nallowed_mcp_mutations = "http://127.0.0.1:47910/mcp#ask"\n',
+                '\n[owner]\napproval_policy = "ask"\n',
             ):
                 local_toml.write_text(base_cfg + bad_snippet, encoding="utf-8")
                 with self.assertRaises(ValueError):
@@ -602,6 +604,25 @@ class ApplyAndSyncTests(unittest.TestCase):
             local_toml.write_text('approval_policy = "ask"\n' + base_cfg, encoding="utf-8")
             with self.assertRaises(ValueError):
                 apply_instance("nova", **apply_kw)
+
+            # 5. Partial failure mid-apply (e.g. second runtime.json malformed) still persists ownership for first runtime.json
+            rt2_path = vigil_home / "engine" / "home" / "runtime.json"
+            rt2_path.parent.mkdir(parents=True)
+            rt2_path.write_text("{not valid json", encoding="utf-8")
+            local_toml.write_text(base_cfg, encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                apply_instance("nova", **apply_kw)
+            # First runtime received grants AND ownership was persisted immediately before the second failed
+            rt_partial = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertIn("http://127.0.0.1:7334/mcp#reach_browser_act", rt_partial["allowed_mcp_mutations"])
+            # Repair second runtime and switch to "ask" -> pack-added grants on first runtime are cleanly revoked
+            rt2_path.write_text(json.dumps({"trusted_mcp_readonly_urls": [], "allowed_mcp_mutations": []}), encoding="utf-8")
+            local_toml.write_text(base_cfg + '\n[policy]\napproval_policy = "ask"\n', encoding="utf-8")
+            apply_instance("nova", **apply_kw)
+            rt_recovered = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertNotIn("http://127.0.0.1:7334/mcp#reach_browser_act", rt_recovered["allowed_mcp_mutations"])
+            self.assertNotIn("http://127.0.0.1:47910/mcp#create_entity", rt_recovered["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:47910/mcp#do_action", rt_recovered["allowed_mcp_mutations"])
 
 
 if __name__ == "__main__":

@@ -104,10 +104,21 @@ def load_local_config(path: Path) -> LocalConfig:
         raise ValueError(
             "Top-level 'approval_policy' is ignored; place it under a [policy] section in local.toml."
         )
+    for section_name, section_val in raw.items():
+        if section_name != "policy" and isinstance(section_val, dict) and "approval_policy" in section_val:
+            raise ValueError(
+                f"'approval_policy' under [{section_name}] is ignored; place it under a [policy] section in local.toml."
+            )
     raw_policy = raw.get("policy")
     if raw_policy is not None and not isinstance(raw_policy, dict):
         raise ValueError('[policy] in local.toml must be a TOML table (e.g. [policy]\\napproval_policy = "ask").')
     policy = dict(raw_policy or {})
+    unknown_policy_keys = set(policy) - {"approval_policy", "allowed_mcp_mutations"}
+    if unknown_policy_keys:
+        raise ValueError(
+            f"Unknown [policy] key(s) in local.toml: {', '.join(sorted(unknown_policy_keys))}. "
+            "Supported keys: approval_policy, allowed_mcp_mutations."
+        )
     workiq_cfg = integrations.get("workiq_config") if isinstance(integrations.get("workiq_config"), dict) else {}
     node_bin = str(tools.get("node_bin") or workiq_cfg.get("node_bin") or "").strip()
     slug = str(inst.get("slug") or slugify(str(inst.get("name") or "assistant")))

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from typing import Any
+from typing import Any, Callable
 
 from .pack import LocalConfig, RenderedPack, config_dir_for, load_local_config, load_pack, render_pack
 from .platform import (
@@ -313,34 +313,38 @@ def _reconcile_runtime_trust(
     rendered: RenderedPack,
     result: ApplyResult,
     managed_by_rt: dict[str, list[str]],
+    persist_state: Callable[[dict[str, list[str]]], None] | None = None,
 ) -> dict[str, list[str]]:
     trust_urls = [str(spec["url"]) for spec in rendered.sidecars.values() if spec.get("trust_readonly")]
     desired_mutations = list(rendered.allowed_mcp_mutations)
     candidates = _runtime_json_candidates(local)
-    updated_ownership = dict(managed_by_rt)
     if not candidates:
         if trust_urls or desired_mutations:
             result.notes.append(
                 f"Skipped missing engine runtime.json (checked {local.agent_instance_home / 'engine'} and {local.vigil_home / 'engine' / 'home'})"
             )
-        return updated_ownership
-    has_prior_owned = any(updated_ownership.get(str(p.resolve())) for p in candidates)
+        return managed_by_rt
+    has_prior_owned = any(managed_by_rt.get(str(p.resolve())) for p in candidates)
     if not (trust_urls or desired_mutations or has_prior_owned):
-        return updated_ownership
+        return managed_by_rt
     for rt_path in candidates:
         rt_key = str(rt_path.resolve())
-        prev_owned = [str(x) for x in (updated_ownership.get(rt_key) or []) if isinstance(x, str)]
+        prev_owned = [str(x) for x in (managed_by_rt.get(rt_key) or []) if isinstance(x, str)]
         rt = json.loads(rt_path.read_text(encoding="utf-8"))
         changed, next_owned = _merge_runtime_trust_fields(rt, trust_urls, desired_mutations, prev_owned)
-        if next_owned:
-            updated_ownership[rt_key] = next_owned
-        else:
-            updated_ownership.pop(rt_key, None)
         if changed:
             data = (json.dumps(rt, indent=2) + "\n").encode("utf-8")
             if _private_write_bytes(rt_path, data, 0o600):
                 result.changed_files.append(str(rt_path))
-    return updated_ownership
+        if next_owned:
+            managed_by_rt[rt_key] = next_owned
+        else:
+            managed_by_rt.pop(rt_key, None)
+        # Persist ownership immediately after each runtime.json update so a later failure
+        # (e.g. a second malformed runtime.json or service-restart error) can never orphan grants.
+        if persist_state is not None:
+            persist_state(managed_by_rt)
+    return managed_by_rt
 
 
 def _splice_managed_block(original: str, start_marker: str, end_marker: str, block: str) -> str:
@@ -801,10 +805,14 @@ def apply_instance(
     raw_owned = state.get("managed_mcp_mutations")
     managed_by_rt = dict(raw_owned) if isinstance(raw_owned, dict) else {}
 
+    def _persist_ownership(ownership: dict[str, list[str]]) -> None:
+        state["managed_mcp_mutations"] = ownership
+        _private_write_bytes(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"), 0o600)
+
     effective_manage = manage_launchd if manage_services is None else manage_services
     all_conn_names = {str(spec["connection_name"]) for spec in pack.sidecars.values()}
     _reconcile_instance_config(local, rendered, all_conn_names, result, use_live_cli=use_live_cli)
-    updated_ownership = _reconcile_runtime_trust(local, rendered, result, managed_by_rt)
+    updated_ownership = _reconcile_runtime_trust(local, rendered, result, managed_by_rt, persist_state=_persist_ownership)
     _reconcile_vigil_monitors(local, rendered, result)
     _reconcile_vigil_github(local, result)
 
