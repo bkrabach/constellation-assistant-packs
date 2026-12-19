@@ -23,6 +23,7 @@ notify_on_first = false
 draft = false
 untrusted = true
 [monitors.arguments]
+account = "all"
 query = "in:inbox"
 max_results = 15
 
@@ -40,6 +41,7 @@ notify_on_first = false
 draft = false
 untrusted = true
 [monitors.arguments]
+account = "all"
 days_ahead = 7
 max_results = 20
 

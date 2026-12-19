@@ -106,11 +106,11 @@ repos = ["alex/*"]
             self.assertEqual(src_doc["bearer_secret"], "google-workspace-auth")
             self.assertEqual(src_doc["read_only_tools"], ["gmail_list_messages", "calendar_list_events"])
 
-            # Vigil monitors valid TOML with generic arguments
+            # Vigil monitors valid TOML with generic arguments (including multi-account "all")
             vdoc = tomllib.loads((vigil_home / "vigil.toml").read_text(encoding="utf-8"))
             by_id = {m["id"]: m for m in vdoc["monitors"]}
-            self.assertEqual(by_id["gmail-inbox"]["arguments"], {"query": "in:inbox", "max_results": 15})
-            self.assertEqual(by_id["gcal-upcoming"]["arguments"], {"days_ahead": 7, "max_results": 20})
+            self.assertEqual(by_id["gmail-inbox"]["arguments"], {"account": "all", "query": "in:inbox", "max_results": 15})
+            self.assertEqual(by_id["gcal-upcoming"]["arguments"], {"account": "all", "days_ahead": 7, "max_results": 20})
             self.assertEqual(by_id["gmail-inbox"]["compared_path"], "/items")
 
             # Runtime trust updated
@@ -120,6 +120,7 @@ repos = ["alex/*"]
             # Systemd service generated
             unit = (svc_dir / "agent-pack-clu-google-workspace-mcp.service").read_text(encoding="utf-8")
             self.assertIn("GOOGLE_MCP_PORT=47920", unit)
+            self.assertIn("GOOGLE_CLIENT_SECRET_FILE=", unit)
             self.assertIn("google_workspace_mcp.py", unit)
 
     def test_toml_value_key_quoting_and_missing_vigil_secrets_dir(self) -> None:
@@ -513,6 +514,232 @@ class GoogleWorkspaceSidecarTests(unittest.TestCase):
                     )
 
         asyncio.run(_async_checks())
+
+    def test_multi_account_all_aliases_and_setup_web_ui(self) -> None:
+        try:
+            from aiohttp.test_utils import TestClient, TestServer
+        except Exception:
+            self.skipTest("aiohttp not installed in this python environment")
+
+        mod = _load_sidecar()
+        import re
+        import tempfile
+        from urllib.parse import parse_qs, urlparse
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tok_file = root / "token"
+                tok_file.write_text("setup-bearer\n", encoding="utf-8")
+                oauth_file = root / "oauth.json"
+                cs_file = root / "client_secret.json"
+
+                class FakeResp:
+                    def __init__(self, status: int, body: object) -> None:
+                        self.status = status
+                        self._body = body
+
+                    async def __aenter__(self):
+                        return self
+
+                    async def __aexit__(self, *a):
+                        return False
+
+                    async def json(self, content_type=None):
+                        return self._body
+
+                    async def text(self):
+                        return json.dumps(self._body)
+
+                class FakeSess:
+                    def post(self, url, data=None, timeout=None):
+                        return FakeResp(
+                            200,
+                            {
+                                "access_token": "tok-new",
+                                "refresh_token": "rtok-new",
+                                "expires_in": 3600,
+                                "scope": " ".join(mod.DEFAULT_SCOPES),
+                            },
+                        )
+
+                    def get(self, url, headers=None, timeout=None):
+                        return FakeResp(200, {"email": "alex@example.net"})
+
+                    def request(self, method, url, headers=None, params=None, json=None, timeout=None):
+                        tok = headers["Authorization"].split(" ", 1)[1]
+                        if url.endswith("/messages"):
+                            return FakeResp(200, {"messages": [{"id": f"m-{tok}", "threadId": f"t-{tok}"}]})
+                        if "/messages/m-" in url:
+                            return FakeResp(
+                                200,
+                                {
+                                    "id": f"m-{tok}",
+                                    "threadId": f"t-{tok}",
+                                    "labelIds": ["INBOX"],
+                                    "snippet": f"from {tok}",
+                                    "payload": {"headers": [{"name": "Subject", "value": f"Subj {tok}"}]},
+                                },
+                            )
+                        raise AssertionError(f"Unexpected {method} {url}")
+
+                app = mod.build_app(oauth_file, tok_file, client_secret_file=cs_file, http_session=FakeSess())
+                async with TestClient(TestServer(app)) as client:
+                    # 1. /setup without cookie -> 401; /setup/session without bearer -> 401
+                    self.assertEqual((await client.get("/setup")).status, 401)
+                    self.assertEqual((await client.post("/setup/session")).status, 401)
+
+                    # 2. Mint setup ticket with bearer token (evil Host rejected!), redeem once, replay fails with 403
+                    r_evil_host = await client.post(
+                        "/setup/session",
+                        headers={"Authorization": "Bearer setup-bearer", "Host": "evil.example"},
+                    )
+                    self.assertEqual(r_evil_host.status, 400)
+                    r_sess = await client.post("/setup/session", headers={"Authorization": "Bearer setup-bearer"})
+                    self.assertEqual(r_sess.status, 200)
+                    setup_url = (await r_sess.json())["setup_url"]
+                    self.assertTrue(setup_url.startswith("http://127.0.0.1:"))
+                    ticket_path = urlparse(setup_url).path + "?" + urlparse(setup_url).query
+                    r_login = await client.get(ticket_path, allow_redirects=False)
+                    self.assertEqual(r_login.status, 302)
+                    self.assertEqual((await client.get(ticket_path, allow_redirects=False)).status, 403)
+
+                    # 3. GET /setup returns HTML with CSRF token and framing/referrer hardening headers
+                    r_page = await client.get("/setup")
+                    self.assertEqual(r_page.status, 200)
+                    self.assertEqual(r_page.headers.get("X-Frame-Options"), "DENY")
+                    self.assertIn("frame-ancestors 'none'", r_page.headers.get("Content-Security-Policy", ""))
+                    page_html = await r_page.text()
+                    m = re.search(r'name="csrf" value="([^"]+)"', page_html)
+                    assert m
+                    csrf = m.group(1)
+
+                    # 4. Bad CSRF rejected, AND non-Google auth_uri/token_uri rejected
+                    r_bad = await client.post("/setup/client-secret", data={"csrf": "wrong", "client_secret_json": "{}"})
+                    self.assertEqual(r_bad.status, 403)
+                    evil_cs = json.dumps({"installed": {"client_id": "cid-1", "auth_uri": "https://evil.example/auth"}})
+                    await client.post("/setup/client-secret", data={"csrf": csrf, "client_secret_json": evil_cs}, allow_redirects=False)
+                    self.assertFalse(cs_file.is_file())
+
+                    # 5. Save valid client_secret.json via UI -> 0600 file written
+                    client_json = json.dumps({"installed": {"client_id": "cid-1", "client_secret": "csec-1"}})
+                    r_cs = await client.post(
+                        "/setup/client-secret",
+                        data={"csrf": csrf, "client_secret_json": client_json},
+                        allow_redirects=False,
+                    )
+                    self.assertEqual(r_cs.status, 302)
+                    self.assertTrue(cs_file.is_file())
+
+                    # 6. Start OAuth -> redirects to Google with PKCE & state, callback saves account + alias (flash in session)
+                    r_start = await client.post(
+                        "/oauth/start",
+                        data={"csrf": csrf, "account": "primary", "email_aliases": "alex@custom.com", "set_default": "1"},
+                        allow_redirects=False,
+                    )
+                    self.assertEqual(r_start.status, 302)
+                    loc = r_start.headers["Location"]
+                    q = parse_qs(urlparse(loc).query)
+                    self.assertEqual(q["code_challenge_method"], ["S256"])
+                    state_val = q["state"][0]
+                    r_cb = await client.get(f"/oauth/callback?code=authcode&state={state_val}", allow_redirects=False)
+                    self.assertEqual(r_cb.status, 302)
+                    self.assertEqual(r_cb.headers["Location"], "/setup")
+                    r_after_cb = await client.get("/setup")
+                    self.assertIn("Connected alex@example.net", await r_after_cb.text())
+
+                    # 7. Reserved 'all' rejected, collision rejected, primary email outranks alias, multi-account sorts numerically
+                    store = mod.GoogleAuthStore(oauth_file)
+                    with self.assertRaises(ValueError):
+                        await store.save_authorized_account(
+                            alias="All",
+                            email="x@example.com",
+                            client={"client_id": "cid-1", "client_secret": "csec-1", "token_uri": mod.GOOGLE_TOKEN_URL},
+                            access_token="t",
+                            new_refresh="r",
+                            expires_in=3600,
+                            scopes=mod.DEFAULT_SCOPES,
+                        )
+                    with self.assertRaises(ValueError):
+                        await store.save_authorized_account(
+                            alias="other",
+                            email="other@example.com",
+                            client={"client_id": "cid-1", "client_secret": "csec-1", "token_uri": mod.GOOGLE_TOKEN_URL},
+                            access_token="t",
+                            new_refresh="r",
+                            expires_in=3600,
+                            scopes=mod.DEFAULT_SCOPES,
+                            email_aliases=["alex@custom.com"],
+                        )
+
+                    # Add second account & verify email alias resolution + multi-account all + non-multi-account refusal
+                    doc = json.loads(oauth_file.read_text(encoding="utf-8"))
+                    doc["accounts"]["gmail"] = {
+                        "email": "alex@gmail.com",
+                        "email_aliases": [],
+                        "client_id": "cid-1",
+                        "client_secret": "csec-1",
+                        "access_token": "tok-gmail",
+                        "refresh_token": "rtok-g",
+                        "expires_at": time.time() + 3600,
+                        "scopes": mod.DEFAULT_SCOPES,
+                    }
+                    oauth_file.write_text(json.dumps(doc), encoding="utf-8")
+
+                    hdrs = {"Authorization": "Bearer setup-bearer"}
+                    r_alias = await client.post(
+                        "/mcp",
+                        headers=hdrs,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {"name": "gmail_list_messages", "arguments": {"account": "alex@custom.com"}},
+                        },
+                    )
+                    sc_alias = (await r_alias.json())["result"]["structuredContent"]
+                    self.assertEqual(sc_alias["account"], "primary")
+
+                    r_all = await client.post(
+                        "/mcp",
+                        headers=hdrs,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {"name": "gmail_list_messages", "arguments": {"account": "all"}},
+                        },
+                    )
+                    sc_all = (await r_all.json())["result"]["structuredContent"]
+                    self.assertEqual(sc_all["account"], "all")
+                    self.assertEqual({item["account"] for item in sc_all["items"]}, {"primary", "gmail"})
+                    self.assertEqual({item["account_email"] for item in sc_all["items"]}, {"alex@example.net", "alex@gmail.com"})
+
+                    # account='all' on mutating tool returns explicit unsupported error
+                    r_mut_all = await client.post(
+                        "/mcp",
+                        headers=hdrs,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "gmail_send_message", "arguments": {"to": "a@b.com", "subject": "hi", "body": "x", "account": "all"}},
+                        },
+                    )
+                    res_mut_all = (await r_mut_all.json())["result"]
+                    self.assertTrue(res_mut_all["isError"])
+                    self.assertIn("only supported on read/list/search tools", res_mut_all["content"][0]["text"])
+
+                    # Calendar timestamp sorting handles mixed UTC offsets accurately
+                    self.assertLess(mod._parse_sort_ts("2026-12-20T18:00:00Z"), mod._parse_sort_ts("2026-12-20T12:00:00-08:00"))
+
+                    # 8. Disconnect via /setup/remove works
+                    r_rm = await client.post("/setup/remove", data={"csrf": csrf, "alias": "gmail"}, allow_redirects=False)
+                    self.assertEqual(r_rm.status, 302)
+                    after = json.loads(oauth_file.read_text(encoding="utf-8"))
+                    self.assertNotIn("gmail", after["accounts"])
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

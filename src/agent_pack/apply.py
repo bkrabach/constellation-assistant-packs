@@ -725,11 +725,15 @@ def _build_sidecar_defs(
         elif notes is not None:
             notes.append(f"Skipped writing Vigil google-workspace monitor secrets: {local.vigil_home} does not exist.")
         oauth_file = str(Path(str(ucfg.get("oauth_file") or (secrets_dir / "google-oauth.json"))).expanduser())
+        client_secret_file = str(
+            Path(str(ucfg.get("client_secret_file") or (secrets_dir / "google-client-secret.json"))).expanduser()
+        )
         env = {
             **base_env,
             "GOOGLE_MCP_PORT": str(spec["port"]),
             "GOOGLE_MCP_TOKEN_FILE": str(secrets_dir / tok_name),
             "GOOGLE_OAUTH_FILE": oauth_file,
+            "GOOGLE_CLIENT_SECRET_FILE": client_secret_file,
         }
         defs["google_workspace"] = ServiceDef(
             name=f"agent-pack-{local.slug}-google-workspace-mcp",
