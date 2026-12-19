@@ -11,6 +11,7 @@ import unittest
 import zipfile
 
 from agent_pack.upgrade import (
+    _ScopedAuthRedirectHandler,
     _bridge_venv_python,
     _github_headers,
     is_outdated,
@@ -125,14 +126,44 @@ class UpgradeTests(unittest.TestCase):
 
     def test_github_headers_only_attach_token_for_github_hosts(self) -> None:
         from unittest.mock import patch
+        import urllib.request
 
         with patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_dummy_token_for_test"}, clear=True):
-            gh_api = _github_headers("https://api.github.com/repos/example/repo/releases/latest")
-            gh_raw = _github_headers("https://raw.githubusercontent.com/example/repo/main/pyproject.toml")
-            other = _github_headers("https://objects.githubusercontent.com/release-asset")
-            self.assertEqual(gh_api.get("Authorization"), "Bearer ghp_dummy_token_for_test")
-            self.assertEqual(gh_raw.get("Authorization"), "Bearer ghp_dummy_token_for_test")
-            self.assertNotIn("Authorization", other)
+            for allowed in (
+                "https://api.github.com/repos/example/repo/releases/latest",
+                "https://raw.githubusercontent.com/example/repo/main/pyproject.toml",
+                "https://github.com/example/repo/releases/download/v1.0.0/asset.zip",
+            ):
+                self.assertEqual(_github_headers(allowed).get("Authorization"), "Bearer ghp_dummy_token_for_test")
+
+            for denied in (
+                "",
+                "http://github.com/example/repo",
+                "https://objects.githubusercontent.com/release-asset",
+                "https://release-assets.githubusercontent.com/release-asset",
+                "https://api.github.com.evil.example/repos/x/y",
+                "https://evilgithub.com/repos/x/y",
+                "https://api.github.com@evil.example/repos/x/y",
+            ):
+                self.assertNotIn("Authorization", _github_headers(denied), f"Token leaked for {denied!r}")
+
+            # Redirect handler strips Authorization when leaving allowlisted HTTPS GitHub hosts
+            handler = _ScopedAuthRedirectHandler()
+            orig_url = "https://github.com/example/repo/releases/download/v1.0.0/asset.zip"
+            orig_req = urllib.request.Request(orig_url, headers=_github_headers(orig_url), method="GET")
+            off_host = handler.redirect_request(
+                orig_req, None, 302, "Found", {}, "https://release-assets.githubusercontent.com/file.zip"
+            )
+            self.assertIsNotNone(off_host)
+            assert off_host is not None
+            self.assertIsNone(off_host.get_header("Authorization"))
+
+            same_host = handler.redirect_request(
+                orig_req, None, 302, "Found", {}, "https://api.github.com/repos/example/repo"
+            )
+            self.assertIsNotNone(same_host)
+            assert same_host is not None
+            self.assertEqual(same_host.get_header("Authorization"), "Bearer ghp_dummy_token_for_test")
 
 
 if __name__ == "__main__":

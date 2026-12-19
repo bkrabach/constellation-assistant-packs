@@ -158,16 +158,22 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                     return json.dumps({"tag_name": "v0.18.4", "assets": []})
                 raise AssertionError(f"Unexpected remote URL in test: {url}")
 
-            with patch("urllib.request.urlopen", side_effect=AssertionError("Live network call forbidden in unit tests")), \
-                 patch("agent_pack.upgrade._http_get_text", side_effect=fake_github_fetch):
+            with patch.dict("os.environ", {"GITHUB_TOKEN": "", "GH_TOKEN": ""}), \
+                 patch("urllib.request.urlopen", side_effect=AssertionError("Live network call forbidden")) as mock_urlopen, \
+                 patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("Live network call forbidden")) as mock_open, \
+                 patch("agent_pack.upgrade._http_get_text", side_effect=fake_github_fetch) as mock_fetch:
                 report = verify_instance("nova", config_root=cfg_root, check_mcp=False, timeout_s=2.0)
+            mock_urlopen.assert_not_called()
+            mock_open.assert_not_called()
+            self.assertGreaterEqual(mock_fetch.call_count, 3)
             self.assertFalse(report.ok)
             by_name = {c.name: c for c in report.checks}
             self.assertTrue(by_name["config_files"].ok)
             self.assertFalse(by_name["vigil_daemon"].ok)
             self.assertIn("Install Vigil", by_name["vigil_daemon"].remedy)
             self.assertFalse(by_name["vigil_acp"].ok)
-            self.assertIn("version:vigil", by_name)
+            self.assertIn("0.1.34", by_name["version:vigil"].detail)
+            self.assertIn("0.15.21", by_name["version:agent-runtime"].detail)
 
     def test_apply_reconciles_through_live_instance_api_when_available(self) -> None:
         with tempfile.TemporaryDirectory() as td:
