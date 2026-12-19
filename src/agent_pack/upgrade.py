@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from typing import Any, Callable
@@ -88,23 +89,46 @@ def is_outdated(
     return False if (v_inst is not None and v_lat is not None) else (installed.strip() != latest.strip())
 
 
-def _github_headers() -> dict[str, str]:
+_GITHUB_TOKEN_HOSTS = {"api.github.com", "raw.githubusercontent.com", "github.com"}
+
+
+def _is_github_token_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() in _GITHUB_TOKEN_HOSTS
+
+
+def _github_headers(url: str) -> dict[str, str]:
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "constellation-agent-pack"}
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    if _is_github_token_url(url):
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
     return headers
 
 
+class _ScopedAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Drop Authorization headers whenever a redirect leaves HTTPS GitHub token hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and not _is_github_token_url(new_req.full_url):
+            new_req.remove_header("Authorization")
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+_SCOPED_OPENER = urllib.request.build_opener(_ScopedAuthRedirectHandler())
+
+
 def _http_get_text(url: str, timeout_s: float) -> str:
-    req = urllib.request.Request(url, headers=_github_headers(), method="GET")
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    req = urllib.request.Request(url, headers=_github_headers(url), method="GET")
+    with _SCOPED_OPENER.open(req, timeout=timeout_s) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
 
 def _http_get_bytes(url: str, timeout_s: float) -> bytes:
-    req = urllib.request.Request(url, headers=_github_headers(), method="GET")
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    req = urllib.request.Request(url, headers=_github_headers(url), method="GET")
+    with _SCOPED_OPENER.open(req, timeout=timeout_s) as resp:
         return resp.read()
 
 
@@ -242,20 +266,21 @@ def check_component_versions(
     *,
     check_remote: bool = True,
     timeout_s: float = 8.0,
-    fetcher: Callable[[str, float], str] = _http_get_text,
+    fetcher: Callable[[str, float], str] | None = None,
 ) -> list[ComponentVersion]:
+    fetch = fetcher or _http_get_text
     plat = detect_platform()
     results: list[ComponentVersion] = []
 
     vigil_py = _venv_python(local.vigil_home / "venv")
     v_inst, v_sha = _dist_version_and_sha(vigil_py, "amplifier-constellation-vigil", timeout_s)
-    v_lat, v_lat_sha = _fetch_repo_version_and_sha(VIGIL_REPO, timeout_s, fetcher) if check_remote else (None, None)
+    v_lat, v_lat_sha = _fetch_repo_version_and_sha(VIGIL_REPO, timeout_s, fetch) if check_remote else (None, None)
     v_status = _status_from_compare(v_inst, v_lat, v_sha, v_lat_sha)
     results.append(ComponentVersion("vigil", v_inst, v_lat, v_status, str(local.vigil_home / "venv"), _fmt_ver_detail(v_inst, v_lat, v_sha, v_lat_sha, v_status), v_sha, v_lat_sha))
 
     rt_bin = local.vigil_home / "engine" / "bin" / ("agent-runtime.exe" if plat == "windows" else "agent-runtime")
     rt_inst = _binary_version(rt_bin, timeout_s)
-    rt_lat = (_fetch_vigil_upstream_runtime_version(timeout_s, fetcher) if check_remote else None) or _vigil_pinned_runtime_version(vigil_py, timeout_s)
+    rt_lat = (_fetch_vigil_upstream_runtime_version(timeout_s, fetch) if check_remote else None) or _vigil_pinned_runtime_version(vigil_py, timeout_s)
     rt_status = _status_from_compare(rt_inst, rt_lat, None, None)
     results.append(ComponentVersion("agent-runtime", rt_inst, rt_lat, rt_status, str(rt_bin), _fmt_ver_detail(rt_inst, rt_lat, None, None, rt_status)))
 
@@ -263,14 +288,14 @@ def check_component_versions(
         wb_exe = _discover_workiq_bridge_exe(local, plat)
         wb_py = _bridge_venv_python(wb_exe)
         wb_inst, wb_sha = _dist_version_and_sha(wb_py, "workiq-mcp-bridge", timeout_s) if wb_exe else (None, None)
-        wb_lat, wb_lat_sha = _fetch_repo_version_and_sha(WORKIQ_BRIDGE_REPO, timeout_s, fetcher) if check_remote else (None, None)
+        wb_lat, wb_lat_sha = _fetch_repo_version_and_sha(WORKIQ_BRIDGE_REPO, timeout_s, fetch) if check_remote else (None, None)
         wb_status = _status_from_compare(wb_inst, wb_lat, wb_sha, wb_lat_sha)
         results.append(ComponentVersion("workiq-mcp-bridge", wb_inst, wb_lat, wb_status, str(wb_exe) if wb_exe else "", _fmt_ver_detail(wb_inst, wb_lat, wb_sha, wb_lat_sha, wb_status), wb_sha, wb_lat_sha))
 
     if local.slack_home and local.slack_home.is_dir():
         sc_bin = local.slack_home / "bin" / ("acp-slack-adapter.exe" if plat == "windows" else "acp-slack-adapter")
         sc_inst = _binary_version(sc_bin, timeout_s)
-        rel = _fetch_latest_release(SLACK_REPO, timeout_s, fetcher) if check_remote else None
+        rel = _fetch_latest_release(SLACK_REPO, timeout_s, fetch) if check_remote else None
         sc_lat = str(rel.get("tag_name") or "").lstrip("v") or None if rel else None
         sc_status = _status_from_compare(sc_inst, sc_lat, None, None)
         results.append(ComponentVersion("slack-connector", sc_inst, sc_lat, sc_status, str(sc_bin), _fmt_ver_detail(sc_inst, sc_lat, None, None, sc_status)))
@@ -442,13 +467,15 @@ def upgrade_instance(
     force: bool = False,
     config_root: Path | None = None,
     timeout_s: float = 90.0,
-    fetcher: Callable[[str, float], str] = _http_get_text,
-    bytes_fetcher: Callable[[str, float], bytes] = _http_get_bytes,
+    fetcher: Callable[[str, float], str] | None = None,
+    bytes_fetcher: Callable[[str, float], bytes] | None = None,
 ) -> UpgradeReport:
+    fetch = fetcher or _http_get_text
+    bytes_fetch = bytes_fetcher or _http_get_bytes
     local = load_local_config(config_dir_for(slug, config_root) / "local.toml")
     plat = detect_platform()
     selected = set(components) if components else set(ALL_COMPONENTS)
-    versions = check_component_versions(local, check_remote=True, timeout_s=min(timeout_s, 15.0), fetcher=fetcher)
+    versions = check_component_versions(local, check_remote=True, timeout_s=min(timeout_s, 15.0), fetcher=fetch)
     report = UpgradeReport(slug=local.slug, dry_run=dry_run)
     for v in versions:
         if v.name not in selected:
@@ -461,7 +488,7 @@ def upgrade_instance(
             report.steps.append(UpgradeStepResult(v.name, "planned", v.installed, v.latest, f"Would upgrade {v.detail}"))
         else:
             try:
-                report.steps.append(_upgrade_one(local, v, plat, timeout_s, fetcher, bytes_fetcher))
+                report.steps.append(_upgrade_one(local, v, plat, timeout_s, fetch, bytes_fetch))
             except Exception as exc:
                 report.steps.append(UpgradeStepResult(v.name, "failed", v.installed, None, str(exc)))
     return report
