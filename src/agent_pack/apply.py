@@ -84,6 +84,7 @@ def _ensure_bearer_secrets(secrets_dir: Path, token_name: str, auth_name: str) -
 def _sidecar_secret_names(sid: str) -> tuple[str, str]:
     mapping = {
         "workiq": ("workiq-bridge-token", "workiq-bridge-auth"),
+        "google_workspace": ("google-workspace-token", "google-workspace-auth"),
         "reach_browser": ("reach-guard-token", "reach-browser-auth"),
         "ado": ("ado-mcp-token", "ado-mcp-auth"),
         "azure_readonly": ("azure-mcp-token", "azure-mcp-auth"),
@@ -393,6 +394,31 @@ def _reconcile_vigil_github(local: LocalConfig, result: ApplyResult) -> None:
         result.notes.append("Updated [github] in vigil.toml; run `vigil engine apply` and restart Vigil for changes to take effect.")
 
 
+def _toml_key(key: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return key
+    return _toml_str(key)
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(f"Non-finite float not allowed in TOML monitor arguments: {value!r}")
+        return str(value)
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        pairs = ", ".join(f"{_toml_key(str(k))} = {_toml_value(v)}" for k, v in value.items())
+        return "{ " + pairs + " }"
+    raise ValueError(f"Unsupported TOML monitor argument value: {value!r}")
+
+
 def _format_monitors_toml(monitors: list[dict[str, Any]]) -> str:
     if not monitors:
         return ""
@@ -409,12 +435,16 @@ def _format_monitors_toml(monitors: list[dict[str, Any]]) -> str:
         ])
         if m.get("compared_path"):
             lines.append(f'compared_path = {_toml_str(str(m["compared_path"]))}')
+        if isinstance(m.get("arguments"), dict):
+            args_toml = _toml_value(m["arguments"])
+        else:
+            args_toml = f"{{ entityUrls = {_toml_str_list([str(u) for u in (m.get('entity_urls') or [])])} }}"
         lines.extend([
             f'kind = {_toml_str(str(m.get("kind", "briefing")))}',
             f'notify_on_first = {"true" if m.get("notify_on_first") else "false"}',
             f'draft = {"true" if m.get("draft") else "false"}',
             f'untrusted = {"true" if m.get("untrusted", True) else "false"}',
-            f"arguments = {{ entityUrls = {_toml_str_list([str(u) for u in (m.get('entity_urls') or [])])} }}",
+            f"arguments = {args_toml}",
             "",
         ])
     lines.append(MONITOR_END)
@@ -466,6 +496,16 @@ def _reconcile_vigil_monitors(local: LocalConfig, rendered: RenderedPack, result
         result.changed_files.append(str(vigil_toml))
 
 
+def _resolve_pack_asset(pack_dir: Path, rel_path: str, packs_root: Path) -> Path:
+    src = (pack_dir / rel_path).resolve()
+    root = packs_root.resolve()
+    if not src.is_relative_to(root):
+        raise ValueError(f"Refused pack asset outside packs directory: {rel_path!r}")
+    if not src.is_file():
+        raise FileNotFoundError(f"Pack asset not found: {src}")
+    return src
+
+
 def _sync_sidecar_assets(
     local: LocalConfig,
     rendered: RenderedPack,
@@ -476,10 +516,19 @@ def _sync_sidecar_assets(
     changed_sidecars: set[str] = set()
     tools_dir = local.agent_instance_home / "tools"
     tools_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    packs_root = local.repo_path / "packs"
+
+    if "google_workspace" in rendered.sidecars:
+        spec = rendered.sidecars["google_workspace"]
+        src = _resolve_pack_asset(Path(spec["_pack_dir"]), str(spec["script"]), packs_root)
+        dst = tools_dir / "google_workspace_mcp.py"
+        if _private_write_bytes(dst, src.read_bytes(), 0o700):
+            result.changed_files.append(str(dst))
+            changed_sidecars.add("google_workspace")
 
     if "reach_browser" in rendered.sidecars:
         spec = rendered.sidecars["reach_browser"]
-        src = Path(spec["_pack_dir"]) / str(spec["script"])
+        src = _resolve_pack_asset(Path(spec["_pack_dir"]), str(spec["script"]), packs_root)
         dst = tools_dir / "reach_guard.py"
         if _private_write_bytes(dst, src.read_bytes(), 0o700):
             result.changed_files.append(str(dst))
@@ -595,6 +644,49 @@ def _build_sidecar_defs(
             env=wiq_env,
             log_dir=tools_dir,
             log_prefix="workiq-mcp",
+        )
+
+    if "google_workspace" in rendered.sidecars:
+        spec = rendered.sidecars["google_workspace"]
+        ucfg = spec["user_config"]
+        venv_py = local.vigil_home / "venv" / ("Scripts/python.exe" if platform == "windows" else "bin/python")
+        py_bin = str(venv_py) if venv_py.is_file() else sys.executable
+        tok_name, auth_name = _sidecar_secret_names("google_workspace")
+        _ensure_bearer_secrets(secrets_dir, tok_name, auth_name)
+        vigil_secrets = local.vigil_home / "secrets"
+        if local.vigil_home.is_dir():
+            vigil_secrets.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(vigil_secrets, 0o700)
+            _private_write_bytes(vigil_secrets / auth_name, (secrets_dir / auth_name).read_bytes(), 0o600)
+            source_doc = {
+                "type": "http",
+                "url": str(spec["url"]),
+                "bearer_secret": auth_name,
+                "read_only_tools": ["gmail_list_messages", "calendar_list_events"],
+            }
+            _private_write_bytes(
+                vigil_secrets / "google-workspace-source",
+                (json.dumps(source_doc, indent=2) + "\n").encode("utf-8"),
+                0o600,
+            )
+        elif notes is not None:
+            notes.append(f"Skipped writing Vigil google-workspace monitor secrets: {local.vigil_home} does not exist.")
+        oauth_file = str(Path(str(ucfg.get("oauth_file") or (secrets_dir / "google-oauth.json"))).expanduser())
+        env = {
+            **base_env,
+            "GOOGLE_MCP_PORT": str(spec["port"]),
+            "GOOGLE_MCP_TOKEN_FILE": str(secrets_dir / tok_name),
+            "GOOGLE_OAUTH_FILE": oauth_file,
+        }
+        defs["google_workspace"] = ServiceDef(
+            name=f"agent-pack-{local.slug}-google-workspace-mcp",
+            macos_label=f"io.constellation.{local.slug}-google-workspace-mcp",
+            argv=[py_bin, str(tools_dir / "google_workspace_mcp.py")],
+            workdir=tools_dir,
+            env=env,
+            log_dir=tools_dir,
+            log_prefix="google-workspace-mcp",
         )
 
     if "reach_browser" in rendered.sidecars:

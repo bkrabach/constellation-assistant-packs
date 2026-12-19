@@ -449,6 +449,7 @@ def verify_instance(
         secrets_dir = local.agent_instance_home / "secrets"
         secret_map = {
             "workiq": "workiq-bridge-auth",
+            "google_workspace": "google-workspace-auth",
             "reach_browser": "reach-browser-auth",
             "ado": "ado-mcp-auth",
             "azure_readonly": "azure-mcp-auth",
