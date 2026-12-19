@@ -49,7 +49,7 @@ Your personal configuration lives outside the git checkout at `~/.config/agent-p
    - Re-renders `instructions` (`personal-assistant` + `microsoft` + your `local-instructions.md`) into Agent Instance `config.json`.
    - Reconciles pack-managed `[[monitors]]` in `vigil.toml` (leaving your quiet hours, GitHub repos, and learned memory untouched).
    - Updates pinned sidecar code/dependencies and restarts only changed sidecars.
-3. **Preserved on every sync:** `local.toml`, `local-instructions.md`, all `secrets/`, SQLite memory/journals/commitments, and `approval_policy: ask` (new write tools are never silently pre-approved).
+3. **Preserved on every sync:** `local.toml`, `local-instructions.md`, all `secrets/`, SQLite memory/journals/commitments, and your `[policy]` setting (`approval_policy = "auto"` pre-approves enabled WorkIQ/Reach pack tools by default; set `[policy]\napproval_policy = "ask"` in `local.toml` and run `agent-pack apply --instance <slug>` to require per-action prompts).
 
 ## CLI Commands
 

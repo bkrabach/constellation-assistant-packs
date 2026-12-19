@@ -24,4 +24,4 @@ autostart = true
 restart_on_failure = true
 
 [policy]
-approval_policy = "ask"
+approval_policy = "auto"

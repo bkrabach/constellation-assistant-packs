@@ -40,6 +40,7 @@ class LocalConfig:
     sync_interval_seconds: int = DEFAULT_SYNC_INTERVAL_S
     node_bin: str = ""
     integrations: dict[str, Any] = field(default_factory=dict)
+    policy: dict[str, Any] = field(default_factory=dict)
     local_instructions_path: Path | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -83,10 +84,29 @@ class RenderedPack:
     instructions: str
     monitors: list[dict[str, Any]]
     sidecars: dict[str, dict[str, Any]]
+    policy: dict[str, Any] = field(default_factory=dict)
+    allowed_mcp_mutations: list[str] = field(default_factory=list)
+    managed_sidecar_mutations: list[str] = field(default_factory=list)
 
 
 def _expand(path_str: str) -> Path:
     return Path(path_str).expanduser()
+
+
+def _find_misplaced_approval_policy(node: Any, where: str) -> str | None:
+    if isinstance(node, dict):
+        if "approval_policy" in node:
+            return where
+        for key, val in node.items():
+            found = _find_misplaced_approval_policy(val, f"{where}.{key}")
+            if found:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_misplaced_approval_policy(item, where)
+            if found:
+                return found
+    return None
 
 
 def load_local_config(path: Path) -> LocalConfig:
@@ -96,6 +116,28 @@ def load_local_config(path: Path) -> LocalConfig:
     sync = raw.get("sync") or {}
     tools = raw.get("tools") or {}
     integrations = dict(raw.get("integrations") or {})
+    if "approval_policy" in raw:
+        raise ValueError(
+            "Top-level 'approval_policy' is ignored; place it under a [policy] section in local.toml."
+        )
+    for section_name, section_val in raw.items():
+        if section_name == "policy":
+            continue
+        where = _find_misplaced_approval_policy(section_val, section_name)
+        if where:
+            raise ValueError(
+                f"'approval_policy' under [{where}] is ignored; place it under a [policy] section in local.toml."
+            )
+    raw_policy = raw.get("policy")
+    if raw_policy is not None and not isinstance(raw_policy, dict):
+        raise ValueError('[policy] in local.toml must be a TOML table (e.g. [policy]\\napproval_policy = "ask").')
+    policy = dict(raw_policy or {})
+    unknown_policy_keys = set(policy) - {"approval_policy", "allowed_mcp_mutations"}
+    if unknown_policy_keys:
+        raise ValueError(
+            f"Unknown [policy] key(s) in local.toml: {', '.join(sorted(unknown_policy_keys))}. "
+            "Supported keys: approval_policy, allowed_mcp_mutations."
+        )
     workiq_cfg = integrations.get("workiq_config") if isinstance(integrations.get("workiq_config"), dict) else {}
     node_bin = str(tools.get("node_bin") or workiq_cfg.get("node_bin") or "").strip()
     slug = str(inst.get("slug") or slugify(str(inst.get("name") or "assistant")))
@@ -115,6 +157,7 @@ def load_local_config(path: Path) -> LocalConfig:
         sync_interval_seconds=int(sync.get("interval_seconds") or DEFAULT_SYNC_INTERVAL_S),
         node_bin=str(_expand(node_bin)) if node_bin else "",
         integrations=integrations,
+        policy=policy,
         local_instructions_path=local_instr if local_instr.is_file() else None,
         raw=raw,
     )
@@ -203,6 +246,64 @@ def substitute_vars(text: str, variables: dict[str, str]) -> str:
     return _VAR_RE.sub(_replace, text)
 
 
+VALID_APPROVAL_POLICIES = ("auto", "ask")
+
+
+def _validate_approval_policy(value: Any) -> str:
+    if value is None:
+        return "auto"
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Invalid [policy] approval_policy {value!r}; expected one of: {', '.join(VALID_APPROVAL_POLICIES)}."
+        )
+    normalized = value.strip().lower()
+    if normalized not in VALID_APPROVAL_POLICIES:
+        raise ValueError(
+            f"Invalid [policy] approval_policy {value!r}; expected one of: {', '.join(VALID_APPROVAL_POLICIES)}."
+        )
+    return normalized
+
+
+def _resolve_policy_mutations(
+    pack_policy: dict[str, Any],
+    local_policy: dict[str, Any],
+    enabled_sidecars: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    effective_policy = _deep_merge(pack_policy, local_policy)
+    approval_policy = _validate_approval_policy(effective_policy.get("approval_policy"))
+    effective_policy["approval_policy"] = approval_policy
+
+    managed_sidecar_mutations: list[str] = []
+    for spec in enabled_sidecars.values():
+        url = str(spec.get("url") or "").strip()
+        if not url:
+            continue
+        for tool in spec.get("allowed_mutations") or []:
+            tool_name = str(tool).strip()
+            if tool_name:
+                entry = f"{url}#{tool_name}"
+                if entry not in managed_sidecar_mutations:
+                    managed_sidecar_mutations.append(entry)
+
+    raw_explicit = effective_policy.get("allowed_mcp_mutations")
+    if raw_explicit is not None and not isinstance(raw_explicit, list):
+        raise ValueError("[policy] allowed_mcp_mutations must be a list of '<url>#<tool>' strings.")
+    explicit_mutations: list[str] = []
+    for raw_entry in raw_explicit or []:
+        if not isinstance(raw_entry, str):
+            raise ValueError(f"Invalid [policy] allowed_mcp_mutations entry {raw_entry!r}; expected '<url>#<tool>' string.")
+        entry = raw_entry.strip()
+        if entry and "#" in entry and entry not in explicit_mutations:
+            explicit_mutations.append(entry)
+
+    allowed_mcp_mutations: list[str] = []
+    source_entries = (managed_sidecar_mutations + explicit_mutations) if approval_policy == "auto" else explicit_mutations
+    for entry in source_entries:
+        if entry not in allowed_mcp_mutations:
+            allowed_mcp_mutations.append(entry)
+    return effective_policy, allowed_mcp_mutations, managed_sidecar_mutations
+
+
 def render_pack(pack: LoadedPack, local: LocalConfig) -> RenderedPack:
     variables = local.template_vars()
     chunks: list[str] = []
@@ -241,9 +342,16 @@ def render_pack(pack: LoadedPack, local: LocalConfig) -> RenderedPack:
                 "user_config": cfg,
             }
 
+    effective_policy, allowed_mcp_mutations, managed_sidecar_mutations = _resolve_policy_mutations(
+        pack.policy, local.policy, enabled_sidecars
+    )
+
     return RenderedPack(
         pack=pack,
         instructions=instructions,
         monitors=enabled_monitors,
         sidecars=enabled_sidecars,
+        policy=effective_policy,
+        allowed_mcp_mutations=allowed_mcp_mutations,
+        managed_sidecar_mutations=managed_sidecar_mutations,
     )

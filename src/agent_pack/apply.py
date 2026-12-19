@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from typing import Any
+from typing import Any, Callable
 
 from .pack import LocalConfig, RenderedPack, config_dir_for, load_local_config, load_pack, render_pack
 from .platform import (
@@ -270,30 +270,82 @@ def _runtime_json_candidates(local: LocalConfig) -> list[Path]:
     return found
 
 
-def _reconcile_runtime_trust(local: LocalConfig, rendered: RenderedPack, result: ApplyResult) -> None:
+def _merge_runtime_trust_fields(
+    rt: dict[str, Any],
+    trust_urls: list[str],
+    desired_mutations: list[str],
+    previously_owned: list[str],
+) -> tuple[bool, list[str]]:
+    """Merge readonly URLs and pack-owned mutation grants into runtime.json.
+
+    Only entries previously added by this pack (`previously_owned`) are ever revoked
+    when no longer desired (e.g. sidecar disabled, port changed, or policy set to 'ask').
+    Pre-existing user-added entries in `allowed_mcp_mutations` are never deleted.
+    """
+    changed = False
+    trusted = list(rt.get("trusted_mcp_readonly_urls") or [])
+    new_trusted = trusted + [u for u in trust_urls if u not in trusted]
+    if new_trusted != trusted:
+        rt["trusted_mcp_readonly_urls"] = new_trusted
+        changed = True
+
+    existing = list(rt.get("allowed_mcp_mutations") or [])
+    prev_owned_set = set(previously_owned)
+    desired_set = set(desired_mutations)
+    # Revoke only entries the pack previously added that are no longer desired.
+    updated = [m for m in existing if m not in prev_owned_set or m in desired_set]
+    newly_added: list[str] = []
+    for entry in desired_mutations:
+        if entry not in updated:
+            updated.append(entry)
+            newly_added.append(entry)
+    if updated != existing:
+        rt["allowed_mcp_mutations"] = updated
+        changed = True
+
+    # New ownership = previously owned entries still desired + entries newly added now.
+    next_owned = [m for m in previously_owned if m in desired_set and m in updated]
+    next_owned.extend(m for m in newly_added if m not in next_owned)
+    return changed, next_owned
+
+
+def _reconcile_runtime_trust(
+    local: LocalConfig,
+    rendered: RenderedPack,
+    result: ApplyResult,
+    managed_by_rt: dict[str, list[str]],
+    persist_state: Callable[[dict[str, list[str]]], None] | None = None,
+) -> dict[str, list[str]]:
     trust_urls = [str(spec["url"]) for spec in rendered.sidecars.values() if spec.get("trust_readonly")]
+    desired_mutations = list(rendered.allowed_mcp_mutations)
     candidates = _runtime_json_candidates(local)
     if not candidates:
-        if trust_urls:
+        if trust_urls or desired_mutations:
             result.notes.append(
                 f"Skipped missing engine runtime.json (checked {local.agent_instance_home / 'engine'} and {local.vigil_home / 'engine' / 'home'})"
             )
-        return
-    if not trust_urls:
-        return
+        return managed_by_rt
+    has_prior_owned = any(managed_by_rt.get(str(p.resolve())) for p in candidates)
+    if not (trust_urls or desired_mutations or has_prior_owned):
+        return managed_by_rt
     for rt_path in candidates:
+        rt_key = str(rt_path.resolve())
+        prev_owned = [str(x) for x in (managed_by_rt.get(rt_key) or []) if isinstance(x, str)]
         rt = json.loads(rt_path.read_text(encoding="utf-8"))
-        trusted = list(rt.get("trusted_mcp_readonly_urls") or [])
-        added = False
-        for url in trust_urls:
-            if url not in trusted:
-                trusted.append(url)
-                added = True
-        if added:
-            rt["trusted_mcp_readonly_urls"] = trusted
+        changed, next_owned = _merge_runtime_trust_fields(rt, trust_urls, desired_mutations, prev_owned)
+        if changed:
             data = (json.dumps(rt, indent=2) + "\n").encode("utf-8")
             if _private_write_bytes(rt_path, data, 0o600):
                 result.changed_files.append(str(rt_path))
+        if next_owned:
+            managed_by_rt[rt_key] = next_owned
+        else:
+            managed_by_rt.pop(rt_key, None)
+        # Persist ownership immediately after each runtime.json update so a later failure
+        # (e.g. a second malformed runtime.json or service-restart error) can never orphan grants.
+        if persist_state is not None:
+            persist_state(managed_by_rt)
+    return managed_by_rt
 
 
 def _splice_managed_block(original: str, start_marker: str, end_marker: str, block: str) -> str:
@@ -840,10 +892,19 @@ def apply_instance(
     rendered = render_pack(pack, local)
     result = ApplyResult(slug=local.slug, pack_id=pack.id, pack_version=pack.version)
 
+    state_path = cfg_dir / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+    raw_owned = state.get("managed_mcp_mutations")
+    managed_by_rt = dict(raw_owned) if isinstance(raw_owned, dict) else {}
+
+    def _persist_ownership(ownership: dict[str, list[str]]) -> None:
+        state["managed_mcp_mutations"] = ownership
+        _private_write_bytes(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"), 0o600)
+
     effective_manage = manage_launchd if manage_services is None else manage_services
     all_conn_names = {str(spec["connection_name"]) for spec in pack.sidecars.values()}
     _reconcile_instance_config(local, rendered, all_conn_names, result, use_live_cli=use_live_cli)
-    _reconcile_runtime_trust(local, rendered, result)
+    updated_ownership = _reconcile_runtime_trust(local, rendered, result, managed_by_rt, persist_state=_persist_ownership)
     _reconcile_vigil_monitors(local, rendered, result)
     _reconcile_vigil_github(local, result)
 
@@ -867,12 +928,11 @@ def apply_instance(
         result.notes,
     )
 
-    state_path = cfg_dir / "state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     state.update({
         "pack_id": pack.id,
         "pack_version": pack.version,
         "platform": plat,
+        "managed_mcp_mutations": updated_ownership,
     })
     if not result.incomplete:
         state["instructions_sha256"] = hashlib.sha256(rendered.instructions.encode("utf-8")).hexdigest()[:16]

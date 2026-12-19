@@ -19,6 +19,14 @@ timezone = "America/Los_Angeles"
 [sync]
 interval_seconds = 1800  # 30-minute automatic sync
 
+[policy]
+# "auto" (default) pre-approves enabled WorkIQ and Reach pack tools so routine actions run
+# without per-click approval spam. Set to "ask" and run `agent-pack apply --instance <slug>`
+# to require per-action approval prompts instead.
+approval_policy = "auto"
+# Optional extra pre-approved MCP mutations ("<exact-mcp-url>#<tool-name>"):
+allowed_mcp_mutations = []
+
 [tools]
 # Optional explicit Node binary (recommended when using nvm so background services pin Node 22).
 node_bin = ""

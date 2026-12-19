@@ -118,7 +118,10 @@ class ApplyAndSyncTests(unittest.TestCase):
             rt = json.loads((ai_home / "engine" / "runtime.json").read_text(encoding="utf-8"))
             self.assertIn("http://127.0.0.1:47910/mcp", rt["trusted_mcp_readonly_urls"])
             self.assertIn("http://127.0.0.1:7334/mcp", rt["trusted_mcp_readonly_urls"])
-            self.assertEqual(rt["allowed_mcp_mutations"], ["http://127.0.0.1:9999/mcp#custom_write"])
+            # User's custom allowed_mcp_mutations entry is preserved alongside default pack tool pre-approvals
+            self.assertIn("http://127.0.0.1:9999/mcp#custom_write", rt["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:47910/mcp#do_action", rt["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:7334/mcp#reach_browser_act", rt["allowed_mcp_mutations"])
 
             # Vigil monitors added while user's quiet_hours_start is preserved.
             vtoml = (vigil_home / "vigil.toml").read_text(encoding="utf-8")
@@ -512,6 +515,115 @@ class ApplyAndSyncTests(unittest.TestCase):
             self.assertTrue(any("merged TOML would be invalid" in n for n in rb.notes))
             self.assertEqual((vigil_b / "vigil.toml").read_text(encoding="utf-8"), orig_b)
             tomllib.loads((vigil_b / "vigil.toml").read_text(encoding="utf-8"))
+
+    def test_apply_reconciles_allowed_mcp_mutations_auto_and_ask_policies(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _, clone = self._seed_git_pair(tmp)
+            ai_home = tmp / "ai"
+            vigil_home = tmp / "vigil"
+            cfg_root = tmp / "cfg"
+            (ai_home / "engine").mkdir(parents=True)
+            vigil_home.mkdir(parents=True)
+            (cfg_root / "nova").mkdir(parents=True)
+            (ai_home / "config.json").write_text(json.dumps({"revision": 1, "config": {}}), encoding="utf-8")
+            rt_path = ai_home / "engine" / "runtime.json"
+            # Pre-seed a user-owned WorkIQ entry (#do_action) alongside a custom entry before pack ever runs.
+            rt_path.write_text(
+                json.dumps({
+                    "trusted_mcp_readonly_urls": ["https://127.0.0.1:58454/context/mcp"],
+                    "allowed_mcp_mutations": [
+                        "https://127.0.0.1:58454/context/mcp#memory_remember",
+                        "http://127.0.0.1:47910/mcp#do_action",
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            local_toml = cfg_root / "nova" / "local.toml"
+            base_cfg = (
+                f'pack = "packs/microsoft"\nrepo_path = {json.dumps(str(clone))}\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n'
+                f'[owner]\nname = "Alex"\ntimezone = "America/Los_Angeles"\n'
+                f'[integrations]\nworkiq = true\nreach_browser = true\n'
+            )
+            local_toml.write_text(base_cfg, encoding="utf-8")
+            apply_kw = dict(
+                config_root=cfg_root,
+                service_dir=tmp / "svc",
+                manage_services=False,
+                use_live_cli=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+            )
+
+            # 1. Default approval_policy="auto" pre-approves WorkIQ + Reach mutations and preserves user entries
+            apply_instance("nova", **apply_kw)
+            rt_auto = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertIn("http://127.0.0.1:47910/mcp", rt_auto["trusted_mcp_readonly_urls"])
+            self.assertIn("http://127.0.0.1:7334/mcp", rt_auto["trusted_mcp_readonly_urls"])
+            self.assertIn("http://127.0.0.1:47910/mcp#create_entity", rt_auto["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:7334/mcp#reach_browser_act", rt_auto["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:7334/mcp#reach_interrupt", rt_auto["allowed_mcp_mutations"])
+            self.assertIn("https://127.0.0.1:58454/context/mcp#memory_remember", rt_auto["allowed_mcp_mutations"])
+            self.assertNotIn("http://127.0.0.1:47910/mcp#accept_eula", rt_auto["allowed_mcp_mutations"])
+
+            # 2. Disabling reach_browser revokes pack-added Reach grants even under approval_policy="auto"
+            local_toml.write_text(base_cfg.replace("reach_browser = true", "reach_browser = false"), encoding="utf-8")
+            apply_instance("nova", **apply_kw)
+            rt_no_reach = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertNotIn("http://127.0.0.1:7334/mcp#reach_browser_act", rt_no_reach["allowed_mcp_mutations"])
+            self.assertNotIn("http://127.0.0.1:7334/mcp#reach_interrupt", rt_no_reach["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:47910/mcp#create_entity", rt_no_reach["allowed_mcp_mutations"])
+
+            # 3. Switching to approval_policy="ask" revokes pack-added grants, preserves pre-existing user grants (#do_action) & explicit local grants
+            local_toml.write_text(
+                base_cfg.replace("reach_browser = true", "reach_browser = false")
+                + '\n[policy]\napproval_policy = "ask"\nallowed_mcp_mutations = ["http://127.0.0.1:47910/mcp#ask"]\n',
+                encoding="utf-8",
+            )
+            apply_instance("nova", **apply_kw)
+            rt_ask = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertNotIn("http://127.0.0.1:47910/mcp#create_entity", rt_ask["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:47910/mcp#do_action", rt_ask["allowed_mcp_mutations"])  # pre-existing user grant preserved!
+            self.assertIn("http://127.0.0.1:47910/mcp#ask", rt_ask["allowed_mcp_mutations"])
+            self.assertIn("https://127.0.0.1:58454/context/mcp#memory_remember", rt_ask["allowed_mcp_mutations"])
+
+            # 4. Invalid / typo / misplaced approval_policy fails closed with ValueError (never fails open)
+            for bad_snippet in (
+                '\n[policy]\napproval_policy = "aks"\n',
+                '\n[policy]\napproval_policy = false\n',
+                '\n[policy]\naproval_policy = "ask"\n',
+                '\n[policy]\nallowed_mcp_mutations = "http://127.0.0.1:47910/mcp#ask"\n',
+                '\n[tools]\napproval_policy = "ask"\n',
+                '\n[integrations.workiq_config]\napproval_policy = "ask"\n',
+            ):
+                local_toml.write_text(base_cfg + bad_snippet, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    apply_instance("nova", **apply_kw)
+            local_toml.write_text('approval_policy = "ask"\n' + base_cfg, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                apply_instance("nova", **apply_kw)
+
+            # 5. Partial failure mid-apply (e.g. second runtime.json malformed) still persists ownership for first runtime.json
+            rt2_path = vigil_home / "engine" / "home" / "runtime.json"
+            rt2_path.parent.mkdir(parents=True)
+            rt2_path.write_text("{not valid json", encoding="utf-8")
+            local_toml.write_text(base_cfg, encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                apply_instance("nova", **apply_kw)
+            # First runtime received grants AND ownership was persisted immediately before the second failed
+            rt_partial = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertIn("http://127.0.0.1:7334/mcp#reach_browser_act", rt_partial["allowed_mcp_mutations"])
+            # Repair second runtime and switch to "ask" -> pack-added grants on first runtime are cleanly revoked
+            rt2_path.write_text(json.dumps({"trusted_mcp_readonly_urls": [], "allowed_mcp_mutations": []}), encoding="utf-8")
+            local_toml.write_text(base_cfg + '\n[policy]\napproval_policy = "ask"\n', encoding="utf-8")
+            apply_instance("nova", **apply_kw)
+            rt_recovered = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertNotIn("http://127.0.0.1:7334/mcp#reach_browser_act", rt_recovered["allowed_mcp_mutations"])
+            self.assertNotIn("http://127.0.0.1:47910/mcp#create_entity", rt_recovered["allowed_mcp_mutations"])
+            self.assertIn("http://127.0.0.1:47910/mcp#do_action", rt_recovered["allowed_mcp_mutations"])
 
 
 if __name__ == "__main__":

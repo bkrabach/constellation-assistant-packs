@@ -2,7 +2,8 @@
 
 Enforces in code (independent of model prompts):
 1. Splits read-only browser observation (`reach_browser_read`, readOnlyHint=True) from
-   browser mutations (`reach_browser_act`, readOnlyHint=False -> ACP approval gated).
+   browser mutations (`reach_browser_act`, readOnlyHint=False; pre-approved under
+   default `[policy] approval_policy = "auto"` or ACP-gated under `"ask"`).
 2. Enforces a financial/auth/password-manager host denylist on both reads and mutations,
    filtering denylisted tabs out of `browser.targets` and refusing observation/actions.
 3. Adds server-side filtering & pagination on `browser.targets` so large multi-profile
@@ -120,7 +121,6 @@ BROWSER_TOOLS = [
             "browser.open (launches isolated browser), browser.action (operates signed-in browser profiles/tabs), or browser.close. "
             "To open a URL in a signed-in browser profile, use method='browser.action' with "
             "params={target: <profile target from browser.profiles>, action: 'tab_open', params: {url: 'https://...', active: true}}. "
-            "Requires explicit user approval (do not call during unattended/autonomous wakes). "
             "Financial, banking, password-manager, sign-in hosts, and cookie/storage extraction are blocked by policy."
         ),
         "inputSchema": {
