@@ -1,0 +1,53 @@
+schema = 1
+id = "microsoft-personal-assistant"
+name = "Personal Executive Assistant (Microsoft Personal: Outlook, Calendar, OneDrive, To Do)"
+version = "0.1.0"
+extends = "../personal-assistant"
+
+[policy]
+approval_policy = "ask"
+# Shared pack never pre-approves write mutations by default.
+allowed_mcp_mutations = []
+
+[[monitors]]
+id = "outlook-inbox"
+requires_integration = "microsoft_personal"
+interval_minutes = 30
+timezone = "${timezone}"
+source_secret = "microsoft-personal-source"
+tool = "outlook_list_messages"
+result_format = "json"
+compared_path = "/items"
+kind = "briefing"
+notify_on_first = false
+draft = false
+untrusted = true
+[monitors.arguments]
+account = "all"
+folder = "inbox"
+max_results = 15
+
+[[monitors]]
+id = "outlook-calendar-upcoming"
+requires_integration = "microsoft_personal"
+interval_minutes = 30
+timezone = "${timezone}"
+source_secret = "microsoft-personal-source"
+tool = "outlook_calendar_list_events"
+result_format = "json"
+compared_path = "/items"
+kind = "briefing"
+notify_on_first = false
+draft = false
+untrusted = true
+[monitors.arguments]
+account = "all"
+days_ahead = 7
+max_results = 20
+
+[sidecars.microsoft_personal]
+connection_name = "microsoft-personal"
+optional = false
+trust_readonly = true
+default_port = 47921
+script = "sidecars/microsoft_personal_mcp.py"

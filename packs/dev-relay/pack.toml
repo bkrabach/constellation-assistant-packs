@@ -1,0 +1,12 @@
+schema = 1
+id = "dev-relay"
+name = "Bot-to-Dev Worker Relay Sidecar"
+version = "0.1.0"
+extends = "../personal-assistant"
+
+[sidecars.dev_relay]
+connection_name = "dev-relay"
+optional = true
+trust_readonly = true
+default_port = 47926
+script = "sidecars/dev_relay_mcp.py"

@@ -58,3 +58,17 @@ optional = true
 trust_readonly = true
 default_port = 7334
 script = "../microsoft/sidecars/reach_guard.py"
+
+[sidecars.microsoft_personal]
+connection_name = "microsoft-personal"
+optional = true
+trust_readonly = true
+default_port = 47921
+script = "../microsoft-personal/sidecars/microsoft_personal_mcp.py"
+
+[sidecars.dev_relay]
+connection_name = "dev-relay"
+optional = true
+trust_readonly = true
+default_port = 47926
+script = "../dev-relay/sidecars/dev_relay_mcp.py"

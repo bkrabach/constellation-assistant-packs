@@ -577,6 +577,8 @@ def verify_instance(
         secret_map = {
             "workiq": "workiq-bridge-auth",
             "google_workspace": "google-workspace-auth",
+            "microsoft_personal": "microsoft-personal-auth",
+            "dev_relay": "dev-relay-auth",
             "reach_browser": "reach-browser-auth",
             "ado": "ado-mcp-auth",
             "azure_readonly": "azure-mcp-auth",

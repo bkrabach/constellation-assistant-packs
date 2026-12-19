@@ -88,6 +88,8 @@ def _sidecar_secret_names(sid: str) -> tuple[str, str]:
     mapping = {
         "workiq": ("workiq-bridge-token", "workiq-bridge-auth"),
         "google_workspace": ("google-workspace-token", "google-workspace-auth"),
+        "microsoft_personal": ("microsoft-personal-token", "microsoft-personal-auth"),
+        "dev_relay": ("dev-relay-token", "dev-relay-auth"),
         "reach_browser": ("reach-guard-token", "reach-browser-auth"),
         "ado": ("ado-mcp-token", "ado-mcp-auth"),
         "azure_readonly": ("azure-mcp-token", "azure-mcp-auth"),
@@ -1135,6 +1137,22 @@ def _sync_sidecar_assets(
             result.changed_files.append(str(dst))
             changed_sidecars.add("google_workspace")
 
+    if "microsoft_personal" in rendered.sidecars:
+        spec = rendered.sidecars["microsoft_personal"]
+        src = _resolve_pack_asset(Path(spec["_pack_dir"]), str(spec["script"]), packs_root)
+        dst = tools_dir / "microsoft_personal_mcp.py"
+        if _private_write_bytes(dst, src.read_bytes(), 0o700):
+            result.changed_files.append(str(dst))
+            changed_sidecars.add("microsoft_personal")
+
+    if "dev_relay" in rendered.sidecars:
+        spec = rendered.sidecars["dev_relay"]
+        src = _resolve_pack_asset(Path(spec["_pack_dir"]), str(spec["script"]), packs_root)
+        dst = tools_dir / "dev_relay_mcp.py"
+        if _private_write_bytes(dst, src.read_bytes(), 0o700):
+            result.changed_files.append(str(dst))
+            changed_sidecars.add("dev_relay")
+
     if "reach_browser" in rendered.sidecars:
         spec = rendered.sidecars["reach_browser"]
         src = _resolve_pack_asset(Path(spec["_pack_dir"]), str(spec["script"]), packs_root)
@@ -1300,6 +1318,78 @@ def _build_sidecar_defs(
             env=env,
             log_dir=tools_dir,
             log_prefix="google-workspace-mcp",
+        )
+
+    if "microsoft_personal" in rendered.sidecars:
+        spec = rendered.sidecars["microsoft_personal"]
+        ucfg = spec["user_config"]
+        venv_py = local.vigil_home / "venv" / ("Scripts/python.exe" if platform == "windows" else "bin/python")
+        py_bin = str(venv_py) if venv_py.is_file() else sys.executable
+        tok_name, auth_name = _sidecar_secret_names("microsoft_personal")
+        _ensure_bearer_secrets(secrets_dir, tok_name, auth_name)
+        vigil_secrets = local.vigil_home / "secrets"
+        if local.vigil_home.is_dir():
+            vigil_secrets.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(vigil_secrets, 0o700)
+            _private_write_bytes(vigil_secrets / auth_name, (secrets_dir / auth_name).read_bytes(), 0o600)
+            source_doc = {
+                "type": "http",
+                "url": str(spec["url"]),
+                "bearer_secret": auth_name,
+                "read_only_tools": ["outlook_list_messages", "outlook_calendar_list_events"],
+            }
+            _private_write_bytes(
+                vigil_secrets / "microsoft-personal-source",
+                (json.dumps(source_doc, indent=2) + "\n").encode("utf-8"),
+                0o600,
+            )
+        oauth_file = str(Path(str(ucfg.get("oauth_file") or (secrets_dir / "microsoft-personal-oauth.json"))).expanduser())
+        client_cfg_file = str(
+            Path(str(ucfg.get("client_config_file") or (secrets_dir / "microsoft-personal-client.json"))).expanduser()
+        )
+        env = {
+            **base_env,
+            "MS_PERSONAL_MCP_PORT": str(spec["port"]),
+            "MS_PERSONAL_MCP_TOKEN_FILE": str(secrets_dir / tok_name),
+            "MS_PERSONAL_OAUTH_FILE": oauth_file,
+            "MS_PERSONAL_CLIENT_CONFIG_FILE": client_cfg_file,
+        }
+        defs["microsoft_personal"] = ServiceDef(
+            name=f"agent-pack-{local.slug}-microsoft-personal-mcp",
+            macos_label=f"io.constellation.{local.slug}-microsoft-personal-mcp",
+            argv=[py_bin, str(tools_dir / "microsoft_personal_mcp.py")],
+            workdir=tools_dir,
+            env=env,
+            log_dir=tools_dir,
+            log_prefix="microsoft-personal-mcp",
+        )
+
+    if "dev_relay" in rendered.sidecars:
+        spec = rendered.sidecars["dev_relay"]
+        ucfg = spec["user_config"]
+        venv_py = local.vigil_home / "venv" / ("Scripts/python.exe" if platform == "windows" else "bin/python")
+        py_bin = str(venv_py) if venv_py.is_file() else sys.executable
+        tok_name, auth_name = _sidecar_secret_names("dev_relay")
+        _ensure_bearer_secrets(secrets_dir, tok_name, auth_name)
+        env = {
+            **base_env,
+            "DEV_RELAY_PORT": str(spec["port"]),
+            "DEV_RELAY_TOKEN_FILE": str(secrets_dir / tok_name),
+            "DEV_RELAY_REPORTER": str(ucfg.get("reporter") or local.instance_name),
+        }
+        if ucfg.get("policy_file"):
+            env["DEV_RELAY_POLICY_FILE"] = str(Path(str(ucfg["policy_file"])).expanduser())
+        if ucfg.get("relay_dir"):
+            env["DEV_RELAY_DIR"] = str(Path(str(ucfg["relay_dir"])).expanduser())
+        defs["dev_relay"] = ServiceDef(
+            name=f"agent-pack-{local.slug}-dev-relay",
+            macos_label=f"io.constellation.{local.slug}-dev-relay",
+            argv=[py_bin, str(tools_dir / "dev_relay_mcp.py")],
+            workdir=tools_dir,
+            env=env,
+            log_dir=tools_dir,
+            log_prefix="dev-relay-mcp",
         )
 
     if "reach_browser" in rendered.sidecars:
