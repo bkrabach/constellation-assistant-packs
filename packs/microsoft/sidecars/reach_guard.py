@@ -38,6 +38,12 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("REACH_GUARD_PORT", "7334"))
 LINK_FILE = Path(os.environ.get("REACH_LINK_FILE", ""))
 TOKEN_FILE = Path(os.environ.get("REACH_GUARD_TOKEN_FILE", ""))
+ALLOWED_PROFILE_IDS = frozenset(
+    p.strip().lower() for p in os.environ.get("REACH_ALLOWED_PROFILE_IDS", "").split(",") if p.strip()
+)
+ALLOWED_ACCOUNTS = frozenset(
+    a.strip().lower() for a in os.environ.get("REACH_ALLOWED_ACCOUNTS", "").split(",") if a.strip()
+)
 TP_BASE_URL = os.environ.get("TEAMPULSE_BASE_URL", "").strip().rstrip("/")
 TP_RESOURCE = os.environ.get("TEAMPULSE_RESOURCE", "").strip()
 TP_ENABLED = bool(TP_BASE_URL and TP_RESOURCE)
@@ -223,11 +229,62 @@ def _host_denied(url_or_host: str | None) -> str | None:
     return None
 
 
-def _load_link() -> tuple[str, str]:
+def _profile_allowlist_active() -> bool:
+    return bool(ALLOWED_PROFILE_IDS or ALLOWED_ACCOUNTS)
+
+
+def _profile_allowed(profile_id: str | None, account: str | None = None) -> bool:
+    """Enforce optional profile/account allowlist in code (fail-closed when configured)."""
+    if not _profile_allowlist_active():
+        return True
+    pid = (profile_id or "").strip().lower()
+    acct = (account or "").strip().lower()
+    if pid and pid in ALLOWED_PROFILE_IDS:
+        return True
+    if acct and acct in ALLOWED_ACCOUNTS:
+        return True
+    return False
+
+
+def _parse_tls_fingerprint(raw: Any) -> Any:
+    """Parse an optional SHA-256 hex certificate fingerprint for aiohttp TLS pinning."""
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("REACH_LINK_FILE fingerprint must be a SHA-256 hex string")
+    cleaned = raw.strip()
+    if cleaned.lower().startswith("sha256:"):
+        cleaned = cleaned[7:]
+    cleaned = cleaned.replace(":", "").replace(" ", "").lower()
+    if not cleaned:
+        return None
+    if len(cleaned) != 64:
+        raise ValueError("REACH_LINK_FILE fingerprint must be a 64-character SHA-256 hex digest")
+    digest = bytes.fromhex(cleaned)
+    return aiohttp.Fingerprint(digest)
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host.lower().strip("[]") in ("127.0.0.1", "localhost", "::1")
+
+
+def _load_link() -> tuple[str, str, Any]:
     if not str(LINK_FILE):
         raise RuntimeError("REACH_LINK_FILE is not configured")
     data = json.loads(LINK_FILE.read_text())
-    return str(data["url"]).rstrip("/") + "/mcp", str(data["token"]).strip()
+    base_url = str(data["url"]).rstrip("/")
+    parsed = urlparse(base_url)
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname or ""
+    if scheme == "http":
+        if not _is_loopback_host(host):
+            raise RuntimeError(f"Refusing insecure non-loopback http:// Reach link ({host}); use https:// with fingerprint pinning")
+    elif scheme != "https":
+        raise RuntimeError(f"Unsupported Reach link URL scheme: {scheme!r}")
+    url = base_url + "/mcp"
+    token = str(data["token"]).strip()
+    ssl_opt = _parse_tls_fingerprint(data.get("fingerprint")) if scheme == "https" else None
+    return url, token, ssl_opt
 
 
 def _load_guard_token() -> str:
@@ -242,7 +299,7 @@ async def _upstream_call(
     params: dict[str, Any] | None = None,
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    url, token = _load_link()
+    url, token, ssl_opt = _load_link()
     args: dict[str, Any] = {"method": method, "params": params or {}}
     if request_id:
         args["request_id"] = request_id
@@ -252,16 +309,19 @@ async def _upstream_call(
         "method": "tools/call",
         "params": {"name": "amplifier_reach_call", "arguments": args},
     }
-    async with session.post(
-        url,
-        headers={
+    post_kwargs: dict[str, Any] = {
+        "headers": {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         },
-        json=payload,
-        timeout=aiohttp.ClientTimeout(total=60),
-    ) as resp:
+        "json": payload,
+        "allow_redirects": False,
+        "timeout": aiohttp.ClientTimeout(total=60),
+    }
+    if ssl_opt is not None:
+        post_kwargs["ssl"] = ssl_opt
+    async with session.post(url, **post_kwargs) as resp:
         body = await resp.json()
         if resp.status >= 400 or "error" in body:
             err = body.get("error") or {"message": f"Upstream HTTP {resp.status}"}
@@ -373,6 +433,8 @@ def _filter_and_paginate_targets(
         target_obj = entry.get("target") if isinstance(entry.get("target"), dict) else {}
         pid = str(entry.get("profile_id") or target_obj.get("profile_id") or "")
         acct = str(entry.get("account") or entry.get("profile_name") or profile_accounts.get(pid, "") or "")
+        if not _profile_allowed(pid, acct):
+            continue
         title = str(entry.get("title") or "")
         win_id = entry.get("window_id") if entry.get("window_id") is not None else target_obj.get("window_id")
         active = bool(entry.get("active"))
@@ -413,45 +475,155 @@ def _filter_and_paginate_targets(
     }
 
 
-async def _profile_account_map(session: aiohttp.ClientSession) -> dict[str, str]:
+def _extract_profile_list(parsed: Any) -> list[dict[str, Any]] | None:
+    if isinstance(parsed, list):
+        return [p for p in parsed if isinstance(p, dict)]
+    if isinstance(parsed, dict):
+        for key in ("profiles", "items"):
+            if isinstance(parsed.get(key), list):
+                return [p for p in parsed[key] if isinstance(p, dict)]
+    return None
+
+
+async def _profile_catalog(session: aiohttp.ClientSession) -> list[dict[str, Any]]:
     try:
         res = await _upstream_call(session, "browser.profiles", {})
-        parsed = _extract_json(res)
-        items = parsed if isinstance(parsed, list) else (
-            parsed.get("profiles") or [] if isinstance(parsed, dict) else []
-        )
-        return {
-            str(p.get("profile_id")): str(p.get("account") or p.get("name") or "")
-            for p in items
-            if isinstance(p, dict) and p.get("profile_id")
-        }
+        items = _extract_profile_list(_extract_json(res))
+        return items if items is not None else []
     except Exception:
-        return {}
+        return []
+
+
+async def _profile_account_map(session: aiohttp.ClientSession) -> dict[str, str]:
+    items = await _profile_catalog(session)
+    return {
+        str(p.get("profile_id")): str(p.get("account") or p.get("name") or "")
+        for p in items
+        if p.get("profile_id")
+    }
+
+
+def _filter_profiles_payload(parsed: Any) -> Any:
+    """Filter browser.profiles responses to only allowlisted profiles (fail-closed on unknown shapes)."""
+    if not _profile_allowlist_active():
+        return parsed
+    items = _extract_profile_list(parsed)
+    if items is None:
+        return {"profiles": []}
+    filtered = [
+        p for p in items
+        if _profile_allowed(str(p.get("profile_id") or ""), str(p.get("account") or p.get("name") or ""))
+    ]
+    if isinstance(parsed, list):
+        return filtered
+    out = dict(parsed)
+    for key in ("profiles", "items"):
+        if isinstance(parsed.get(key), list):
+            out[key] = filtered
+    return out
+
+
+async def _resolve_target_meta(
+    session: aiohttp.ClientSession,
+    target: Any,
+) -> tuple[str | None, str | None, str | None, dict[str, Any] | None]:
+    """Return authoritative (url, profile_id, account, safe_target) for a browser target.
+
+    When a profile allowlist is active:
+    - Never trust caller-supplied `url`, `profile_id`, `account`, or `connection_id`.
+    - Reject conflicting `id` vs `tab_id` or conflicting caller `profile_id`/`connection_id`.
+    - Return an authoritative `safe_target` reconstructed from upstream `browser.targets`
+      or `browser.profiles` (preserving only `page_document`/`document_id` when supplied)
+      so callers cannot sneak a disallowed `tab_id`/`connection_id` past the guard.
+    """
+    allowlist_on = _profile_allowlist_active()
+    raw_id = target.get("id") if isinstance(target, dict) else None
+    raw_tid = target.get("tab_id") if isinstance(target, dict) else None
+    if isinstance(target, dict):
+        target_id = raw_tid if raw_tid is not None else raw_id
+    else:
+        target_id = target if isinstance(target, str) and target else None
+
+    if target_id is not None:
+        url: str | None = None if allowlist_on else (
+            target.get("url") if isinstance(target, dict) and isinstance(target.get("url"), str) and target["url"] else None
+        )
+        pid: str | None = None
+        acct: str | None = None
+        safe_target: dict[str, Any] | None = None
+        found = False
+        try:
+            raw = await _upstream_call(session, "browser.targets", {})
+            required_ids = {str(v) for v in (raw_id, raw_tid) if v is not None} if isinstance(target, dict) else {str(target_id)}
+            for item in _extract_target_list(_extract_json(raw)):
+                t_obj = item.get("target") if isinstance(item.get("target"), dict) else {}
+                ids = {
+                    str(v)
+                    for v in (item.get("id"), item.get("tab_id"), t_obj.get("id"), t_obj.get("tab_id"))
+                    if v is not None
+                }
+                # Every caller-supplied identifier (`id` and/or `tab_id`) must belong to this same upstream entry.
+                if required_ids.issubset(ids):
+                    found = True
+                    if item.get("incognito") is True:
+                        url = "about:incognito"
+                    elif isinstance(item.get("url"), str):
+                        url = item["url"]
+                    pid = str(item.get("profile_id") or t_obj.get("profile_id") or "") or None
+                    acct = str(item.get("account") or item.get("profile_name") or "") or None
+                    base = dict(t_obj) if t_obj else {
+                        k: item[k] for k in ("kind", "route", "id", "tab_id", "profile_id", "connection_id") if k in item
+                    }
+                    if isinstance(target, dict):
+                        for doc_field in ("page_document", "document_id"):
+                            if target.get(doc_field):
+                                base[doc_field] = target[doc_field]
+                    safe_target = base
+                    break
+        except Exception as exc:
+            log.warning("target metadata lookup failed: %s", exc)
+            if allowlist_on:
+                return None, None, None, None
+        if allowlist_on and not found:
+            return None, None, None, None
+        if allowlist_on and pid and not acct:
+            accounts = await _profile_account_map(session)
+            acct = accounts.get(pid) or None
+        return url, pid, acct, safe_target
+
+    # Profile-level target (e.g. `tab_open` with {kind: "browser", profile_id: ...}, no tab_id).
+    url = target.get("url") if isinstance(target, dict) and isinstance(target.get("url"), str) and target["url"] else None
+    pid = str(target.get("profile_id") or "") if isinstance(target, dict) and target.get("profile_id") else None
+    acct = None
+    safe_target = None
+    if allowlist_on:
+        if not pid:
+            return url, None, None, None
+        profiles = await _profile_catalog(session)
+        matched = next((p for p in profiles if str(p.get("profile_id") or "") == pid), None)
+        if not matched:
+            return url, None, None, None
+        acct = str(matched.get("account") or matched.get("name") or "") or None
+        # Reject conflicting caller-supplied connection_id if present.
+        auth_conn = matched.get("connection_id") or (matched.get("target") or {}).get("connection_id")
+        if isinstance(target, dict) and target.get("connection_id") and auth_conn and str(target["connection_id"]) != str(auth_conn):
+            return url, None, None, None
+        p_target = matched.get("target") if isinstance(matched.get("target"), dict) else None
+        if p_target:
+            safe_target = dict(p_target)
+        else:
+            safe_target = {"kind": "browser", "profile_id": pid}
+            for k in ("route", "connection_id"):
+                if matched.get(k):
+                    safe_target[k] = matched[k]
+    elif isinstance(target, dict) and target.get("account"):
+        acct = str(target["account"])
+    return url, pid, acct, safe_target
 
 
 async def _resolve_target_url(session: aiohttp.ClientSession, target: Any) -> str | None:
-    if isinstance(target, dict) and isinstance(target.get("url"), str) and target["url"]:
-        return target["url"]
-    target_id = (
-        target.get("id") or target.get("tab_id")
-        if isinstance(target, dict)
-        else (target if isinstance(target, str) else None)
-    )
-    if not target_id:
-        return None
-    try:
-        raw = await _upstream_call(session, "browser.targets", {})
-        for item in _extract_target_list(_extract_json(raw)):
-            t_obj = item.get("target") if isinstance(item.get("target"), dict) else {}
-            ids = {item.get("id"), item.get("tab_id"), t_obj.get("id"), t_obj.get("tab_id")}
-            if target_id in ids:
-                if item.get("incognito") is True:
-                    return "about:incognito"
-                if isinstance(item.get("url"), str):
-                    return item["url"]
-    except Exception as exc:
-        log.warning("target URL lookup failed: %s", exc)
-    return None
+    url, _, _, _ = await _resolve_target_meta(session, target)
+    return url
 
 
 async def _az_tp_token() -> str:
@@ -550,6 +722,12 @@ async def handle_mcp(request: web.Request) -> web.Response:
             if m not in READ_METHODS:
                 return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": _tool_error(f"Method {m!r} is not allowed on reach_browser_read.")})
             call_params = dict(args.get("params") or {})
+            if m == "browser.profiles":
+                res = await _upstream_call(session, "browser.profiles", call_params)
+                if _profile_allowlist_active():
+                    filtered = _filter_profiles_payload(_extract_json(res))
+                    return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": _tool_ok(filtered)})
+                return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": res})
             if m == "browser.targets":
                 accounts = await _profile_account_map(session)
                 res = await _upstream_call(session, "browser.targets", {})
@@ -557,7 +735,11 @@ async def handle_mcp(request: web.Request) -> web.Response:
                 page = _filter_and_paginate_targets(raw_list, call_params, accounts)
                 return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": _tool_ok(page)})
             if m == "browser.observe":
-                t_url = await _resolve_target_url(session, call_params.get("target"))
+                t_url, t_pid, t_acct, safe_t = await _resolve_target_meta(session, call_params.get("target"))
+                if _profile_allowlist_active():
+                    if not safe_t or not _profile_allowed(t_pid, t_acct):
+                        return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": _tool_error("Target profile is blocked by profile allowlist policy.")})
+                    call_params["target"] = safe_t
                 if blocked := _host_denied(t_url):
                     return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": _tool_error(f"Refused by financial/auth denylist ({blocked}).")})
                 existing_deny = call_params.get("denylist") or []
@@ -588,12 +770,20 @@ async def handle_mcp(request: web.Request) -> web.Response:
                     call_params["params"] = nested
                 if blocked := _host_denied(nested.get("url")):
                     return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": _tool_error(f"Refused by financial/auth denylist ({blocked}).")})
-                t_url = await _resolve_target_url(session, call_params.get("target"))
+                t_url, t_pid, t_acct, safe_t = await _resolve_target_meta(session, call_params.get("target"))
+                if _profile_allowlist_active():
+                    if not safe_t or not _profile_allowed(t_pid, t_acct):
+                        return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": _tool_error("Target profile is blocked by profile allowlist policy.")})
+                    call_params["target"] = safe_t
                 if blocked := _host_denied(t_url):
                     return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": _tool_error(f"Target tab is blocked by financial/auth denylist ({blocked}).")})
                 caller_had_work, _ = _enrich_action_params(call_params)
             elif m == "browser.close":
-                t_url = await _resolve_target_url(session, call_params.get("target"))
+                t_url, t_pid, t_acct, safe_t = await _resolve_target_meta(session, call_params.get("target"))
+                if _profile_allowlist_active():
+                    if not safe_t or not _profile_allowed(t_pid, t_acct):
+                        return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": _tool_error("Target profile is blocked by profile allowlist policy.")})
+                    call_params["target"] = safe_t
                 if blocked := _host_denied(t_url):
                     return web.json_response({"jsonrpc": "2.0", "id": req_id, "result": _tool_error(f"Target tab is blocked by financial/auth denylist ({blocked}).")})
 

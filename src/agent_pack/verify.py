@@ -423,6 +423,129 @@ def _check_slack_acp_target(local: LocalConfig) -> CheckResult | None:
     return CheckResult(name="slack_acp_target", ok=True, optional=True, detail=f"ACP target: {cmd_name}")
 
 
+def _check_acp_token_scopes(
+    local: LocalConfig,
+    needs_acp_token: bool,
+    timeout_s: float,
+) -> CheckResult | None:
+    """Verify AgentInstance has a scoped `secrets/acp-token` (`acp`, `tools:use`, `context:owner`)."""
+    inst_bin = local.agent_instance_home / "bin" / ("agent-instance.exe" if sys.platform == "win32" else "agent-instance")
+    if not needs_acp_token or not inst_bin.is_file():
+        return None
+    token_path = local.agent_instance_home / "secrets" / "acp-token"
+    if not token_path.is_file() or not token_path.read_text(encoding="utf-8").strip():
+        return CheckResult(
+            name="acp_token_scopes",
+            ok=False,
+            detail=f"Missing {token_path} — AgentInstance falls back to control-token (admin only) and strips all MCP tool_connections!",
+            remedy=f"Run `agent-pack apply --instance {local.slug}` to mint a scoped `acp` + `tools:use` + `context:owner` token.",
+        )
+    try:
+        proc = subprocess.run(
+            [str(inst_bin), "--home", str(local.agent_instance_home), "api", "GET", "/api/v1/tokens"],
+            capture_output=True, text=True, timeout=min(timeout_s, 8.0),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            err = (proc.stderr or proc.stdout).strip()[:160] or f"exit {proc.returncode}"
+            return CheckResult(
+                name="acp_token_scopes",
+                ok=False,
+                detail=f"secrets/acp-token present, but live token verification failed ({err})",
+                remedy="Ensure AgentInstance is running and inspect `agent-instance api GET /api/v1/tokens`.",
+            )
+        parsed = json.loads(proc.stdout)
+        tokens = parsed if isinstance(parsed, list) else (parsed.get("tokens") if isinstance(parsed, dict) else [])
+        required = {"acp", "tools:use", "context:owner"}
+        import time
+        now_ms = int(time.time() * 1000)
+
+        def _not_expired(entry: dict[str, Any]) -> bool:
+            exp = entry.get("expires_at")
+            if exp is None:
+                return True
+            try:
+                return int(exp) > now_ms
+            except (TypeError, ValueError):
+                return False
+
+        matching = [
+            t for t in (tokens or [])
+            if isinstance(t, dict)
+            and required.issubset(set(t.get("scopes") or []))
+            and not t.get("revoked")
+            and _not_expired(t)
+        ]
+        if matching:
+            return CheckResult(
+                name="acp_token_scopes",
+                ok=True,
+                detail="secrets/acp-token present; active unexpired token grants acp + tools:use + context:owner",
+            )
+        return CheckResult(
+            name="acp_token_scopes",
+            ok=False,
+            detail="secrets/acp-token exists but no active unexpired AgentInstance token grants acp + tools:use + context:owner",
+            remedy=f"Remove stale {token_path} and re-run `agent-pack apply --instance {local.slug}` to mint a fresh scoped ACP token.",
+        )
+    except Exception as exc:
+        return CheckResult(
+            name="acp_token_scopes",
+            ok=False,
+            detail=f"secrets/acp-token present, but live token verification errored ({exc})",
+            remedy="Ensure AgentInstance is running and inspect `agent-instance api GET /api/v1/tokens`.",
+        )
+
+
+def _check_slack_context(local: LocalConfig, timeout_s: float = 8.0) -> CheckResult | None:
+    """Report Slack Connector participation mode, owner link, and AgentInstance context provider."""
+    if not local.slack_home or not local.slack_home.is_dir():
+        return None
+    adapter_path = local.slack_home / "adapter.json"
+    if not adapter_path.is_file():
+        return None
+    try:
+        adapter = json.loads(adapter_path.read_text(encoding="utf-8"))
+        participation = str(adapter.get("participation") or "mentions")
+        ctx = adapter.get("context") or {}
+        ctx_on = bool(ctx.get("enabled"))
+        owner_id = str(ctx.get("owner_slack_user_id") or "").strip()
+    except Exception:
+        return None
+    provider_registered: bool | None = None
+    inst_bin = local.agent_instance_home / "bin" / ("agent-instance.exe" if sys.platform == "win32" else "agent-instance")
+    if ctx_on and inst_bin.is_file():
+        try:
+            proc = subprocess.run(
+                [str(inst_bin), "--home", str(local.agent_instance_home), "api", "GET", "/api/v1/context/providers"],
+                capture_output=True, text=True, timeout=min(timeout_s, 5.0),
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                provs = (json.loads(proc.stdout) or {}).get("providers") or []
+                provider_registered = any(
+                    isinstance(p, dict) and str(p.get("id") or "").startswith("slack:") and p.get("enabled")
+                    for p in provs
+                )
+        except Exception:
+            provider_registered = None
+
+    ok = ctx_on and bool(owner_id) and (provider_registered is True if inst_bin.is_file() else True)
+    parts = [f"participation={participation}", f"context={'enabled' if ctx_on else 'disabled'}"]
+    if owner_id:
+        parts.append(f"owner={owner_id}")
+    elif ctx_on:
+        parts.append("owner=missing")
+    if provider_registered is True:
+        parts.append("provider=registered")
+    elif provider_registered is False:
+        parts.append("provider=not_registered")
+    elif ctx_on and inst_bin.is_file():
+        parts.append("provider=unverified")
+    remedy = "" if ok else (
+        f"Enable conversation context with owner_slack_user_id (and optionally participation='ambient') in {adapter_path} and register the Slack context provider in AgentInstance."
+    )
+    return CheckResult(name="slack_context", ok=ok, optional=True, detail=", ".join(parts), remedy=remedy)
+
+
 def verify_instance(
     slug: str,
     *,
@@ -440,6 +563,10 @@ def verify_instance(
     report = VerifyReport(slug=local.slug)
 
     report.checks.append(_check_config_files(local))
+    needs_acp = bool(rendered.sidecars) or bool(local.slack_home and local.slack_home.is_dir())
+    acp_tok_res = _check_acp_token_scopes(local, needs_acp, timeout_s)
+    if acp_tok_res is not None:
+        report.checks.append(acp_tok_res)
     vigil_bin = _vigil_executable(local.vigil_home)
     report.checks.append(_check_vigil_status(local, vigil_bin, timeout_s))
     if check_acp:
@@ -480,6 +607,9 @@ def verify_instance(
     slack_target = _check_slack_acp_target(local)
     if slack_target is not None:
         report.checks.append(slack_target)
+    slack_ctx = _check_slack_context(local)
+    if slack_ctx is not None:
+        report.checks.append(slack_ctx)
 
     if check_versions:
         for cv in check_component_versions(local, check_remote=True, timeout_s=min(timeout_s, 8.0)):

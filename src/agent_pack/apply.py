@@ -1,6 +1,7 @@
 """Idempotent reconciliation of rendered pack state onto a local Constellation installation."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -9,11 +10,13 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import tomllib
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from .pack import LocalConfig, RenderedPack, config_dir_for, load_local_config, load_pack, render_pack
 from .platform import (
@@ -144,6 +147,50 @@ def _toml_str_list(values: list[str]) -> str:
     return "[" + ", ".join(_toml_str(v) for v in values) + "]"
 
 
+def _system_ca_bundle_path(exclude: Path | None = None) -> Path | None:
+    """Locate the host's public root CA bundle so appending local CA never breaks outbound HTTPS."""
+    excluded = exclude.resolve() if exclude is not None else None
+    candidates: list[Path] = []
+    default_ca = ssl.get_default_verify_paths().cafile
+    if default_ca:
+        candidates.append(Path(default_ca))
+    for p in (
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/cert.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+    ):
+        candidates.append(Path(p))
+    for c in candidates:
+        if c.is_file() and c.stat().st_size > 0:
+            if excluded is not None and c.resolve() == excluded:
+                continue
+            return c
+    return None
+
+
+def _ensure_combined_ca_bundle(local: LocalConfig) -> Path | None:
+    """Build `<agent_instance_home>/tls/combined-ca-bundle.pem` = system CAs + instance root-ca.crt."""
+    root_ca = local.agent_instance_home / "tls" / "root-ca.crt"
+    if not root_ca.is_file():
+        return None
+    bundle = local.agent_instance_home / "tls" / "combined-ca-bundle.pem"
+    sys_ca = _system_ca_bundle_path(exclude=bundle)
+    if sys_ca is None:
+        return None
+    combined = sys_ca.read_bytes().rstrip(b"\r\n") + b"\n" + root_ca.read_bytes().strip(b"\r\n") + b"\n"
+    _private_write_bytes(bundle, combined, 0o600)
+    return bundle
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower().strip("[]")
+        return host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
 def _compute_instance_config_update(
     doc: dict[str, Any],
     local: LocalConfig,
@@ -162,6 +209,15 @@ def _compute_instance_config_update(
     if cfg.get("instructions") != rendered.instructions:
         cfg["instructions"] = rendered.instructions
         changed = True
+
+    ca_bundle = _ensure_combined_ca_bundle(local)
+    backend = cfg.get("backend")
+    if ca_bundle is not None and isinstance(backend, dict):
+        env_map = dict(backend.get("env") or {})
+        if not env_map.get("SSL_CERT_FILE"):
+            env_map["SSL_CERT_FILE"] = str(ca_bundle)
+            backend["env"] = env_map
+            changed = True
 
     existing = list(cfg.get("tool_connections") or [])
     managed_names = all_pack_connection_names | {str(spec["connection_name"]) for spec in rendered.sidecars.values()}
@@ -309,6 +365,131 @@ def _merge_runtime_trust_fields(
     return changed, next_owned
 
 
+def _ensure_acp_token(
+    local: LocalConfig,
+    rendered: RenderedPack,
+    result: ApplyResult,
+    *,
+    use_live_cli: bool = True,
+) -> None:
+    """Ensure AgentInstance has a scoped `secrets/acp-token` (`acp`, `tools:use`, `context:owner`).
+
+    Without `secrets/acp-token`, `agent-instance acp` falls back to `control-token` (`admin`),
+    which lacks `tools:use` and `context:owner` — silently stripping all `tool_connections`
+    and `/context/mcp` tools from ACP sessions.
+    """
+    if not use_live_cli or not (rendered.sidecars or (local.slack_home and local.slack_home.is_dir())):
+        return
+    token_path = local.agent_instance_home / "secrets" / "acp-token"
+    if token_path.is_file() and token_path.read_text(encoding="utf-8").strip():
+        return
+    exe = _instance_bin(local.agent_instance_home)
+    if not exe.is_file():
+        return
+    payload = json.dumps({
+        "name": "Local default ACP (Tools + Owner Context)",
+        "scopes": ["acp", "tools:use", "context:owner"],
+    }).encode("utf-8")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / "token-req.json"
+        _private_write_bytes(tmp, payload, 0o600)
+        try:
+            proc = subprocess.run(
+                [str(exe), "--home", str(local.agent_instance_home), "api", "POST", "/api/v1/tokens", "--file", str(tmp)],
+                capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                doc = json.loads(proc.stdout)
+                raw_tok = str(doc.get("token") or "").strip()
+                if raw_tok:
+                    _private_write_bytes(token_path, raw_tok.encode("utf-8"), 0o600)
+                    result.changed_files.append(str(token_path))
+                    return
+            err = (proc.stderr or "").strip()[:200] or f"exit {proc.returncode}"
+            result.notes.append(f"Could not mint scoped secrets/acp-token automatically ({err}).")
+            return
+        except Exception as exc:
+            result.notes.append(f"Could not mint scoped secrets/acp-token automatically: {exc}")
+            return
+
+
+def _reconcile_vigil_tls_env(local: LocalConfig, result: ApplyResult) -> None:
+    """Ensure `[runtimes.native.env]` sets `SSL_CERT_FILE` to the combined CA bundle when present."""
+    ca_bundle = _ensure_combined_ca_bundle(local)
+    vigil_toml = local.vigil_home / "vigil.toml"
+    if ca_bundle is None or not vigil_toml.is_file():
+        return
+    original = vigil_toml.read_text(encoding="utf-8")
+    try:
+        orig_parsed = tomllib.loads(original)
+    except tomllib.TOMLDecodeError as exc:
+        result.notes.append(f"Skipped updating SSL_CERT_FILE in {vigil_toml}: invalid TOML ({exc}).")
+        return
+    native_cfg = (orig_parsed.get("runtimes") or {}).get("native")
+    if not isinstance(native_cfg, dict):
+        return
+    native_env = native_cfg.get("env")
+    if isinstance(native_env, dict) and native_env.get("SSL_CERT_FILE"):
+        return
+
+    cert_line = f"SSL_CERT_FILE = {_toml_str(str(ca_bundle))}\n"
+    section_re = re.compile(r"^(\[runtimes\.native\.env\][ \t]*\r?\n)", re.MULTILINE)
+    if section_re.search(original):
+        updated = section_re.sub(lambda m: m.group(1) + cert_line, original, count=1)
+    elif native_env is not None:
+        result.notes.append(
+            f"Skipped updating SSL_CERT_FILE in {vigil_toml}: inline runtimes.native.env table preserved."
+        )
+        return
+    else:
+        sep = "\n\n" if original and not original.endswith("\n\n") else ""
+        if original and original.endswith("\n") and not original.endswith("\n\n"):
+            sep = "\n"
+        updated = original + sep + "[runtimes.native.env]\n" + cert_line
+
+    try:
+        updated_parsed = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        result.notes.append(f"Skipped updating SSL_CERT_FILE in {vigil_toml}: merged TOML invalid ({exc}).")
+        return
+
+    expected = deepcopy(orig_parsed)
+    expected.setdefault("runtimes", {}).setdefault("native", {}).setdefault("env", {})["SSL_CERT_FILE"] = str(ca_bundle)
+    if updated_parsed != expected:
+        result.notes.append(
+            f"Skipped updating SSL_CERT_FILE in {vigil_toml}: TOML semantic guard rejected unexpected structure diff."
+        )
+        return
+    if updated != original and _private_write_bytes(vigil_toml, updated.encode("utf-8"), 0o600):
+        result.changed_files.append(str(vigil_toml))
+
+
+def _context_readonly_urls(local: LocalConfig) -> list[str]:
+    """Return literal loopback `/context/mcp` URLs for AgentInstance and Slack Connector when active."""
+    urls: list[str] = []
+    ep_path = local.agent_instance_home / "endpoints.json"
+    if ep_path.is_file() and (local.agent_instance_home / "tls" / "root-ca.crt").is_file():
+        try:
+            base = str(json.loads(ep_path.read_text(encoding="utf-8")).get("base_url") or "").rstrip("/")
+            if base and _is_loopback_url(base):
+                urls.append(f"{base}/context/mcp")
+        except Exception:
+            pass
+    if local.slack_home and local.slack_home.is_dir():
+        adapter_p = local.slack_home / "adapter.json"
+        slack_ep = local.slack_home / "endpoints.json"
+        if adapter_p.is_file() and slack_ep.is_file():
+            try:
+                adapter = json.loads(adapter_p.read_text(encoding="utf-8"))
+                if (adapter.get("context") or {}).get("enabled"):
+                    sbase = str(json.loads(slack_ep.read_text(encoding="utf-8")).get("base_url") or "").rstrip("/")
+                    if sbase and _is_loopback_url(sbase):
+                        urls.append(f"{sbase}/context/mcp")
+            except Exception:
+                pass
+    return urls
+
+
 def _reconcile_runtime_trust(
     local: LocalConfig,
     rendered: RenderedPack,
@@ -317,6 +498,9 @@ def _reconcile_runtime_trust(
     persist_state: Callable[[dict[str, list[str]]], None] | None = None,
 ) -> dict[str, list[str]]:
     trust_urls = [str(spec["url"]) for spec in rendered.sidecars.values() if spec.get("trust_readonly")]
+    for ctx_url in _context_readonly_urls(local):
+        if ctx_url not in trust_urls:
+            trust_urls.append(ctx_url)
     desired_mutations = list(rendered.allowed_mcp_mutations)
     candidates = _runtime_json_candidates(local)
     if not candidates:
@@ -757,6 +941,26 @@ def _build_sidecar_defs(
             "REACH_LINK_FILE": str(Path(str(ucfg.get("link_file") or "")).expanduser()),
             "REACH_GUARD_TOKEN_FILE": str(secrets_dir / tok_name),
         }
+        for cfg_key, env_key in (
+            ("allowed_profile_ids", "REACH_ALLOWED_PROFILE_IDS"),
+            ("allowed_accounts", "REACH_ALLOWED_ACCOUNTS"),
+        ):
+            if cfg_key not in ucfg:
+                continue
+            raw_val = ucfg[cfg_key]
+            if isinstance(raw_val, list):
+                items = [str(x).strip() for x in raw_val if str(x).strip()]
+            elif isinstance(raw_val, str):
+                items = [x.strip() for x in raw_val.split(",") if x.strip()]
+            else:
+                raise ValueError(
+                    f"[integrations.reach_browser_config] {cfg_key} must be a non-empty list of strings or comma-separated string"
+                )
+            if not items:
+                raise ValueError(
+                    f"[integrations.reach_browser_config] {cfg_key} is set but empty; provide at least one entry or omit the key"
+                )
+            env[env_key] = ",".join(items)
         if local.integration_enabled("team_pulse"):
             tp = local.integration_config("team_pulse")
             if tp.get("base_url") and tp.get("resource"):
@@ -908,7 +1112,9 @@ def apply_instance(
     effective_manage = manage_launchd if manage_services is None else manage_services
     all_conn_names = {str(spec["connection_name"]) for spec in pack.sidecars.values()}
     _reconcile_instance_config(local, rendered, all_conn_names, result, use_live_cli=use_live_cli)
+    _ensure_acp_token(local, rendered, result, use_live_cli=use_live_cli)
     updated_ownership = _reconcile_runtime_trust(local, rendered, result, managed_by_rt, persist_state=_persist_ownership)
+    _reconcile_vigil_tls_env(local, result)
     _reconcile_vigil_monitors(local, rendered, result)
     _reconcile_vigil_github(local, result)
 

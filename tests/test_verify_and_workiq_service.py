@@ -323,6 +323,136 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertFalse(by4["slack_acp_target"].ok)
             self.assertIn("Invalid adapter.json", by4["slack_acp_target"].detail)
 
+    def test_apply_mints_acp_token_wires_tls_and_reach_allowlist_and_verify_checks_scopes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home = root / "ai"
+            vigil_home = root / "vigil"
+            slack_home = root / "slack"
+            cfg_root = root / "cfg"
+            svc_dir = root / "services"
+            (ai_home / "bin").mkdir(parents=True)
+            (ai_home / "tls").mkdir(parents=True)
+            (ai_home / "secrets").mkdir(parents=True)
+            (ai_home / "tls" / "root-ca.crt").write_text("FAKE-CA\n", encoding="utf-8")
+            (ai_home / "endpoints.json").write_text(json.dumps({"base_url": "https://127.0.0.1:45567"}), encoding="utf-8")
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": [], "backend": {"env": {}}}}),
+                encoding="utf-8",
+            )
+            ai_bin = ai_home / "bin" / ("agent-instance.exe" if sys.platform == "win32" else "agent-instance")
+            ai_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            (vigil_home / "engine" / "home").mkdir(parents=True)
+            (vigil_home / "engine" / "home" / "runtime.json").write_text(
+                json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8"
+            )
+            (vigil_home / "vigil.toml").write_text(
+                '[runtimes.native]\nkind = "native"\ncommand = ["agent-runtime"]\n', encoding="utf-8"
+            )
+            slack_home.mkdir(parents=True)
+            (slack_home / "endpoints.json").write_text(json.dumps({"base_url": "http://127.0.0.1:39791"}), encoding="utf-8")
+            (slack_home / "adapter.json").write_text(
+                json.dumps({
+                    "acp": {"command": str(ai_bin), "args": ["acp", "--home", str(ai_home)]},
+                    "participation": "ambient",
+                    "context": {"enabled": True, "owner_slack_user_id": "U123"},
+                }),
+                encoding="utf-8",
+            )
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/google-workspace"\nrepo_path = {json.dumps(str(REPO_ROOT))}\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n'
+                f'slack_home = {json.dumps(str(slack_home))}\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "America/Los_Angeles"\n'
+                f'[integrations]\ngoogle_workspace = true\nreach_browser = true\n'
+                f'[integrations.reach_browser_config]\nport = 7334\n'
+                f'link_file = {json.dumps(str(ai_home / "secrets" / "link.json"))}\n'
+                f'allowed_profile_ids = ["personal-pid"]\n'
+                f'allowed_accounts = ["alex@example.com"]\n',
+                encoding="utf-8",
+            )
+
+            # Before apply: verify fails loudly on missing secrets/acp-token and unverified slack provider
+            r_before = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            by_before = {c.name: c for c in r_before.checks}
+            self.assertFalse(by_before["acp_token_scopes"].ok)
+            self.assertFalse(by_before["slack_context"].ok)
+            self.assertIn("ambient", by_before["slack_context"].detail)
+            self.assertIn("provider=unverified", by_before["slack_context"].detail)
+
+            # Mock live AgentInstance CLI for GET /config, PUT /config, POST /tokens, GET /tokens
+            class _Proc:
+                def __init__(self, rc: int, out: str) -> None:
+                    self.returncode = rc
+                    self.stdout = out
+                    self.stderr = ""
+
+            stored_cfg = {"revision": 1, "config": {"instructions": "", "tool_connections": [], "backend": {"env": {}}}}
+            tokens_list: list[dict] = []
+
+            def _fake_run(argv, **_kw):
+                if "POST" in argv and "/api/v1/tokens" in argv:
+                    tokens_list.append({"name": "Local default ACP", "scopes": ["acp", "tools:use", "context:owner"]})
+                    return _Proc(0, json.dumps({"token": "tok_scoped_secret_123"}))
+                if "GET" in argv and "/api/v1/context/providers" in argv:
+                    return _Proc(0, json.dumps({"providers": [{"id": "slack:test", "enabled": True}]}))
+                if "GET" in argv and "/api/v1/tokens" in argv:
+                    return _Proc(0, json.dumps(tokens_list))
+                if "GET" in argv and "/api/v1/config" in argv:
+                    return _Proc(0, json.dumps(stored_cfg))
+                if "PUT" in argv and "/api/v1/config" in argv:
+                    idx = argv.index("--file")
+                    body = json.loads(Path(argv[idx + 1]).read_text(encoding="utf-8"))
+                    stored_cfg["revision"] = body["expected_revision"] + 1
+                    stored_cfg["config"] = body["config"]
+                    return _Proc(0, json.dumps(stored_cfg))
+                return _Proc(1, "")
+
+            with patch("agent_pack.apply.subprocess.run", side_effect=_fake_run):
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="linux",
+                )
+
+            # 1. Scoped secrets/acp-token minted
+            self.assertEqual((ai_home / "secrets" / "acp-token").read_text(encoding="utf-8"), "tok_scoped_secret_123")
+            # 2. Combined CA bundle written & SSL_CERT_FILE wired cleanly without corrupting [runtimes.native]
+            import tomllib
+            bundle_path = str(ai_home / "tls" / "combined-ca-bundle.pem")
+            self.assertTrue(Path(bundle_path).is_file())
+            self.assertEqual(stored_cfg["config"]["backend"]["env"]["SSL_CERT_FILE"], bundle_path)
+            vt_parsed = tomllib.loads((vigil_home / "vigil.toml").read_text(encoding="utf-8"))
+            self.assertEqual(vt_parsed["runtimes"]["native"]["kind"], "native")
+            self.assertEqual(vt_parsed["runtimes"]["native"]["command"], ["agent-runtime"])
+            self.assertEqual(vt_parsed["runtimes"]["native"]["env"]["SSL_CERT_FILE"], bundle_path)
+            # 3. Context MCP URLs trusted in runtime.json
+            rt = json.loads((vigil_home / "engine" / "home" / "runtime.json").read_text(encoding="utf-8"))
+            self.assertIn("https://127.0.0.1:45567/context/mcp", rt["trusted_mcp_readonly_urls"])
+            self.assertIn("http://127.0.0.1:39791/context/mcp", rt["trusted_mcp_readonly_urls"])
+            # 4. Reach guard systemd unit carries profile allowlist env vars
+            unit_txt = (svc_dir / "agent-pack-nova-reach-guard.service").read_text(encoding="utf-8")
+            self.assertIn("REACH_ALLOWED_PROFILE_IDS=personal-pid", unit_txt)
+            self.assertIn("REACH_ALLOWED_ACCOUNTS=alex@example.com", unit_txt)
+
+            # 5. verify_instance now passes acp_token_scopes AND slack_context
+            with patch("agent_pack.verify.subprocess.run", side_effect=_fake_run):
+                r_after = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            by_after = {c.name: c for c in r_after.checks}
+            self.assertTrue(by_after["acp_token_scopes"].ok)
+            self.assertTrue(by_after["slack_context"].ok)
+            self.assertIn("provider=registered", by_after["slack_context"].detail)
+
 
 if __name__ == "__main__":
     unittest.main()
