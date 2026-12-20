@@ -45,6 +45,24 @@ account = "all"
 days_ahead = 7
 max_results = 20
 
+[[monitors]]
+id = "outlook-calendar-upcoming"
+requires_integration = "microsoft_personal"
+interval_minutes = 30
+timezone = "${timezone}"
+source_secret = "microsoft-personal-source"
+tool = "outlook_calendar_list_events"
+result_format = "json"
+compared_path = "/items"
+kind = "briefing"
+notify_on_first = false
+draft = false
+untrusted = true
+[monitors.arguments]
+account = "all"
+days_ahead = 7
+max_results = 20
+
 [sidecars.google_workspace]
 connection_name = "google-workspace"
 optional = false

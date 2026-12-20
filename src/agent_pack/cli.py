@@ -70,6 +70,8 @@ def _write_local_toml(path: Path, data: dict) -> None:
         "",
         "[integrations]",
         f'google_workspace = {"true" if integ.get("google_workspace") else "false"}',
+        f'microsoft_personal = {"true" if integ.get("microsoft_personal") else "false"}',
+        f'dev_relay = {"true" if integ.get("dev_relay") else "false"}',
         f'workiq = {"true" if integ["workiq"] else "false"}',
         f'reach_browser = {"true" if integ["reach_browser"] else "false"}',
         f'team_pulse = {"true" if integ["team_pulse"] else "false"}',
@@ -166,6 +168,8 @@ def doctor() -> None:
 @click.option("--slack-home", default=None, help="Override Slack connector home directory.")
 @click.option("--workiq/--no-workiq", default=None, help="Enable Microsoft 365 WorkIQ integration.")
 @click.option("--google-workspace/--no-google-workspace", "google_workspace", default=None, help="Enable Google Workspace / Gmail MCP integration.")
+@click.option("--microsoft-personal/--no-microsoft-personal", "microsoft_personal", default=None, help="Enable Personal Microsoft (Outlook/OneDrive/To Do, consumers) MCP integration.")
+@click.option("--dev-relay/--no-dev-relay", "dev_relay", default=None, help="Enable optional least-privilege Bot-to-Dev Worker Relay MCP integration.")
 @click.option("--reach/--no-reach", default=None, help="Enable guarded browser integration.")
 @click.option("--reach-link-file", default=None, help="Guarded browser link file path.")
 @click.option("--ado/--no-ado", default=None, help="Enable Azure DevOps MCP.")
@@ -191,6 +195,8 @@ def init(
     slack_home: str | None,
     workiq: bool | None,
     google_workspace: bool | None,
+    microsoft_personal: bool | None,
+    dev_relay: bool | None,
     reach: bool | None,
     reach_link_file: str | None,
     ado: bool | None,
@@ -218,9 +224,14 @@ def init(
     v_home = vigil_home or (def_vigil if yes else click.prompt("Vigil home", default=def_vigil))
     s_home = slack_home if slack_home is not None else (def_slack if yes else click.prompt("Slack connector home (blank if unused)", default=def_slack))
 
-    is_google_pack = "google" in pack.lower()
-    is_ms_pack = "microsoft" in pack.lower()
+    pack_lower = pack.lower()
+    is_google_pack = "google" in pack_lower
+    is_ms_personal_pack = "microsoft-personal" in pack_lower
+    is_dev_relay_pack = "dev-relay" in pack_lower
+    is_ms_pack = "microsoft" in pack_lower and not is_ms_personal_pack
     gws_on = (is_google_pack if yes else click.confirm("Enable Google Workspace (Gmail, Calendar, Drive, Tasks, Contacts)?", default=is_google_pack)) if google_workspace is None else google_workspace
+    ms_personal_on = (is_ms_personal_pack if yes else click.confirm("Enable Personal Microsoft (Outlook, Calendar, OneDrive, To Do)?", default=is_ms_personal_pack)) if microsoft_personal is None else microsoft_personal
+    dev_relay_on = (is_dev_relay_pack if yes else click.confirm("Enable Bot-to-Dev Worker Relay MCP?", default=is_dev_relay_pack)) if dev_relay is None else dev_relay
     workiq_on = (is_ms_pack if yes else click.confirm("Enable WorkIQ (Microsoft 365)?", default=is_ms_pack)) if workiq is None else workiq
     reach_on = (False if yes else click.confirm("Enable guarded Amplifier Reach browser?", default=False)) if reach is None else reach
     reach_link = reach_link_file or ""
@@ -251,6 +262,8 @@ def init(
         "owner": {"name": owner_name, "email": owner_email, "timezone": tz},
         "integrations": {
             "google_workspace": gws_on,
+            "microsoft_personal": ms_personal_on,
+            "dev_relay": dev_relay_on,
             "workiq": workiq_on,
             "workiq_manage_service": bool(workiq_on and not _port_in_use(47910)),
             "reach_browser": reach_on,
@@ -484,6 +497,105 @@ def google_setup(
         return
     if not no_browser and webbrowser.open(setup_url):
         click.echo(f"Opening Google Workspace setup UI on http://127.0.0.1:{port}/setup ...")
+        return
+    click.echo(f"One-time setup URL (valid {expires_in}s):\n{setup_url}")
+    click.echo(f"\nRemote host tip: forward port {port} from your laptop (`ssh -L {port}:127.0.0.1:{port} <host>`) before opening.")
+
+
+def _install_microsoft_client_id(client_id: str, dst: Path) -> None:
+    import re
+
+    cid = client_id.strip()
+    if not re.fullmatch(r"[0-9a-fA-F-]{16,64}", cid):
+        raise click.ClickException("Invalid Microsoft Application (client) ID (expected 16–64 hex/hyphen characters).")
+    payload = json.dumps({"client_id": cid, "authority": "consumers"}, indent=2) + "\n"
+    _private_write_bytes(dst, payload.encode("utf-8"), 0o600)
+
+
+@main.command("microsoft-setup")
+@click.option("--instance", "slug", required=True, help="Instance slug under agent-pack config dir.")
+@click.option("--config-root", type=click.Path(path_type=Path), default=DEFAULT_CONFIG_ROOT, show_default=True)
+@click.option(
+    "--client-id",
+    default=None,
+    help="Optional personal Microsoft Entra Application (client) ID to save into instance secrets (0600, consumers authority).",
+)
+@click.option("--no-browser", is_flag=True, help="Print the one-time setup URL instead of opening a local browser.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON payload with setup_url and port.")
+def microsoft_setup(
+    slug: str,
+    config_root: Path,
+    client_id: str | None,
+    no_browser: bool,
+    as_json: bool,
+) -> None:
+    """Open or print a one-time setup link for the Microsoft Personal MCP connector."""
+    cfg_dir = config_dir_for(slug, config_root)
+    local_path = cfg_dir / "local.toml"
+    if not local_path.is_file():
+        raise click.ClickException(f"No assistant pack config found for {slug!r} ({local_path}). Run `agent-pack init` first.")
+    try:
+        local = load_local_config(local_path)
+    except Exception as exc:
+        raise click.ClickException(f"Could not load {local_path}: {exc}") from exc
+    if not local.integration_enabled("microsoft_personal"):
+        raise click.ClickException(
+            f'Microsoft Personal integration is not enabled for {slug}. Set `microsoft_personal = true` in {local_path}, then run `agent-pack apply --instance {slug}`.'
+        )
+    try:
+        rendered = render_pack(load_pack(local.repo_path / local.pack), local)
+    except Exception as exc:
+        raise click.ClickException(f"Could not load pack {local.pack!r}: {exc}") from exc
+    spec = rendered.sidecars.get("microsoft_personal")
+    if not spec:
+        raise click.ClickException(f"Pack {local.pack} does not declare a microsoft_personal sidecar.")
+    port = int(spec["port"])
+    secrets_dir = local.agent_instance_home / "secrets"
+
+    if client_id is not None:
+        dst = Path(str(spec["user_config"].get("client_config_file") or (secrets_dir / "microsoft-personal-client.json"))).expanduser()
+        _install_microsoft_client_id(client_id, dst)
+        if not as_json:
+            click.echo(f"Saved Microsoft Personal client config (0600, consumers) -> {dst}")
+
+    tok_path = secrets_dir / "microsoft-personal-token"
+    if not tok_path.is_file():
+        raise click.ClickException(
+            f"Missing bearer token at {tok_path}. Run `agent-pack apply --instance {slug}` first."
+        )
+    token = tok_path.read_text(encoding="utf-8").strip()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/setup/session",
+        data=b"",
+        headers={"Authorization": f"Bearer {token}", "Host": f"127.0.0.1:{port}"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise click.ClickException(
+            f"Microsoft Personal sidecar on 127.0.0.1:{port} returned HTTP {exc.code}. "
+            f"Verify bearer token sync with `agent-pack apply --instance {slug}`."
+        ) from exc
+    except Exception as exc:
+        raise click.ClickException(
+            f"Could not reach microsoft-personal sidecar on 127.0.0.1:{port} ({exc}). "
+            f"Verify `agent-pack verify --instance {slug}`."
+        ) from exc
+
+    expected_prefix = f"http://127.0.0.1:{port}/setup/login?ticket="
+    if not isinstance(payload, dict) or not isinstance(payload.get("setup_url"), str) or not payload["setup_url"].startswith(expected_prefix):
+        raise click.ClickException(f"Unexpected setup response from microsoft-personal sidecar on 127.0.0.1:{port}.")
+
+    setup_url = payload["setup_url"]
+    expires_in = payload.get("expires_in_seconds", payload.get("expires_in", 180))
+    if as_json:
+        click.echo(json.dumps({"port": port, "setup_url": setup_url, "expires_in": expires_in}))
+        return
+    if not no_browser and webbrowser.open(setup_url):
+        click.echo(f"Opening Microsoft Personal setup UI on http://127.0.0.1:{port}/setup ...")
         return
     click.echo(f"One-time setup URL (valid {expires_in}s):\n{setup_url}")
     click.echo(f"\nRemote host tip: forward port {port} from your laptop (`ssh -L {port}:127.0.0.1:{port} <host>`) before opening.")

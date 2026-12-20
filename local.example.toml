@@ -1,7 +1,8 @@
 # Copy or generate via `agent-pack init`.
 # Stored per-user at ~/.config/agent-pack/<slug>/local.toml (mode 0600, never committed).
 
-# Pack choices: "packs/microsoft" (M365), "packs/google-workspace" (Gmail/Calendar/Drive), or "packs/personal-assistant"
+# Pack choices: "packs/microsoft" (M365), "packs/google-workspace" (Gmail/Calendar/Drive),
+# "packs/microsoft-personal" (Outlook.com/OneDrive/To Do), or "packs/personal-assistant"
 pack = "packs/microsoft"
 repo_path = "~/.local/share/constellation-packs"
 
@@ -34,6 +35,8 @@ node_bin = ""
 
 [integrations]
 google_workspace = false
+microsoft_personal = false
+dev_relay = false
 workiq = true
 reach_browser = false
 team_pulse = false
@@ -46,6 +49,18 @@ port = 47920
 # Optional custom paths (default inside agent_instance_home/secrets/):
 # oauth_file = ""
 # client_secret_file = ""
+
+[integrations.microsoft_personal_config]
+port = 47921
+# Optional custom paths (default inside agent_instance_home/secrets/):
+# oauth_file = ""
+# client_config_file = ""
+
+[integrations.dev_relay_config]
+port = 47926
+# policy_file = "~/.config/constellation-dev-relay/relay-policy.toml"
+# relay_dir = "~/.local/share/constellation-dev-relay/inbox"
+# reporter = "assistant"
 
 [integrations.workiq_config]
 port = 47910

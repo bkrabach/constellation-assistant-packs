@@ -297,6 +297,163 @@ class MicrosoftPersonalTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_cli_microsoft_setup_and_google_pack_outlook_calendar_monitor(self) -> None:
+        import os
+        from unittest.mock import patch
+        try:
+            from click.testing import CliRunner
+            from agent_pack.cli import main as cli_main
+            from agent_pack.pack import load_local_config, load_pack, render_pack
+        except ModuleNotFoundError:
+            self.skipTest("click not installed in this python environment")
+
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_root = root / "cfg"
+            inst_home = root / "inst"
+            vigil_home = root / "vigil"
+            (inst_home / "secrets").mkdir(parents=True)
+            (inst_home / "secrets" / "microsoft-personal-token").write_text("ms-tok-123\n", encoding="utf-8")
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/google-workspace"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(inst_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n'
+                f'[owner]\nname = "Alex"\ntimezone = "America/Los_Angeles"\n'
+                f'[integrations]\ngoogle_workspace = true\nmicrosoft_personal = true\n'
+                f'[integrations.microsoft_personal_config]\nport = 47922\n',
+                encoding="utf-8",
+            )
+
+            # 0. Fresh `agent-pack init --pack packs/microsoft-personal --yes --no-apply` sets
+            # microsoft_personal=true and workiq=false (never mistakes it for WorkIQ).
+            r_ms_init = runner.invoke(
+                cli_main,
+                [
+                    "init",
+                    "--repo", str(REPO_ROOT),
+                    "--pack", "packs/microsoft-personal",
+                    "--config-root", str(cfg_root),
+                    "--name", "MsBot",
+                    "--owner-name", "Alex",
+                    "--timezone", "America/Los_Angeles",
+                    "--agent-instance-home", str(root / "ms-inst"),
+                    "--vigil-home", str(root / "ms-vigil"),
+                    "--slack-home", "",
+                    "--yes",
+                    "--no-apply",
+                ],
+            )
+            self.assertEqual(r_ms_init.exit_code, 0, r_ms_init.output)
+            ms_local = load_local_config(cfg_root / "msbot" / "local.toml")
+            self.assertTrue(ms_local.integration_enabled("microsoft_personal"))
+            self.assertFalse(ms_local.integration_enabled("workiq"))
+            self.assertFalse(ms_local.integration_enabled("google_workspace"))
+
+            # Disabled microsoft_personal -> clear ClickException from microsoft-setup
+            r_dis_init = runner.invoke(
+                cli_main,
+                [
+                    "init",
+                    "--repo", str(REPO_ROOT),
+                    "--pack", "packs/google-workspace",
+                    "--config-root", str(cfg_root),
+                    "--name", "NoMs",
+                    "--owner-name", "Alex",
+                    "--timezone", "America/Los_Angeles",
+                    "--agent-instance-home", str(root / "noms-inst"),
+                    "--vigil-home", str(root / "noms-vigil"),
+                    "--slack-home", "",
+                    "--yes",
+                    "--no-apply",
+                ],
+            )
+            self.assertEqual(r_dis_init.exit_code, 0, r_dis_init.output)
+            r_dis = runner.invoke(cli_main, ["microsoft-setup", "--instance", "noms", "--config-root", str(cfg_root)])
+            self.assertNotEqual(r_dis.exit_code, 0)
+            self.assertIn("not enabled", r_dis.output)
+
+            # 1. packs/google-workspace includes outlook-calendar-upcoming monitor when microsoft_personal=true
+            local = load_local_config(inst_cfg / "local.toml")
+            rendered = render_pack(load_pack(REPO_ROOT / "packs" / "google-workspace"), local)
+            monitor_ids = {m["id"] for m in rendered.monitors}
+            self.assertIn("outlook-calendar-upcoming", monitor_ids)
+            self.assertNotIn("outlook-inbox", monitor_ids)
+
+            # 2. Missing instance -> clean ClickException
+            r_miss = runner.invoke(cli_main, ["microsoft-setup", "--instance", "nope", "--config-root", str(cfg_root)])
+            self.assertNotEqual(r_miss.exit_code, 0)
+            self.assertIn("No assistant pack config found", r_miss.output)
+
+            # 3. Invalid --client-id rejected (short, non-hex, or spaces)
+            for bad_cid in ("x", "bad id/with spaces", "not-a-hex-client-id-xyz"):
+                r_bad_cid = runner.invoke(
+                    cli_main,
+                    ["microsoft-setup", "--instance", "nova", "--config-root", str(cfg_root), "--client-id", bad_cid],
+                )
+                self.assertNotEqual(r_bad_cid.exit_code, 0)
+            self.assertFalse((inst_home / "secrets" / "microsoft-personal-client.json").is_file())
+
+            # 4. Valid --client-id writes 0600 consumers JSON, rejects bogus setup_url, and handles browser open/fallback
+            class _Resp:
+                def __init__(self, body: dict) -> None:
+                    self._body = body
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self): return json.dumps(self._body).encode("utf-8")
+
+            class _Opener:
+                def __init__(self, body: dict) -> None:
+                    self._body = body
+                def open(self, req, timeout=10):
+                    return _Resp(self._body)
+
+            valid_cid = "abcdef1234567890abcdef1234567890"
+            with patch("agent_pack.cli.urllib.request.build_opener", return_value=_Opener({"setup_url": "https://evil.example/x"})):
+                r_evil = runner.invoke(
+                    cli_main,
+                    ["microsoft-setup", "--instance", "nova", "--config-root", str(cfg_root), "--client-id", valid_cid, "--no-browser"],
+                )
+            self.assertNotEqual(r_evil.exit_code, 0)
+            cfg_file = inst_home / "secrets" / "microsoft-personal-client.json"
+            self.assertTrue(cfg_file.is_file())
+            if os.name == "posix":
+                self.assertEqual(cfg_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["authority"], "consumers")
+
+            good_url = "http://127.0.0.1:47922/setup/login?ticket=abc123"
+            with patch("agent_pack.cli.urllib.request.build_opener", return_value=_Opener({"setup_url": good_url, "expires_in_seconds": 180})):
+                with patch("agent_pack.cli.webbrowser.open", return_value=False):
+                    r_ok = runner.invoke(
+                        cli_main,
+                        ["microsoft-setup", "--instance", "nova", "--config-root", str(cfg_root)],
+                    )
+                    self.assertEqual(r_ok.exit_code, 0, r_ok.output)
+                    self.assertIn(good_url, r_ok.output)
+
+                with patch("agent_pack.cli.webbrowser.open", return_value=True) as mock_open:
+                    r_browser = runner.invoke(
+                        cli_main,
+                        ["microsoft-setup", "--instance", "nova", "--config-root", str(cfg_root)],
+                    )
+                    self.assertEqual(r_browser.exit_code, 0, r_browser.output)
+                    mock_open.assert_called_once_with(good_url)
+                    self.assertIn("Opening Microsoft Personal setup UI", r_browser.output)
+
+                r_json = runner.invoke(
+                    cli_main,
+                    ["microsoft-setup", "--instance", "nova", "--config-root", str(cfg_root), "--json"],
+                )
+                self.assertEqual(r_json.exit_code, 0, r_json.output)
+                parsed = json.loads(r_json.output)
+                self.assertEqual(parsed["port"], 47922)
+                self.assertEqual(parsed["setup_url"], good_url)
+                self.assertEqual(parsed["expires_in"], 180)
+
 
 if __name__ == "__main__":
     unittest.main()
