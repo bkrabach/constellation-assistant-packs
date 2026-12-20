@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from .pack import LocalConfig, config_dir_for, load_local_config, load_pack, render_pack
+from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
 from .upgrade import check_component_versions
 
 
@@ -546,6 +546,119 @@ def _check_slack_context(local: LocalConfig, timeout_s: float = 8.0) -> CheckRes
     return CheckResult(name="slack_context", ok=ok, optional=True, detail=", ".join(parts), remedy=remedy)
 
 
+
+
+def _check_instance_attention(local: LocalConfig) -> CheckResult | None:
+    """Report AgentInstance host-owned System-1 attention status and secret presence."""
+    cfg_path = local.agent_instance_home / "config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg = doc.get("config") if isinstance(doc, dict) else None
+        att = cfg.get("attention") if isinstance(cfg, dict) else None
+    except Exception as exc:
+        return CheckResult(
+            name="instance_attention",
+            ok=False,
+            optional=True,
+            detail=f"Invalid AgentInstance config.json: {exc}",
+        )
+    if not isinstance(att, dict) or not att:
+        if local.attention:
+            cred_name = str(local.attention.get("credential_secret") or "attention-key")
+            return CheckResult(
+                name="instance_attention",
+                ok=False,
+                optional=True,
+                detail=f"[instance.attention] configured in local.toml but not applied in {cfg_path.name}",
+                remedy=(
+                    f"Ensure {local.agent_instance_home / 'secrets' / cred_name} exists (mode 0600) "
+                    f"and run `agent-pack apply --instance {local.slug}`."
+                ),
+            )
+        return CheckResult(
+            name="instance_attention",
+            ok=True,
+            optional=True,
+            detail="not configured (ambient Slack uses 2-turn main-model fallback; configure [instance.attention] in local.toml for fast System-1 gating)",
+        )
+    proto = str(att.get("protocol") or "unknown")
+    model = str(att.get("model") or "unknown")
+    cred_name = str(att.get("credential_secret") or "").strip()
+    cred_path = local.agent_instance_home / "secrets" / cred_name if cred_name else None
+    if not cred_path or not cred_path.is_file() or not cred_path.read_bytes().strip():
+        return CheckResult(
+            name="instance_attention",
+            ok=False,
+            optional=True,
+            detail=f"{proto} ({model}) configured, but credential secret {cred_name!r} is missing or empty",
+            remedy=f"Write the attention API key to {local.agent_instance_home / 'secrets' / (cred_name or 'attention-key')} (mode 0600).",
+        )
+    if local.attention:
+        mismatches = [
+            k for k, v in local.attention.items()
+            if att.get(k) != v
+        ]
+        if "uncertain_turns_per_hour" not in local.attention and att.get("uncertain_turns_per_hour") is not None:
+            mismatches.append("uncertain_turns_per_hour")
+        if mismatches:
+            return CheckResult(
+                name="instance_attention",
+                ok=False,
+                optional=True,
+                detail=(
+                    f"enabled ({proto}, model={model}, secret={cred_name}) "
+                    f"but differs from [instance.attention] in local.toml ({', '.join(mismatches)})"
+                ),
+                remedy=f"Run `agent-pack apply --instance {local.slug}` to reconcile AgentInstance attention.",
+            )
+    return CheckResult(
+        name="instance_attention",
+        ok=True,
+        optional=True,
+        detail=f"enabled ({proto}, model={model}, secret={cred_name})",
+    )
+
+
+def _check_slack_participation(
+    local: LocalConfig,
+    rendered: RenderedPack | None = None,
+) -> CheckResult | None:
+    """Report Slack Connector participation mode (ambient vs mentions) and drift from effective config."""
+    if not local.slack_home or not local.slack_home.is_dir():
+        return None
+    adapter_path = local.slack_home / "adapter.json"
+    if not adapter_path.is_file():
+        return None
+    try:
+        adapter = json.loads(adapter_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(adapter, dict):
+        return None
+    part = str(adapter.get("participation") or "mentions")
+    slack_sec = adapter.get("slack") if isinstance(adapter.get("slack"), dict) else {}
+    mcr = slack_sec.get("main_channel_replies") or []
+    mcr_note = f", main_channel_replies={len(mcr)}" if isinstance(mcr, list) and mcr else ""
+    pack_slack = dict(rendered.pack.slack_defaults) if rendered is not None else {}
+    desired = effective_slack_participation(local, pack_slack)
+    if desired and part != desired:
+        return CheckResult(
+            name="slack_participation",
+            ok=False,
+            optional=True,
+            detail=f"participation={part}{mcr_note} (effective config expects {desired!r})",
+            remedy=f"Run `agent-pack apply --instance {local.slug}` to reconcile Slack participation.",
+        )
+    return CheckResult(
+        name="slack_participation",
+        ok=True,
+        optional=True,
+        detail=f"participation={part}{mcr_note}",
+    )
+
+
 def verify_instance(
     slug: str,
     *,
@@ -612,6 +725,12 @@ def verify_instance(
     slack_ctx = _check_slack_context(local)
     if slack_ctx is not None:
         report.checks.append(slack_ctx)
+    slack_part = _check_slack_participation(local, rendered=rendered)
+    if slack_part is not None:
+        report.checks.append(slack_part)
+    inst_att = _check_instance_attention(local)
+    if inst_att is not None:
+        report.checks.append(inst_att)
 
     if check_versions:
         for cv in check_component_versions(local, check_remote=True, timeout_s=min(timeout_s, 8.0)):

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import tomllib
+from urllib.parse import urlparse
 from typing import Any
 
 from .platform import default_config_root
@@ -41,6 +42,7 @@ class LocalConfig:
     node_bin: str = ""
     integrations: dict[str, Any] = field(default_factory=dict)
     policy: dict[str, Any] = field(default_factory=dict)
+    attention: dict[str, Any] = field(default_factory=dict)
     local_instructions_path: Path | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -109,6 +111,121 @@ def _find_misplaced_approval_policy(node: Any, where: str) -> str | None:
     return None
 
 
+
+_SECRET_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_ATTENTION_KEYS = {
+    "endpoint",
+    "model",
+    "protocol",
+    "auth",
+    "credential_secret",
+    "decisions_per_hour",
+    "turns_per_hour",
+    "uncertain_turns_per_hour",
+}
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _require_str(raw: dict[str, Any], key: str) -> str:
+    val = raw.get(key)
+    if not isinstance(val, str):
+        raise ValueError(f"[instance.attention].{key} must be a string.")
+    return val.strip()
+
+
+def validate_attention_config(raw: Any) -> dict[str, Any]:
+    """Validate optional [instance.attention] matching AgentInstance attention.rs rules."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("[instance.attention] in local.toml must be a TOML table.")
+    if not raw:
+        return {}
+    unknown = set(raw) - _ATTENTION_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unknown [instance.attention] key(s): {', '.join(sorted(unknown))}. "
+            f"Supported keys: {', '.join(sorted(_ATTENTION_KEYS))}."
+        )
+    endpoint = _require_str(raw, "endpoint")
+    if (
+        not endpoint
+        or "?" in endpoint
+        or "#" in endpoint
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in endpoint)
+    ):
+        raise ValueError(
+            "[instance.attention].endpoint must be HTTPS or loopback HTTP without whitespace, URL credentials, query, or fragment."
+        )
+    parsed = urlparse(endpoint)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("[instance.attention].endpoint contains an invalid port.") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("[instance.attention].endpoint contains an out-of-range port.")
+    host = parsed.hostname or ""
+    if not host or "\\" in endpoint or any(ch in host for ch in (" ", "\t", "/", "\\")):
+        raise ValueError(
+            "[instance.attention].endpoint must have a valid hostname without whitespace or backslashes."
+        )
+    is_loopback_http = parsed.scheme == "http" and host in ("127.0.0.1", "::1", "localhost")
+    if (
+        (parsed.scheme != "https" and not is_loopback_http)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "[instance.attention].endpoint must be HTTPS or loopback HTTP without URL credentials, query, or fragment."
+        )
+    protocol = _require_str(raw, "protocol")
+    if protocol not in ("system_one", "openai_decisions"):
+        raise ValueError(
+            f"Unsupported [instance.attention].protocol {protocol!r}; expected 'system_one' or 'openai_decisions'."
+        )
+    auth = _require_str(raw, "auth")
+    if auth not in ("bearer", "api-key"):
+        raise ValueError(
+            f"Unsupported [instance.attention].auth {auth!r}; expected 'bearer' or 'api-key'."
+        )
+    model = _require_str(raw, "model")
+    if not model or len(model.encode("utf-8")) > 200:
+        raise ValueError("[instance.attention].model must be a non-empty string (<= 200 UTF-8 bytes).")
+    cred = _require_str(raw, "credential_secret")
+    if not _SECRET_NAME_RE.match(cred):
+        raise ValueError(
+            "[instance.attention].credential_secret must be a valid secret filename (1-80 ASCII chars: letters, digits, '_' or '-')."
+        )
+    decisions_per_hour = raw.get("decisions_per_hour", 600)
+    turns_per_hour = raw.get("turns_per_hour", 60)
+    if not _is_strict_int(decisions_per_hour) or not (1 <= decisions_per_hour <= 10000):
+        raise ValueError("[instance.attention].decisions_per_hour must be an integer between 1 and 10000.")
+    if not _is_strict_int(turns_per_hour) or not (1 <= turns_per_hour <= 1000):
+        raise ValueError("[instance.attention].turns_per_hour must be an integer between 1 and 1000.")
+    out: dict[str, Any] = {
+        "endpoint": endpoint,
+        "model": model,
+        "protocol": protocol,
+        "auth": auth,
+        "credential_secret": cred,
+        "decisions_per_hour": decisions_per_hour,
+        "turns_per_hour": turns_per_hour,
+    }
+    if "uncertain_turns_per_hour" in raw and raw["uncertain_turns_per_hour"] is not None:
+        uncertain = raw["uncertain_turns_per_hour"]
+        if not _is_strict_int(uncertain) or not (0 <= uncertain <= turns_per_hour):
+            raise ValueError(
+                "[instance.attention].uncertain_turns_per_hour must be an integer between 0 and turns_per_hour."
+            )
+        out["uncertain_turns_per_hour"] = uncertain
+    return out
+
+
 def load_local_config(path: Path) -> LocalConfig:
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
     inst = raw.get("instance") or {}
@@ -158,6 +275,7 @@ def load_local_config(path: Path) -> LocalConfig:
         node_bin=str(_expand(node_bin)) if node_bin else "",
         integrations=integrations,
         policy=policy,
+        attention=validate_attention_config(inst.get("attention")),
         local_instructions_path=local_instr if local_instr.is_file() else None,
         raw=raw,
     )
@@ -366,3 +484,23 @@ def render_pack(pack: LoadedPack, local: LocalConfig) -> RenderedPack:
         allowed_mcp_mutations=allowed_mcp_mutations,
         managed_sidecar_mutations=managed_sidecar_mutations,
     )
+
+
+def effective_slack_participation(
+    local: LocalConfig,
+    pack_slack_defaults: dict[str, Any] | None = None,
+) -> str:
+    """Resolve effective Slack participation mode shared by apply and verify.
+
+    Explicit `[integrations.slack_config].participation` always wins. Otherwise,
+    a pack's default (e.g. `"ambient"`) applies only when `[instance.attention]`
+    is configured in `local.toml`.
+    """
+    explicit = str(local.integration_config("slack").get("participation") or "").strip()
+    if explicit in ("mentions", "ambient"):
+        return explicit
+    if local.attention and isinstance(pack_slack_defaults, dict):
+        default_part = str(pack_slack_defaults.get("participation") or "").strip()
+        if default_part in ("mentions", "ambient"):
+            return default_part
+    return ""

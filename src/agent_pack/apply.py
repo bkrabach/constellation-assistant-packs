@@ -18,7 +18,7 @@ import tomllib
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from .pack import LocalConfig, RenderedPack, config_dir_for, load_local_config, load_pack, render_pack
+from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
 from .platform import (
     default_env_path,
     default_service_dir,
@@ -199,6 +199,7 @@ def _compute_instance_config_update(
     rendered: RenderedPack,
     all_pack_connection_names: set[str],
     cfg_path: Path,
+    notes: list[str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     cfg = doc.get("config")
     if not isinstance(cfg, dict):
@@ -251,6 +252,22 @@ def _compute_instance_config_update(
     if existing != new_connections:
         cfg["tool_connections"] = new_connections
         changed = True
+
+    if local.attention:
+        cred_name = str(local.attention["credential_secret"])
+        cred_path = secrets_dir / cred_name
+        if cred_path.is_file():
+            _strip_auth_newlines(cred_path)
+        has_cred = cred_path.is_file() and bool(cred_path.read_bytes().strip())
+        if not has_cred:
+            if notes is not None:
+                notes.append(
+                    f"Skipped [instance.attention] in {cfg_path}: missing or empty credential secret {cred_path}. "
+                    f"Write the secret (mode 0600) and run `agent-pack apply --instance {local.slug}`."
+                )
+        elif cfg.get("attention") != local.attention:
+            cfg["attention"] = dict(local.attention)
+            changed = True
     return cfg, changed
 
 
@@ -285,9 +302,12 @@ def _reconcile_instance_config(
                     f"Live AgentInstance GET /api/v1/config failed on retry for {cfg_path}; skipped blind disk overwrite."
                 )
                 return
+            step_notes: list[str] = []
             cfg, changed = _compute_instance_config_update(
-                current, local, rendered, all_pack_connection_names, cfg_path
+                current, local, rendered, all_pack_connection_names, cfg_path, notes=step_notes
             )
+            if attempt == 0:
+                result.notes.extend(step_notes)
             rev_drifted = int(disk_doc.get("revision") or 0) != int(current.get("revision") or 0)
             if not (changed or rev_drifted):
                 return
@@ -307,7 +327,7 @@ def _reconcile_instance_config(
 
     doc = disk_doc
     _, changed = _compute_instance_config_update(
-        doc, local, rendered, all_pack_connection_names, cfg_path
+        doc, local, rendered, all_pack_connection_names, cfg_path, notes=result.notes
     )
     if changed:
         doc["revision"] = int(doc.get("revision") or 0) + 1
@@ -546,18 +566,19 @@ def _reconcile_slack_context(
     local: LocalConfig,
     result: ApplyResult,
     *,
+    rendered: RenderedPack | None = None,
     use_live_cli: bool = True,
 ) -> None:
-    """Wire Slack Connector conversation context + AgentInstance provider registration automatically.
+    """Reconcile Slack Connector participation/replies and conversation context automatically.
 
-    When `slack_home` exists with `adapter.json` and an owner Slack ID is known for the exact
-    Slack `team_id`:
-    1. Enables `context.enabled = true` + `owner_slack_user_id` (and optional `participation` /
-       `main_channel_replies` from `[integrations.slack_config]`) via Slack Connector live API.
-    2. Only after Slack confirms `context.enabled == true` with the expected owner ID, mints a
-       least-privilege `["context"]`-only bearer token into `<agent_instance_home>/secrets/`.
-    3. Registers the `slack:<id>` provider in AgentInstance `/api/v1/context/providers`
-       (preserving any other registered context providers).
+    When `slack_home` exists with `adapter.json`:
+    1. Applies `participation` (from `[integrations.slack_config]` or pack `[slack]` defaults,
+       e.g. `"ambient"`) and optional `main_channel_replies` via Slack Connector live API.
+    2. When `context_enabled` is not explicitly `false` and an owner Slack ID is known for
+       the exact Slack `team_id`: enables `context.enabled = true` + `owner_slack_user_id`,
+       mints a least-privilege `["context"]`-only bearer token into
+       `<agent_instance_home>/secrets/`, and registers `slack:<id>` in AgentInstance
+       `/api/v1/context/providers` (preserving other registered context providers).
     """
     if not use_live_cli or not local.slack_home or not local.slack_home.is_dir():
         return
@@ -566,15 +587,25 @@ def _reconcile_slack_context(
     if not (adapter_p.is_file() and slack_ep.is_file()):
         return
     slack_cfg = local.integration_config("slack")
-    if slack_cfg.get("context_enabled") is False:
-        return
+    pack_slack = dict(rendered.pack.slack_defaults) if rendered is not None else {}
+    want_context = slack_cfg.get("context_enabled") is not False
+    explicit_part = str(slack_cfg.get("participation") or "").strip()
+    if explicit_part and explicit_part not in ("mentions", "ambient"):
+        result.notes.append(
+            f"Ignored invalid [integrations.slack_config].participation {explicit_part!r}; expected 'ambient' or 'mentions'."
+        )
+        explicit_part = ""
+    desired_part = effective_slack_participation(local, pack_slack)
+    raw_mcr = slack_cfg.get("main_channel_replies", pack_slack.get("main_channel_replies"))
     try:
         disk_adapter = json.loads(adapter_p.read_text(encoding="utf-8"))
         ep_doc = json.loads(slack_ep.read_text(encoding="utf-8"))
     except Exception:
         return
-    owner_id = _discover_owner_slack_id(local, disk_adapter)
-    if not owner_id:
+    owner_id = _discover_owner_slack_id(local, disk_adapter) if want_context else ""
+    do_context = want_context and bool(owner_id)
+    has_slack_prefs = (desired_part in ("mentions", "ambient")) or isinstance(raw_mcr, list)
+    if not do_context and not has_slack_prefs:
         return
     sbase = str(ep_doc.get("base_url") or "").rstrip("/")
     if not sbase or not _is_loopback_url(sbase):
@@ -599,18 +630,17 @@ def _reconcile_slack_context(
         adapter_id = str(live_cfg.get("id") or adapter_id).strip()
         rev = live_cfg.get("revision")
         slack_changed = False
-        ctx = dict(live_cfg.get("context") or {})
-        if ctx.get("enabled") is not True or ctx.get("owner_slack_user_id") != owner_id:
-            ctx["enabled"] = True
-            ctx["owner_slack_user_id"] = owner_id
-            ctx.setdefault("thread_only_grants", False)
-            live_cfg["context"] = ctx
-            slack_changed = True
-        desired_part = str(slack_cfg.get("participation") or "").strip()
+        if do_context:
+            ctx = dict(live_cfg.get("context") or {})
+            if ctx.get("enabled") is not True or ctx.get("owner_slack_user_id") != owner_id:
+                ctx["enabled"] = True
+                ctx["owner_slack_user_id"] = owner_id
+                ctx.setdefault("thread_only_grants", False)
+                live_cfg["context"] = ctx
+                slack_changed = True
         if desired_part in ("mentions", "ambient") and live_cfg.get("participation") != desired_part:
             live_cfg["participation"] = desired_part
             slack_changed = True
-        raw_mcr = slack_cfg.get("main_channel_replies")
         if isinstance(raw_mcr, list):
             mcr = [str(x).strip() for x in raw_mcr if str(x).strip()]
             slack_sec = dict(live_cfg.get("slack") or {})
@@ -619,7 +649,7 @@ def _reconcile_slack_context(
                 live_cfg["slack"] = slack_sec
                 slack_changed = True
         if not slack_changed:
-            context_confirmed = True
+            context_confirmed = do_context
         elif rev is not None:
             body = json.dumps({"expected_revision": rev, "config": live_cfg}, indent=2).encode("utf-8")
             with tempfile.TemporaryDirectory() as td:
@@ -631,7 +661,7 @@ def _reconcile_slack_context(
                 )
                 if put_proc.returncode == 0:
                     result.changed_files.append(f"{adapter_p} (live API)")
-                    context_confirmed = True
+                    context_confirmed = do_context
                 else:
                     err = (put_proc.stderr or "").strip()[:180] or f"exit {put_proc.returncode}"
                     result.notes.append(f"Could not update Slack Connector config automatically ({err}).")
@@ -1621,7 +1651,7 @@ def apply_instance(
     all_conn_names = {str(spec["connection_name"]) for spec in pack.sidecars.values()}
     _reconcile_instance_config(local, rendered, all_conn_names, result, use_live_cli=use_live_cli)
     _ensure_acp_token(local, rendered, result, use_live_cli=use_live_cli)
-    _reconcile_slack_context(local, result, use_live_cli=use_live_cli)
+    _reconcile_slack_context(local, result, rendered=rendered, use_live_cli=use_live_cli)
     _reconcile_approval_policy_delegation(local, result, use_live_cli=use_live_cli)
     updated_ownership = _reconcile_runtime_trust(local, rendered, result, managed_by_rt, persist_state=_persist_ownership)
     _reconcile_vigil_tls_env(local, result)

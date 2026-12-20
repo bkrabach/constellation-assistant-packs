@@ -17,8 +17,11 @@ max_interrupts_per_day = 3
 briefing_times = ["08:00", "16:00"]
 
 [slack]
-# Keep false on loopback AgentInstance installs (enabling continuity requires
-# AgentInstance server.public_url + registered /api/v1/context/providers).
+# Applied automatically when [instance.attention] is configured in local.toml
+# (or override via [integrations.slack_config].participation = "ambient"|"mentions").
+participation = "ambient"
+# Default for template generation; live context auto-wiring is controlled by
+# [integrations.slack_config].context_enabled in local.toml.
 context_enabled = false
 autostart = true
 restart_on_failure = true
