@@ -29,7 +29,7 @@ slack_home = "~/Library/Application Support/acp-slack-adapter/assistant"
 # Optional Slack Connector overrides (defaults to participation = "ambient" from pack.toml):
 # [integrations.slack_config]
 # participation = "ambient"            # "ambient" | "mentions"
-# main_channel_replies = []            # ["*"] or specific Slack channel IDs
+# main_channel_replies = ["C0EXAMPLE"] # optional: ["*"] or specific Slack channel IDs (omit to keep existing)
 
 [owner]
 name = "Your Name"

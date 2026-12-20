@@ -565,6 +565,18 @@ def _check_instance_attention(local: LocalConfig) -> CheckResult | None:
             detail=f"Invalid AgentInstance config.json: {exc}",
         )
     if not isinstance(att, dict) or not att:
+        if local.attention:
+            cred_name = str(local.attention.get("credential_secret") or "attention-key")
+            return CheckResult(
+                name="instance_attention",
+                ok=False,
+                optional=True,
+                detail=f"[instance.attention] configured in local.toml but not applied in {cfg_path.name}",
+                remedy=(
+                    f"Ensure {local.agent_instance_home / 'secrets' / cred_name} exists (mode 0600) "
+                    f"and run `agent-pack apply --instance {local.slug}`."
+                ),
+            )
         return CheckResult(
             name="instance_attention",
             ok=True,
@@ -575,7 +587,7 @@ def _check_instance_attention(local: LocalConfig) -> CheckResult | None:
     model = str(att.get("model") or "unknown")
     cred_name = str(att.get("credential_secret") or "").strip()
     cred_path = local.agent_instance_home / "secrets" / cred_name if cred_name else None
-    if not cred_path or not cred_path.is_file() or not cred_path.read_text(encoding="utf-8").strip():
+    if not cred_path or not cred_path.is_file() or not cred_path.read_bytes().strip():
         return CheckResult(
             name="instance_attention",
             ok=False,
@@ -592,7 +604,7 @@ def _check_instance_attention(local: LocalConfig) -> CheckResult | None:
 
 
 def _check_slack_participation(local: LocalConfig) -> CheckResult | None:
-    """Report Slack Connector participation mode (ambient vs mentions) and main_channel_replies."""
+    """Report Slack Connector participation mode (ambient vs mentions) and drift from local.toml."""
     if not local.slack_home or not local.slack_home.is_dir():
         return None
     adapter_path = local.slack_home / "adapter.json"
@@ -602,9 +614,21 @@ def _check_slack_participation(local: LocalConfig) -> CheckResult | None:
         adapter = json.loads(adapter_path.read_text(encoding="utf-8"))
     except Exception:
         return None
+    if not isinstance(adapter, dict):
+        return None
     part = str(adapter.get("participation") or "mentions")
-    mcr = (adapter.get("slack") or {}).get("main_channel_replies") or []
+    slack_sec = adapter.get("slack") if isinstance(adapter.get("slack"), dict) else {}
+    mcr = slack_sec.get("main_channel_replies") or []
     mcr_note = f", main_channel_replies={len(mcr)}" if isinstance(mcr, list) and mcr else ""
+    desired = str(local.integration_config("slack").get("participation") or "").strip()
+    if desired in ("ambient", "mentions") and part != desired:
+        return CheckResult(
+            name="slack_participation",
+            ok=False,
+            optional=True,
+            detail=f"participation={part}{mcr_note} (local.toml requests {desired!r})",
+            remedy=f"Run `agent-pack apply --instance {local.slug}` to reconcile Slack participation.",
+        )
     return CheckResult(
         name="slack_participation",
         ok=True,

@@ -112,7 +112,7 @@ def _find_misplaced_approval_policy(node: Any, where: str) -> str | None:
 
 
 
-_SECRET_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SECRET_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _ATTENTION_KEYS = {
     "endpoint",
     "model",
@@ -129,6 +129,13 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _require_str(raw: dict[str, Any], key: str) -> str:
+    val = raw.get(key)
+    if not isinstance(val, str):
+        raise ValueError(f"[instance.attention].{key} must be a string.")
+    return val.strip()
+
+
 def validate_attention_config(raw: Any) -> dict[str, Any]:
     """Validate optional [instance.attention] matching AgentInstance attention.rs rules."""
     if raw is None:
@@ -143,13 +150,31 @@ def validate_attention_config(raw: Any) -> dict[str, Any]:
             f"Unknown [instance.attention] key(s): {', '.join(sorted(unknown))}. "
             f"Supported keys: {', '.join(sorted(_ATTENTION_KEYS))}."
         )
-    endpoint = str(raw.get("endpoint") or "").strip()
-    parsed = urlparse(endpoint)
-    is_loopback_http = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "::1", "localhost")
+    endpoint = _require_str(raw, "endpoint")
     if (
         not endpoint
-        or (parsed.scheme != "https" and not is_loopback_http)
-        or not parsed.hostname
+        or "?" in endpoint
+        or "#" in endpoint
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in endpoint)
+    ):
+        raise ValueError(
+            "[instance.attention].endpoint must be HTTPS or loopback HTTP without whitespace, URL credentials, query, or fragment."
+        )
+    parsed = urlparse(endpoint)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("[instance.attention].endpoint contains an invalid port.") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("[instance.attention].endpoint contains an out-of-range port.")
+    host = parsed.hostname or ""
+    if not host or "\\" in endpoint or any(ch in host for ch in (" ", "\t", "/", "\\")):
+        raise ValueError(
+            "[instance.attention].endpoint must have a valid hostname without whitespace or backslashes."
+        )
+    is_loopback_http = parsed.scheme == "http" and host in ("127.0.0.1", "::1", "localhost")
+    if (
+        (parsed.scheme != "https" and not is_loopback_http)
         or parsed.username is not None
         or parsed.password is not None
         or parsed.query
@@ -158,23 +183,23 @@ def validate_attention_config(raw: Any) -> dict[str, Any]:
         raise ValueError(
             "[instance.attention].endpoint must be HTTPS or loopback HTTP without URL credentials, query, or fragment."
         )
-    protocol = str(raw.get("protocol") or "").strip()
+    protocol = _require_str(raw, "protocol")
     if protocol not in ("system_one", "openai_decisions"):
         raise ValueError(
             f"Unsupported [instance.attention].protocol {protocol!r}; expected 'system_one' or 'openai_decisions'."
         )
-    auth = str(raw.get("auth") or "").strip()
+    auth = _require_str(raw, "auth")
     if auth not in ("bearer", "api-key"):
         raise ValueError(
             f"Unsupported [instance.attention].auth {auth!r}; expected 'bearer' or 'api-key'."
         )
-    model = str(raw.get("model") or "").strip()
-    if not model or len(model) > 200:
-        raise ValueError("[instance.attention].model must be a non-empty string (<= 200 chars).")
-    cred = str(raw.get("credential_secret") or "").strip()
+    model = _require_str(raw, "model")
+    if not model or len(model.encode("utf-8")) > 200:
+        raise ValueError("[instance.attention].model must be a non-empty string (<= 200 UTF-8 bytes).")
+    cred = _require_str(raw, "credential_secret")
     if not _SECRET_NAME_RE.match(cred):
         raise ValueError(
-            "[instance.attention].credential_secret must be a valid secret filename (1-128 chars: letters, digits, '_' or '-')."
+            "[instance.attention].credential_secret must be a valid secret filename (1-80 ASCII chars: letters, digits, '_' or '-')."
         )
     decisions_per_hour = raw.get("decisions_per_hour", 600)
     turns_per_hour = raw.get("turns_per_hour", 60)

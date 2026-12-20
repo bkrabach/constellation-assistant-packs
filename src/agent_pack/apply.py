@@ -258,11 +258,12 @@ def _compute_instance_config_update(
         cred_path = secrets_dir / cred_name
         if cred_path.is_file():
             _strip_auth_newlines(cred_path)
-        has_cred = cred_path.is_file() and bool(cred_path.read_text(encoding="utf-8").strip())
+        has_cred = cred_path.is_file() and bool(cred_path.read_bytes().strip())
         if not has_cred:
             if notes is not None:
                 notes.append(
-                    f"Skipped [instance.attention] in {cfg_path}: missing or empty credential secret {cred_path}."
+                    f"Skipped [instance.attention] in {cfg_path}: missing or empty credential secret {cred_path}. "
+                    f"Write the secret (mode 0600) and run `agent-pack apply --instance {local.slug}`."
                 )
         elif cfg.get("attention") != local.attention:
             cfg["attention"] = dict(local.attention)
@@ -588,7 +589,18 @@ def _reconcile_slack_context(
     slack_cfg = local.integration_config("slack")
     pack_slack = dict(rendered.pack.slack_defaults) if rendered is not None else {}
     want_context = slack_cfg.get("context_enabled") is not False
-    desired_part = str(slack_cfg.get("participation") or pack_slack.get("participation") or "").strip()
+    explicit_part = str(slack_cfg.get("participation") or "").strip()
+    if explicit_part and explicit_part not in ("mentions", "ambient"):
+        result.notes.append(
+            f"Ignored invalid [integrations.slack_config].participation {explicit_part!r}; expected 'ambient' or 'mentions'."
+        )
+        explicit_part = ""
+    # Only apply the pack's ambient default when the user explicitly opted into
+    # host-owned [instance.attention] (or set participation explicitly in local.toml),
+    # so existing installs without host attention are not surprise-flipped during sync.
+    desired_part = explicit_part or (
+        str(pack_slack.get("participation") or "").strip() if local.attention else ""
+    )
     raw_mcr = slack_cfg.get("main_channel_replies", pack_slack.get("main_channel_replies"))
     try:
         disk_adapter = json.loads(adapter_p.read_text(encoding="utf-8"))
@@ -601,10 +613,8 @@ def _reconcile_slack_context(
     if not do_context and not has_slack_prefs:
         return
     sbase = str(ep_doc.get("base_url") or "").rstrip("/")
-    if do_context and (not sbase or not _is_loopback_url(sbase)):
-        do_context = False
-        if not has_slack_prefs:
-            return
+    if not sbase or not _is_loopback_url(sbase):
+        return
 
     slack_bin = local.slack_home / "bin" / ("acp-slack-adapter.exe" if sys.platform == "win32" else "acp-slack-adapter")
     if not slack_bin.is_file():
