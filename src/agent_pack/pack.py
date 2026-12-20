@@ -318,14 +318,25 @@ def render_pack(pack: LoadedPack, local: LocalConfig) -> RenderedPack:
     instructions = "\n\n".join(chunks).strip() + "\n"
 
     enabled_monitors: list[dict[str, Any]] = []
+    reach_cfg = local.integration_config("reach_browser") if local.integration_enabled("reach_browser") else {}
+    raw_triage = reach_cfg.get("triage_services")
+    if isinstance(raw_triage, list):
+        triage_services = {str(s).strip().lower() for s in raw_triage if str(s).strip()}
+    elif isinstance(raw_triage, str):
+        triage_services = {s.strip().lower() for s in raw_triage.split(",") if s.strip()}
+    else:
+        triage_services = set()
     for m in pack.monitors:
         req = m.get("requires_integration")
         if req and not local.integration_enabled(str(req)):
             continue
+        req_triage = m.get("requires_triage_service")
+        if req_triage and str(req_triage).strip().lower() not in triage_services:
+            continue
         rendered_m = {
             k: (substitute_vars(v, variables) if isinstance(v, str) else v)
             for k, v in m.items()
-            if k != "requires_integration"
+            if k not in ("requires_integration", "requires_triage_service")
         }
         enabled_monitors.append(rendered_m)
 

@@ -63,6 +63,60 @@ account = "all"
 days_ahead = 7
 max_results = 20
 
+[[monitors]]
+id = "web-google-messages"
+requires_integration = "reach_browser"
+requires_triage_service = "google_messages"
+interval_minutes = 30
+timezone = "${timezone}"
+source_secret = "reach-browser-source"
+tool = "reach_web_inbox_triage"
+result_format = "json"
+compared_path = "/items"
+kind = "briefing"
+notify_on_first = false
+draft = false
+untrusted = true
+[monitors.arguments]
+service = "google_messages"
+max_items = 10
+
+[[monitors]]
+id = "web-linkedin-messaging"
+requires_integration = "reach_browser"
+requires_triage_service = "linkedin_messaging"
+interval_minutes = 60
+timezone = "${timezone}"
+source_secret = "reach-browser-source"
+tool = "reach_web_inbox_triage"
+result_format = "json"
+compared_path = "/items"
+kind = "briefing"
+notify_on_first = false
+draft = false
+untrusted = true
+[monitors.arguments]
+service = "linkedin_messaging"
+max_items = 10
+
+[[monitors]]
+id = "web-facebook-messenger"
+requires_integration = "reach_browser"
+requires_triage_service = "facebook_messenger"
+interval_minutes = 60
+timezone = "${timezone}"
+source_secret = "reach-browser-source"
+tool = "reach_web_inbox_triage"
+result_format = "json"
+compared_path = "/items"
+kind = "briefing"
+notify_on_first = false
+draft = false
+untrusted = true
+[monitors.arguments]
+service = "facebook_messenger"
+max_items = 10
+
 [sidecars.google_workspace]
 connection_name = "google-workspace"
 optional = false

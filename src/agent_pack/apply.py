@@ -1398,6 +1398,27 @@ def _build_sidecar_defs(
         venv_py = local.vigil_home / "venv" / ("Scripts/python.exe" if platform == "windows" else "bin/python")
         py_bin = str(venv_py) if venv_py.is_file() else sys.executable
         tok_name, _ = _sidecar_secret_names("reach_browser")
+        triage_list: list[str] = []
+        if "triage_services" in ucfg:
+            raw_triage = ucfg["triage_services"]
+            if isinstance(raw_triage, list):
+                triage_list = [str(x).strip().lower() for x in raw_triage if str(x).strip()]
+            elif isinstance(raw_triage, str):
+                triage_list = [x.strip().lower() for x in raw_triage.split(",") if x.strip()]
+            else:
+                raise ValueError("[integrations.reach_browser_config] triage_services must be a list of service names")
+            valid_triage = {"google_messages", "linkedin_messaging", "facebook_messenger"}
+            bad_triage = [s for s in triage_list if s not in valid_triage]
+            if bad_triage:
+                raise ValueError(
+                    f"[integrations.reach_browser_config] unknown triage_services {bad_triage}; "
+                    f"expected subset of {sorted(valid_triage)}"
+                )
+            if triage_list and not (ucfg.get("allowed_profile_ids") or ucfg.get("allowed_accounts")):
+                raise ValueError(
+                    "[integrations.reach_browser_config] triage_services requires allowed_profile_ids or "
+                    "allowed_accounts so background triage stays pinned to one explicit browser profile"
+                )
         env = {
             **base_env,
             "REACH_GUARD_PORT": str(spec["port"]),
@@ -1424,6 +1445,30 @@ def _build_sidecar_defs(
                     f"[integrations.reach_browser_config] {cfg_key} is set but empty; provide at least one entry or omit the key"
                 )
             env[env_key] = ",".join(items)
+        # Only provision the dedicated triage-only bearer token & Vigil source after allowlist validation succeeds.
+        if triage_list:
+            triage_tok_name, triage_auth_name = "reach-triage-token", "reach-triage-auth"
+            _ensure_bearer_secrets(secrets_dir, triage_tok_name, triage_auth_name)
+            env["REACH_TRIAGE_TOKEN_FILE"] = str(secrets_dir / triage_tok_name)
+            vigil_secrets = local.vigil_home / "secrets"
+            if local.vigil_home.is_dir():
+                vigil_secrets.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if os.name == "posix":
+                    os.chmod(vigil_secrets, 0o700)
+                _private_write_bytes(vigil_secrets / triage_auth_name, (secrets_dir / triage_auth_name).read_bytes(), 0o600)
+                source_doc = {
+                    "type": "http",
+                    "url": str(spec["url"]),
+                    "bearer_secret": triage_auth_name,
+                    "read_only_tools": ["reach_web_inbox_triage"],
+                }
+                _private_write_bytes(
+                    vigil_secrets / "reach-browser-source",
+                    (json.dumps(source_doc, indent=2) + "\n").encode("utf-8"),
+                    0o600,
+                )
+            elif notes is not None:
+                notes.append("vigil_home does not exist yet; skipped writing reach-browser-source monitor secret.")
         if local.integration_enabled("team_pulse"):
             tp = local.integration_config("team_pulse")
             if tp.get("base_url") and tp.get("resource"):

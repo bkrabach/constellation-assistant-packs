@@ -70,6 +70,11 @@ workiq_js = ""  # Optional explicit @microsoft/workiq/bin/workiq.js path
 [integrations.reach_browser_config]
 port = 7334
 link_file = "~/Library/Application Support/Reach/assistant-browser-link.json"
+# Optional: restrict Reach to specific personal/work Edge profiles:
+# allowed_profile_ids = []
+# allowed_accounts = []
+# Optional: enable proactive read-only web messaging triage monitors (sends stay approval-gated):
+# triage_services = ["google_messages", "linkedin_messaging", "facebook_messenger"]
 
 # Optional: only enable if your team runs a deployment of
 # https://github.com/microsoft/amplifier-bundle-team-pulse

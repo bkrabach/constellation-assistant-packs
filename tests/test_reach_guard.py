@@ -52,7 +52,10 @@ class ReachGuardTests(unittest.TestCase):
     def test_team_pulse_tools_disabled_unless_env_configured(self) -> None:
         guard = _load_guard("reach_guard_test_2")
         tool_names = [t["name"] for t in guard.active_tools()]
-        self.assertEqual(tool_names, ["reach_browser_read", "reach_browser_act", "reach_interrupt"])
+        self.assertEqual(
+            tool_names,
+            ["reach_browser_read", "reach_browser_act", "reach_web_inbox_triage", "reach_interrupt"],
+        )
 
     def test_tls_fingerprint_parsing_and_validation(self) -> None:
         import json
