@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from .pack import LocalConfig, config_dir_for, load_local_config, load_pack, render_pack
+from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
 from .upgrade import check_component_versions
 
 
@@ -595,6 +595,24 @@ def _check_instance_attention(local: LocalConfig) -> CheckResult | None:
             detail=f"{proto} ({model}) configured, but credential secret {cred_name!r} is missing or empty",
             remedy=f"Write the attention API key to {local.agent_instance_home / 'secrets' / (cred_name or 'attention-key')} (mode 0600).",
         )
+    if local.attention:
+        mismatches = [
+            k for k, v in local.attention.items()
+            if att.get(k) != v
+        ]
+        if "uncertain_turns_per_hour" not in local.attention and att.get("uncertain_turns_per_hour") is not None:
+            mismatches.append("uncertain_turns_per_hour")
+        if mismatches:
+            return CheckResult(
+                name="instance_attention",
+                ok=False,
+                optional=True,
+                detail=(
+                    f"enabled ({proto}, model={model}, secret={cred_name}) "
+                    f"but differs from [instance.attention] in local.toml ({', '.join(mismatches)})"
+                ),
+                remedy=f"Run `agent-pack apply --instance {local.slug}` to reconcile AgentInstance attention.",
+            )
     return CheckResult(
         name="instance_attention",
         ok=True,
@@ -603,8 +621,11 @@ def _check_instance_attention(local: LocalConfig) -> CheckResult | None:
     )
 
 
-def _check_slack_participation(local: LocalConfig) -> CheckResult | None:
-    """Report Slack Connector participation mode (ambient vs mentions) and drift from local.toml."""
+def _check_slack_participation(
+    local: LocalConfig,
+    rendered: RenderedPack | None = None,
+) -> CheckResult | None:
+    """Report Slack Connector participation mode (ambient vs mentions) and drift from effective config."""
     if not local.slack_home or not local.slack_home.is_dir():
         return None
     adapter_path = local.slack_home / "adapter.json"
@@ -620,13 +641,14 @@ def _check_slack_participation(local: LocalConfig) -> CheckResult | None:
     slack_sec = adapter.get("slack") if isinstance(adapter.get("slack"), dict) else {}
     mcr = slack_sec.get("main_channel_replies") or []
     mcr_note = f", main_channel_replies={len(mcr)}" if isinstance(mcr, list) and mcr else ""
-    desired = str(local.integration_config("slack").get("participation") or "").strip()
-    if desired in ("ambient", "mentions") and part != desired:
+    pack_slack = dict(rendered.pack.slack_defaults) if rendered is not None else {}
+    desired = effective_slack_participation(local, pack_slack)
+    if desired and part != desired:
         return CheckResult(
             name="slack_participation",
             ok=False,
             optional=True,
-            detail=f"participation={part}{mcr_note} (local.toml requests {desired!r})",
+            detail=f"participation={part}{mcr_note} (effective config expects {desired!r})",
             remedy=f"Run `agent-pack apply --instance {local.slug}` to reconcile Slack participation.",
         )
     return CheckResult(
@@ -703,7 +725,7 @@ def verify_instance(
     slack_ctx = _check_slack_context(local)
     if slack_ctx is not None:
         report.checks.append(slack_ctx)
-    slack_part = _check_slack_participation(local)
+    slack_part = _check_slack_participation(local, rendered=rendered)
     if slack_part is not None:
         report.checks.append(slack_part)
     inst_att = _check_instance_attention(local)

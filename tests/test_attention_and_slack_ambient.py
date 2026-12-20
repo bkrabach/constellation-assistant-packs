@@ -354,6 +354,32 @@ class AttentionAndSlackAmbientTests(unittest.TestCase):
             assert c_part_ok is not None
             self.assertTrue(c_part_ok.ok)
 
+            # Installed attention value drift (model mismatch) -> ok=False
+            local.attention = validate_attention_config({
+                "endpoint": "http://127.0.0.1:18741/v1/systemone",
+                "model": "new-model",
+                "protocol": "system_one",
+                "auth": "bearer",
+                "credential_secret": "s1",
+            })
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 3, "config": {"attention": {**local.attention, "model": "old-model"}}}),
+                encoding="utf-8",
+            )
+            c_att_val_drift = _check_instance_attention(local)
+            assert c_att_val_drift is not None
+            self.assertFalse(c_att_val_drift.ok)
+            self.assertIn("differs from [instance.attention]", c_att_val_drift.detail)
+
+            # Effective attention-gated pack default ("ambient") drift when adapter is still "mentions"
+            rendered = render_pack(load_pack(REPO_ROOT / "packs/personal-assistant"), local)
+            local.integrations = {}
+            (slack_home / "adapter.json").write_text(json.dumps({"participation": "mentions"}), encoding="utf-8")
+            c_part_pack_drift = _check_slack_participation(local, rendered=rendered)
+            assert c_part_pack_drift is not None
+            self.assertFalse(c_part_pack_drift.ok)
+            self.assertIn("ambient", c_part_pack_drift.detail)
+
     def test_personal_assistant_pack_includes_shared_channel_etiquette(self) -> None:
         pack = load_pack(REPO_ROOT / "packs/personal-assistant")
         self.assertEqual(pack.slack_defaults.get("participation"), "ambient")

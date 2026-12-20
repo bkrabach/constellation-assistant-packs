@@ -484,3 +484,23 @@ def render_pack(pack: LoadedPack, local: LocalConfig) -> RenderedPack:
         allowed_mcp_mutations=allowed_mcp_mutations,
         managed_sidecar_mutations=managed_sidecar_mutations,
     )
+
+
+def effective_slack_participation(
+    local: LocalConfig,
+    pack_slack_defaults: dict[str, Any] | None = None,
+) -> str:
+    """Resolve effective Slack participation mode shared by apply and verify.
+
+    Explicit `[integrations.slack_config].participation` always wins. Otherwise,
+    a pack's default (e.g. `"ambient"`) applies only when `[instance.attention]`
+    is configured in `local.toml`.
+    """
+    explicit = str(local.integration_config("slack").get("participation") or "").strip()
+    if explicit in ("mentions", "ambient"):
+        return explicit
+    if local.attention and isinstance(pack_slack_defaults, dict):
+        default_part = str(pack_slack_defaults.get("participation") or "").strip()
+        if default_part in ("mentions", "ambient"):
+            return default_part
+    return ""

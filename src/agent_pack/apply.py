@@ -18,7 +18,7 @@ import tomllib
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from .pack import LocalConfig, RenderedPack, config_dir_for, load_local_config, load_pack, render_pack
+from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
 from .platform import (
     default_env_path,
     default_service_dir,
@@ -595,12 +595,7 @@ def _reconcile_slack_context(
             f"Ignored invalid [integrations.slack_config].participation {explicit_part!r}; expected 'ambient' or 'mentions'."
         )
         explicit_part = ""
-    # Only apply the pack's ambient default when the user explicitly opted into
-    # host-owned [instance.attention] (or set participation explicitly in local.toml),
-    # so existing installs without host attention are not surprise-flipped during sync.
-    desired_part = explicit_part or (
-        str(pack_slack.get("participation") or "").strip() if local.attention else ""
-    )
+    desired_part = effective_slack_participation(local, pack_slack)
     raw_mcr = slack_cfg.get("main_channel_replies", pack_slack.get("main_channel_replies"))
     try:
         disk_adapter = json.loads(adapter_p.read_text(encoding="utf-8"))
