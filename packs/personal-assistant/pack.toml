@@ -17,6 +17,10 @@ max_interrupts_per_day = 3
 briefing_times = ["08:00", "16:00"]
 
 [slack]
+# Sit in joined channels as an ambient teammate (decide whether to speak or pass)
+# instead of requiring @mentions. Pair with [instance.attention] in local.toml for
+# fast System-1 host-owned gating.
+participation = "ambient"
 # Keep false on loopback AgentInstance installs (enabling continuity requires
 # AgentInstance server.public_url + registered /api/v1/context/providers).
 context_enabled = false

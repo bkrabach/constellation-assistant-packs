@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import tomllib
+from urllib.parse import urlparse
 from typing import Any
 
 from .platform import default_config_root
@@ -41,6 +42,7 @@ class LocalConfig:
     node_bin: str = ""
     integrations: dict[str, Any] = field(default_factory=dict)
     policy: dict[str, Any] = field(default_factory=dict)
+    attention: dict[str, Any] = field(default_factory=dict)
     local_instructions_path: Path | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -109,6 +111,96 @@ def _find_misplaced_approval_policy(node: Any, where: str) -> str | None:
     return None
 
 
+
+_SECRET_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_ATTENTION_KEYS = {
+    "endpoint",
+    "model",
+    "protocol",
+    "auth",
+    "credential_secret",
+    "decisions_per_hour",
+    "turns_per_hour",
+    "uncertain_turns_per_hour",
+}
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def validate_attention_config(raw: Any) -> dict[str, Any]:
+    """Validate optional [instance.attention] matching AgentInstance attention.rs rules."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("[instance.attention] in local.toml must be a TOML table.")
+    if not raw:
+        return {}
+    unknown = set(raw) - _ATTENTION_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unknown [instance.attention] key(s): {', '.join(sorted(unknown))}. "
+            f"Supported keys: {', '.join(sorted(_ATTENTION_KEYS))}."
+        )
+    endpoint = str(raw.get("endpoint") or "").strip()
+    parsed = urlparse(endpoint)
+    is_loopback_http = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "::1", "localhost")
+    if (
+        not endpoint
+        or (parsed.scheme != "https" and not is_loopback_http)
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "[instance.attention].endpoint must be HTTPS or loopback HTTP without URL credentials, query, or fragment."
+        )
+    protocol = str(raw.get("protocol") or "").strip()
+    if protocol not in ("system_one", "openai_decisions"):
+        raise ValueError(
+            f"Unsupported [instance.attention].protocol {protocol!r}; expected 'system_one' or 'openai_decisions'."
+        )
+    auth = str(raw.get("auth") or "").strip()
+    if auth not in ("bearer", "api-key"):
+        raise ValueError(
+            f"Unsupported [instance.attention].auth {auth!r}; expected 'bearer' or 'api-key'."
+        )
+    model = str(raw.get("model") or "").strip()
+    if not model or len(model) > 200:
+        raise ValueError("[instance.attention].model must be a non-empty string (<= 200 chars).")
+    cred = str(raw.get("credential_secret") or "").strip()
+    if not _SECRET_NAME_RE.match(cred):
+        raise ValueError(
+            "[instance.attention].credential_secret must be a valid secret filename (1-128 chars: letters, digits, '_' or '-')."
+        )
+    decisions_per_hour = raw.get("decisions_per_hour", 600)
+    turns_per_hour = raw.get("turns_per_hour", 60)
+    if not _is_strict_int(decisions_per_hour) or not (1 <= decisions_per_hour <= 10000):
+        raise ValueError("[instance.attention].decisions_per_hour must be an integer between 1 and 10000.")
+    if not _is_strict_int(turns_per_hour) or not (1 <= turns_per_hour <= 1000):
+        raise ValueError("[instance.attention].turns_per_hour must be an integer between 1 and 1000.")
+    out: dict[str, Any] = {
+        "endpoint": endpoint,
+        "model": model,
+        "protocol": protocol,
+        "auth": auth,
+        "credential_secret": cred,
+        "decisions_per_hour": decisions_per_hour,
+        "turns_per_hour": turns_per_hour,
+    }
+    if "uncertain_turns_per_hour" in raw and raw["uncertain_turns_per_hour"] is not None:
+        uncertain = raw["uncertain_turns_per_hour"]
+        if not _is_strict_int(uncertain) or not (0 <= uncertain <= turns_per_hour):
+            raise ValueError(
+                "[instance.attention].uncertain_turns_per_hour must be an integer between 0 and turns_per_hour."
+            )
+        out["uncertain_turns_per_hour"] = uncertain
+    return out
+
+
 def load_local_config(path: Path) -> LocalConfig:
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
     inst = raw.get("instance") or {}
@@ -158,6 +250,7 @@ def load_local_config(path: Path) -> LocalConfig:
         node_bin=str(_expand(node_bin)) if node_bin else "",
         integrations=integrations,
         policy=policy,
+        attention=validate_attention_config(inst.get("attention")),
         local_instructions_path=local_instr if local_instr.is_file() else None,
         raw=raw,
     )

@@ -13,6 +13,24 @@ agent_instance_home = "~/Library/Application Support/AgentInstance/assistant"
 vigil_home = "~/.local/share/vigil/assistant"
 slack_home = "~/Library/Application Support/acp-slack-adapter/assistant"
 
+# Optional host-owned System-1 attention gate (AgentInstance _amplifier/attention).
+# Enables fast ambient engage/hold/uncertain social gating in Slack without the
+# slow 2-turn full-model fallback. Save the bearer/api-key credential in
+# `<agent_instance_home>/secrets/<credential_secret>` (mode 0600).
+# [instance.attention]
+# endpoint = "https://api.openai.com/v1/decisions"   # or loopback "http://127.0.0.1:18741/v1/systemone"
+# model = "gpt-6-luna"                                # or "h2oai/h2o-lightning-4b"
+# protocol = "openai_decisions"                       # "openai_decisions" | "system_one"
+# auth = "bearer"                                     # "bearer" | "api-key"
+# credential_secret = "openai-decisions-key"
+# decisions_per_hour = 600
+# turns_per_hour = 60
+#
+# Optional Slack Connector overrides (defaults to participation = "ambient" from pack.toml):
+# [integrations.slack_config]
+# participation = "ambient"            # "ambient" | "mentions"
+# main_channel_replies = []            # ["*"] or specific Slack channel IDs
+
 [owner]
 name = "Your Name"
 email = "you@example.com"
