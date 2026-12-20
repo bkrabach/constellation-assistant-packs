@@ -599,3 +599,101 @@ def microsoft_setup(
         return
     click.echo(f"One-time setup URL (valid {expires_in}s):\n{setup_url}")
     click.echo(f"\nRemote host tip: forward port {port} from your laptop (`ssh -L {port}:127.0.0.1:{port} <host>`) before opening.")
+
+
+@main.command()
+@click.option("--name", required=True, help="Assistant display name (e.g., Nova).")
+@click.option("--pack", default="packs/google-workspace", show_default=True, help="Pack path inside the packs repository.")
+@click.option("--slug", default=None, help="Optional lowercase slug (defaults to slugified --name).")
+@click.option("--owner-name", default=None, help="Owner display name (auto-detected from git/OS if omitted).")
+@click.option("--owner-email", default=None, help="Owner email (auto-detected from git if omitted).")
+@click.option("--timezone", default=None, help="IANA timezone (auto-detected from OS if omitted).")
+@click.option("--repo", "repo_path", type=click.Path(path_type=Path), default=None, help="Local packs repo path.")
+@click.option("--config-root", type=click.Path(path_type=Path), default=None, help="Override ~/.config/agent-pack root.")
+@click.option("--agent-instance-home", type=click.Path(path_type=Path), default=None, help="Override Agent Instance home.")
+@click.option("--vigil-home", type=click.Path(path_type=Path), default=None, help="Override Vigil home.")
+@click.option("--slack-home", type=click.Path(path_type=Path), default=None, help="Override Slack Connector home.")
+@click.option("--slack/--no-slack", "enable_slack", default=True, show_default=True, help="Install and wire Slack Connector.")
+@click.option("--slack-tls", is_flag=True, help="Provision local per-installation TLS certs during Slack native-setup (--tls).")
+@click.option("--workiq/--no-workiq", default=None, help="Enable Microsoft 365 WorkIQ integration.")
+@click.option("--google-workspace/--no-google-workspace", "google_workspace", default=None, help="Enable Google Workspace / Gmail.")
+@click.option("--microsoft-personal/--no-microsoft-personal", "microsoft_personal", default=None, help="Enable Personal Microsoft (consumers).")
+@click.option("--dev-relay/--no-dev-relay", "dev_relay", default=None, help="Enable Bot-to-Dev Worker Relay MCP.")
+@click.option("--reach/--no-reach", default=None, help="Enable guarded browser integration.")
+@click.option("--github/--no-github", default=None, help="Enable read-only GitHub integration.")
+@click.option("--approval-policy", type=click.Choice(["ask", "auto"]), default="ask", show_default=True, help="Tool write approval policy.")
+@click.option("--overwrite-config", is_flag=True, help="Overwrite an existing local.toml.")
+@click.option("--dry-run", is_flag=True, help="Preview all bootstrap steps without modifying files or installing binaries.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON output.")
+def bootstrap(
+    name: str,
+    pack: str,
+    slug: str | None,
+    owner_name: str | None,
+    owner_email: str | None,
+    timezone: str | None,
+    repo_path: Path | None,
+    config_root: Path | None,
+    agent_instance_home: Path | None,
+    vigil_home: Path | None,
+    slack_home: Path | None,
+    enable_slack: bool,
+    slack_tls: bool,
+    workiq: bool | None,
+    google_workspace: bool | None,
+    microsoft_personal: bool | None,
+    dev_relay: bool | None,
+    reach: bool | None,
+    github: bool | None,
+    approval_policy: str,
+    overwrite_config: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> None:
+    """Install, wire, apply, and verify Agent Instance + Vigil + optional Slack Connector in one pass."""
+    from .bootstrap import bootstrap_assistant
+
+    overrides = {
+        k: v
+        for k, v in (
+            ("workiq", workiq),
+            ("google_workspace", google_workspace),
+            ("microsoft_personal", microsoft_personal),
+            ("dev_relay", dev_relay),
+            ("reach_browser", reach),
+            ("github", github),
+        )
+        if v is not None
+    }
+    report = bootstrap_assistant(
+        name=name,
+        pack=pack,
+        slug=slug,
+        owner_name=owner_name,
+        owner_email=owner_email,
+        timezone=timezone,
+        repo_path=repo_path,
+        config_root=config_root,
+        agent_instance_home=agent_instance_home,
+        vigil_home=vigil_home,
+        slack_home=slack_home,
+        enable_slack=enable_slack,
+        slack_tls=slack_tls,
+        integrations=overrides or None,
+        approval_policy=approval_policy,
+        overwrite_config=overwrite_config,
+        dry_run=dry_run,
+    )
+    if as_json:
+        click.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        header = f"Bootstrap {'dry-run ' if dry_run else ''}for {report.instance_name} ({report.slug}) [{report.pack}]"
+        click.echo(header)
+        for s in report.steps:
+            click.echo(f"  [{s.status.upper():17s}] {s.name:20s} {s.detail}")
+        if report.next_steps:
+            click.echo("\nNext steps:")
+            for idx, step in enumerate(report.next_steps, 1):
+                click.echo(f"  {idx}. {step}")
+    if not report.ok:
+        raise SystemExit(1)

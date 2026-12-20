@@ -57,8 +57,9 @@ Your personal configuration lives outside the git checkout at `~/.config/agent-p
 ## CLI Commands
 
 ```bash
-agent-pack doctor                      # Check local prerequisites
-agent-pack init --repo <path>          # Interactive onboarding + install 30-min auto-sync
+agent-pack doctor                          # Check local prerequisites
+agent-pack bootstrap --name <Name>         # One-command idempotent install & wiring (Instance + Vigil + optional Slack + pack)
+agent-pack init --repo <path>              # Interactive onboarding + install 30-min auto-sync
 agent-pack apply --instance <slug>     # Re-render and apply immediately
 agent-pack sync --instance <slug>      # git pull --ff-only + apply if commit changed
 agent-pack status --instance <slug>    # Show synced commit, pack version, and auto-sync state
