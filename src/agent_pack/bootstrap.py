@@ -517,7 +517,7 @@ def _wire_slack_to_instance(
         fallback = json.loads(json.dumps(doc))
         fallback["context"]["enabled"] = False
         if _run_slack_config_offline(slack_bin, slack_home, fallback, runner).returncode == 0:
-            return "wired Slack -> Agent Instance (context deferred until first start on <=0.18.5 connector)"
+            return "wired Slack -> Agent Instance (context deferred until first start on <0.18.6 connector)"
     raise RuntimeError(f"acp-slack-adapter config set failed: {(proc.stderr or proc.stdout).strip()[:300]}")
 
 
@@ -753,7 +753,7 @@ def _install_slack_step(
             if proc.returncode != 0:
                 err = (proc.stderr or proc.stdout).strip()[:400]
                 if slack_tls and ("--tls" in err or "unexpected argument" in err.lower()):
-                    raise RuntimeError(f"Installed Slack Connector {rel.get('tag_name')} does not support --tls yet (requires >0.18.5): {err}")
+                    raise RuntimeError(f"Installed Slack Connector {rel.get('tag_name')} does not support --tls (requires >=0.18.6): {err}")
                 raise RuntimeError(err or f"exit {proc.returncode}")
         detail = _wire_slack_to_instance(s_home, inst_home, name, plat, runner)
         next_step = f"Connect Slack workspace: {slack_bin} --home {s_home} native-start --request-id <UUID> --no-browser"
