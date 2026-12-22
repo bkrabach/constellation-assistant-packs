@@ -17,6 +17,7 @@ from agent_pack.upgrade import (
     _ScopedAuthRedirectHandler,
     _bridge_venv_python,
     _github_headers,
+    _is_file_lock_available,
     _upgrade_slack_connector,
     is_outdated,
     parse_semver,
@@ -344,6 +345,7 @@ class UpgradeTests(unittest.TestCase):
 
         cases = [
             ("linux", "systemd_user", "acp-slack-adapter-test.service", "acp-slack-adapter", ["systemctl", "--user", "stop", "--", "acp-slack-adapter-test.service"]),
+            ("macos", "launch_agent", "acp-slack-adapter-test-mac", "acp-slack-adapter", ["launchctl", "bootout", "gui/501/acp-slack-adapter-test-mac"]),
             ("windows", "scheduled_task", "acp-slack-adapter-test-task", "acp-slack-adapter.exe", ["schtasks", "/End", "/TN", "acp-slack-adapter-test-task"]),
         ]
         for plat, manager, svc_name, bin_name, expected_os_cmd in cases:
@@ -367,7 +369,6 @@ class UpgradeTests(unittest.TestCase):
                     cmds.append(cmd)
                     if "native-status" in cmd:
                         status_calls += 1
-                        # First call (pre-check) + second call (first poll) report starting_or_unknown; third confirms inactive
                         st = "inactive" if status_calls >= 3 else "starting_or_unknown"
                         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"state": st}), stderr="")
                     if "native-stop" in cmd:
@@ -385,12 +386,109 @@ class UpgradeTests(unittest.TestCase):
                 with (
                     patch("agent_pack.upgrade._slack_asset_suffix", return_value=("test-triple", ".zip")),
                     patch("agent_pack.upgrade.subprocess.run", side_effect=fake_run),
+                    patch("agent_pack.upgrade.os.getuid", return_value=501, create=True),
                     patch("agent_pack.upgrade.time.sleep"),
                 ):
                     res = _upgrade_slack_connector(local, v, plat, 30.0, fetch, lambda _u, _t: archive)
                 self.assertEqual(res.action, "upgraded")
                 self.assertIn(expected_os_cmd, cmds)
                 self.assertEqual(old_bin.read_bytes(), b"FRESH_BIN_0_18_6")
+
+    def test_slack_upgrade_blocks_force_stop_on_malformed_sha_permission_errors_and_active_worker_locks(self) -> None:
+        from unittest.mock import patch
+        import subprocess
+
+        # 1. Malformed (non-64-hex) pinned SHA does NOT qualify as confirmed drift
+        with tempfile.TemporaryDirectory() as td:
+            local = self._make_slack_local(Path(td))
+            assert local.slack_home is not None
+            req_id = str(uuid.uuid4())
+            old_bin = self._setup_native_slack(local.slack_home, bin_bytes=b"BIN_A", req_id=req_id, manager="systemd_user", svc_name="acp-slack-adapter-test.service")
+            (local.slack_home / "native-manager" / "requests" / f"{req_id}.json").write_text(
+                json.dumps({"binding": {"binary_sha256": "truncated"}}), encoding="utf-8"
+            )
+            archive, sha = self._make_slack_zip(b"BIN_B")
+            fetch = self._slack_release_fetcher("x86_64-unknown-linux-gnu", sha, tag="v0.18.6")
+            v = ComponentVersion("slack-connector", "0.18.5", "0.18.6", "outdated", str(old_bin), "")
+
+            def fake_stop_drift_msg(cmd: list[str], **_kwargs):
+                if "native-status" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"state":"ready"}', stderr="")
+                if "native-stop" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Managed executable changed")
+                raise AssertionError(f"must not force-stop with malformed pinned SHA: {cmd}")
+
+            with (
+                patch("agent_pack.upgrade._slack_asset_suffix", return_value=("x86_64-unknown-linux-gnu", ".zip")),
+                patch("agent_pack.upgrade.subprocess.run", side_effect=fake_stop_drift_msg),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Managed executable changed"):
+                    _upgrade_slack_connector(local, v, "linux", 30.0, fetch, lambda _u, _t: archive)
+
+        # 2. Even with confirmed drift, non-drift refusal (worker active) OR held worker.lock blocks force-stop
+        with tempfile.TemporaryDirectory() as td:
+            local = self._make_slack_local(Path(td))
+            assert local.slack_home is not None
+            old_bin = self._setup_native_slack(
+                local.slack_home,
+                bin_bytes=b"DRIFTED_BIN",
+                pinned_bytes=b"OLD_PINNED",
+                manager="systemd_user",
+                svc_name="acp-slack-adapter-test.service",
+            )
+            archive, sha = self._make_slack_zip(b"NEW_BIN")
+            fetch = self._slack_release_fetcher("x86_64-unknown-linux-gnu", sha, tag="v0.18.6")
+            v = ComponentVersion("slack-connector", "0.18.5", "0.18.6", "outdated", str(old_bin), "")
+
+            def fake_worker_active(cmd: list[str], **_kwargs):
+                if "native-status" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"state":"ready"}', stderr="")
+                if "native-stop" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Native update worker is active")
+                raise AssertionError(f"must not force-stop while update worker is active: {cmd}")
+
+            with (
+                patch("agent_pack.upgrade._slack_asset_suffix", return_value=("x86_64-unknown-linux-gnu", ".zip")),
+                patch("agent_pack.upgrade.subprocess.run", side_effect=fake_worker_active),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Native update worker is active"):
+                    _upgrade_slack_connector(local, v, "linux", 30.0, fetch, lambda _u, _t: archive)
+
+            # Held worker.lock blocks force-stop even if stderr claims drift
+            def fake_drift_with_lock(cmd: list[str], **_kwargs):
+                if "native-status" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"state":"ready"}', stderr="")
+                if "native-stop" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Managed executable changed")
+                raise AssertionError(f"must not force-stop when worker.lock is held: {cmd}")
+
+            with (
+                patch("agent_pack.upgrade._slack_asset_suffix", return_value=("x86_64-unknown-linux-gnu", ".zip")),
+                patch("agent_pack.upgrade.subprocess.run", side_effect=fake_drift_with_lock),
+                patch("agent_pack.upgrade._is_file_lock_available", side_effect=lambda p: p.name != "worker.lock"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Managed executable changed"):
+                    _upgrade_slack_connector(local, v, "linux", 30.0, fetch, lambda _u, _t: archive)
+
+        # 3. PermissionError on enrollment.json fails closed; PermissionError on service.lock returns False
+        with tempfile.TemporaryDirectory() as td:
+            local = self._make_slack_local(Path(td))
+            assert local.slack_home is not None
+            old_bin = self._setup_native_slack(local.slack_home, bin_bytes=b"OLD_BIN", manager="systemd_user", svc_name="acp-slack-adapter-test.service")
+            archive, sha = self._make_slack_zip(b"NEW_BIN")
+            fetch = self._slack_release_fetcher("x86_64-unknown-linux-gnu", sha, tag="v0.18.6")
+            v = ComponentVersion("slack-connector", "0.18.5", "0.18.6", "outdated", str(old_bin), "")
+            with (
+                patch("agent_pack.upgrade._slack_asset_suffix", return_value=("x86_64-unknown-linux-gnu", ".zip")),
+                patch.object(Path, "read_text", side_effect=PermissionError("denied")),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Malformed or inaccessible"):
+                    _upgrade_slack_connector(local, v, "linux", 30.0, fetch, lambda _u, _t: archive)
+            self.assertEqual(old_bin.read_bytes(), b"OLD_BIN")
+
+            lock_path = local.slack_home / "service.lock"
+            with patch.object(Path, "open", side_effect=PermissionError("denied")):
+                self.assertFalse(_is_file_lock_available(lock_path))
 
     def test_slack_upgrade_aborts_if_drifted_service_never_becomes_inactive(self) -> None:
         from unittest.mock import patch
@@ -428,11 +526,11 @@ class UpgradeTests(unittest.TestCase):
                     _upgrade_slack_connector(local, v, "macos", 30.0, fetch, lambda _u, _t: archive)
             self.assertEqual(old_bin.read_bytes(), b"DRIFTED_BIN")
 
-    def test_slack_upgrade_rolls_back_on_failed_start_when_inactive_and_skips_when_uncertain(self) -> None:
+    def test_slack_upgrade_rollback_fences_failed_start_and_never_downgrades_on_same_bytes_force(self) -> None:
         from unittest.mock import patch
         import subprocess
 
-        # Case 1: native-start returns empty output and service is confirmed inactive -> rolls back to .prev
+        # Case 1: failed native-start with confirmed inactive -> fences via native-stop on NEW binary, then restores OLD bytes and starts
         with tempfile.TemporaryDirectory() as td:
             local = self._make_slack_local(Path(td))
             assert local.slack_home is not None
@@ -440,20 +538,27 @@ class UpgradeTests(unittest.TestCase):
             archive, sha = self._make_slack_zip(b"BROKEN_BIN_0_18_6")
             fetch = self._slack_release_fetcher("x86_64-unknown-linux-gnu", sha, tag="v0.18.6")
             v = ComponentVersion("slack-connector", "0.18.5", "0.18.6", "outdated", str(old_bin), "")
-            start_bytes: list[bytes] = []
+            trace: list[tuple[str, bytes]] = []
+            fenced_new_start = False
 
             def fake_rollback(cmd: list[str], **_kwargs):
+                nonlocal fenced_new_start
+                cur = old_bin.read_bytes()
                 if "native-status" in cmd:
-                    # Pre-check ready; post-failed-start confirmed inactive
-                    st = "inactive" if start_bytes else "ready"
+                    st = "inactive" if any(op == "start" for op, _ in trace) else "ready"
                     return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"state": st}), stderr="")
                 if "native-stop" in cmd:
+                    trace.append(("stop", cur))
+                    if cur == b"BROKEN_BIN_0_18_6":
+                        fenced_new_start = True
                     return subprocess.CompletedProcess(cmd, 0, stdout='{"state":"inactive"}', stderr="")
                 if "native-start" in cmd:
-                    cur = old_bin.read_bytes()
-                    start_bytes.append(cur)
+                    trace.append(("start", cur))
                     if cur == b"BROKEN_BIN_0_18_6":
                         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    # Upstream would refuse if the unfinished start on BROKEN_BIN was not fenced first
+                    if not fenced_new_start:
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Previous native start is unresolved")
                     return subprocess.CompletedProcess(cmd, 0, stdout='{"state":"ready"}', stderr="")
                 raise AssertionError(f"unexpected cmd: {cmd}")
 
@@ -461,13 +566,48 @@ class UpgradeTests(unittest.TestCase):
                 patch("agent_pack.upgrade._slack_asset_suffix", return_value=("x86_64-unknown-linux-gnu", ".zip")),
                 patch("agent_pack.upgrade.subprocess.run", side_effect=fake_rollback),
             ):
-                with self.assertRaisesRegex(RuntimeError, "rolled back to .prev and restarted"):
+                with self.assertRaisesRegex(RuntimeError, "fenced failed start, rolled back to prior binary"):
                     _upgrade_slack_connector(local, v, "linux", 30.0, fetch, lambda _u, _t: archive)
-            self.assertEqual(start_bytes, [b"BROKEN_BIN_0_18_6", b"OLD_BIN_0_18_5"])
+            self.assertEqual(
+                trace,
+                [
+                    ("stop", b"OLD_BIN_0_18_5"),
+                    ("start", b"BROKEN_BIN_0_18_6"),
+                    ("stop", b"BROKEN_BIN_0_18_6"),
+                    ("start", b"OLD_BIN_0_18_5"),
+                ],
+            )
             self.assertEqual(old_bin.read_bytes(), b"OLD_BIN_0_18_5")
-            self.assertEqual((local.slack_home / "bin" / "acp-slack-adapter.prev").read_bytes(), b"OLD_BIN_0_18_5")
 
-        # Case 2: native-start reports non-ready and native-status is starting_or_unknown -> skip overwrite
+        # Case 2: same-bytes --force run with stale .prev MUST NOT downgrade to stale .prev on start failure
+        with tempfile.TemporaryDirectory() as td:
+            local = self._make_slack_local(Path(td))
+            assert local.slack_home is not None
+            old_bin = self._setup_native_slack(local.slack_home, bin_bytes=b"CURRENT_0_18_5", manager="systemd_user", svc_name="acp-slack-adapter-test.service")
+            (local.slack_home / "bin" / "acp-slack-adapter.prev").write_bytes(b"STALE_0_18_4")
+            archive, sha = self._make_slack_zip(b"CURRENT_0_18_5")
+            fetch = self._slack_release_fetcher("x86_64-unknown-linux-gnu", sha, tag="v0.18.5")
+            v = ComponentVersion("slack-connector", "0.18.5", "0.18.5", "up_to_date", str(old_bin), "")
+
+            def fake_same_bytes_fail(cmd: list[str], **_kwargs):
+                if "native-status" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"state":"inactive"}', stderr="")
+                if "native-stop" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"state":"inactive"}', stderr="")
+                if "native-start" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="start failed")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            with (
+                patch("agent_pack.upgrade._slack_asset_suffix", return_value=("x86_64-unknown-linux-gnu", ".zip")),
+                patch("agent_pack.upgrade.subprocess.run", side_effect=fake_same_bytes_fail),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "binary bytes unchanged by this run"):
+                    _upgrade_slack_connector(local, v, "linux", 30.0, fetch, lambda _u, _t: archive)
+            self.assertEqual(old_bin.read_bytes(), b"CURRENT_0_18_5")
+            self.assertEqual((local.slack_home / "bin" / "acp-slack-adapter.prev").read_bytes(), b"STALE_0_18_4")
+
+        # Case 3: native-start reports non-ready and native-status is starting_or_unknown -> skip overwrite
         with tempfile.TemporaryDirectory() as td:
             local = self._make_slack_local(Path(td))
             assert local.slack_home is not None
@@ -553,15 +693,22 @@ class UpgradeTests(unittest.TestCase):
             self.assertFalse(bad_res.ok)
             self.assertIn("Native launch installation changed", bad_res.detail)
 
-            # Path traversal, NUL byte, and overlong request_id all fail cleanly without raising
+            # Path traversal, NUL byte, uppercase UUID, overlong request_id, and non-UTF-8 active.json all fail cleanly
             nm = local.slack_home / "native-manager"
-            for bad_id in ("../enrollment", "bad\x00id", "a" * 500):
+            for bad_id in ("../enrollment", "bad\x00id", req_id.upper(), "a" * 500):
                 (nm / "active.json").write_text(json.dumps({"request_id": bad_id}), encoding="utf-8")
                 res = _check_slack_native_binding(local)
                 self.assertIsNotNone(res)
                 assert res is not None
                 self.assertFalse(res.ok)
                 self.assertIn("invalid request_id", res.detail)
+
+            (nm / "active.json").write_bytes(b"\xff\xfe\x00invalid")
+            utf_res = _check_slack_native_binding(local)
+            self.assertIsNotNone(utf_res)
+            assert utf_res is not None
+            self.assertFalse(utf_res.ok)
+            self.assertIn("Could not read native-manager/active.json", utf_res.detail)
 
 
 if __name__ == "__main__":

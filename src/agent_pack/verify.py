@@ -365,8 +365,19 @@ def _check_slack_native_binding(local: LocalConfig) -> CheckResult | None:
     """
     if not local.slack_home or not local.slack_home.is_dir():
         return None
-    if not (local.slack_home / "native-manager" / "enrollment.json").is_file():
+    enrollment_path = local.slack_home / "native-manager" / "enrollment.json"
+    try:
+        enrollment_path.stat()
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        return CheckResult(
+            name="slack_native_binding",
+            ok=False,
+            optional=True,
+            detail=f"Could not access native-manager/enrollment.json: {exc}",
+            remedy=f"Check permissions on {enrollment_path} and re-verify.",
+        )
     exe = local.slack_home / "bin" / ("acp-slack-adapter.exe" if sys.platform == "win32" else "acp-slack-adapter")
     if not exe.is_file():
         return None

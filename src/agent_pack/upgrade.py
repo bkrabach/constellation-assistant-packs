@@ -414,7 +414,9 @@ def upgrade_slack_binary_from_archive(
 
 _KNOWN_NATIVE_MANAGERS = frozenset({"launch_agent", "systemd_user", "scheduled_task"})
 _SAFE_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,254}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _NATIVE_LIFECYCLE_MIN_TIMEOUT_S = 65.0
+_DRIFT_STOP_MARKERS = ("managed executable changed", "recorded executable version")
 
 
 def _is_canonical_uuid(value: str) -> bool:
@@ -424,7 +426,7 @@ def _is_canonical_uuid(value: str) -> bool:
         parsed = uuid.UUID(value)
     except (ValueError, AttributeError):
         return False
-    return str(parsed) == value.lower()
+    return str(parsed) == value
 
 
 def read_slack_native_pinned_sha(slack_home: Path) -> tuple[str | None, str | None, str | None]:
@@ -432,11 +434,11 @@ def read_slack_native_pinned_sha(slack_home: Path) -> tuple[str | None, str | No
     nm_dir = slack_home / "native-manager"
     active_path = nm_dir / "active.json"
     try:
-        if not active_path.is_file():
-            return None, None, "native-manager/active.json is missing"
         active_doc = json.loads(active_path.read_text(encoding="utf-8"))
         req_id = str(active_doc.get("request_id") or "").strip() if isinstance(active_doc, dict) else ""
-    except (OSError, json.JSONDecodeError) as exc:
+    except FileNotFoundError:
+        return None, None, "native-manager/active.json is missing"
+    except (OSError, ValueError) as exc:
         return None, None, f"Could not read native-manager/active.json: {exc}"
     if not _is_canonical_uuid(req_id):
         return None, None, "native-manager/active.json has missing or invalid request_id"
@@ -447,28 +449,32 @@ def read_slack_native_pinned_sha(slack_home: Path) -> tuple[str | None, str | No
         if req_path.parent != requests_dir or not req_path.is_file():
             return req_id, None, f"native-manager active request {req_id[:8]} file is missing"
         req_doc = json.loads(req_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         return req_id, None, f"Could not read native-manager request {req_id[:8]}: {exc}"
     binding = req_doc.get("binding") if isinstance(req_doc, dict) else None
     pinned_sha = str(binding.get("binary_sha256") or "").strip().lower() if isinstance(binding, dict) else ""
-    if not pinned_sha:
-        return req_id, None, f"native-manager request {req_id[:8]} has no binding.binary_sha256"
+    if not _SHA256_HEX_RE.match(pinned_sha):
+        return req_id, None, f"native-manager request {req_id[:8]} has missing or invalid binding.binary_sha256"
     return req_id, pinned_sha, None
 
 
 def _slack_native_enrollment(slack_home: Path) -> dict[str, Any] | None:
     """Read and validate `<slack_home>/native-manager/enrollment.json`.
 
-    Returns `None` only when `enrollment.json` is genuinely absent (legacy install).
-    Raises `RuntimeError` if `enrollment.json` exists but is unreadable, malformed,
-    or missing a valid `service.manager` / `service.name` (fail closed).
+    Returns `None` only when `enrollment.json` is genuinely absent (`FileNotFoundError`).
+    Raises `RuntimeError` if `enrollment.json` is inaccessible (`PermissionError`),
+    malformed, or missing a valid `service.manager` / `service.name` (fail closed).
     """
     enrollment_path = slack_home / "native-manager" / "enrollment.json"
-    if not enrollment_path.exists():
-        return None
     try:
-        doc = json.loads(enrollment_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = enrollment_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Malformed or inaccessible Slack Connector native-manager/enrollment.json: {exc}") from exc
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
         raise RuntimeError(f"Malformed Slack Connector native-manager/enrollment.json: {exc}") from exc
     if not isinstance(doc, dict):
         raise RuntimeError("Malformed Slack Connector native-manager/enrollment.json: expected JSON object")
@@ -490,7 +496,7 @@ def _parse_native_json(stdout: str, label: str) -> dict[str, Any]:
         raise RuntimeError(f"acp-slack-adapter {label} returned empty output")
     try:
         doc = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         raise RuntimeError(f"acp-slack-adapter {label} returned invalid JSON: {exc}") from exc
     if not isinstance(doc, dict):
         raise RuntimeError(f"acp-slack-adapter {label} returned non-object JSON")
@@ -519,53 +525,77 @@ def _query_slack_native_status(slack_home: Path, bin_path: Path, timeout_s: floa
     return state or None
 
 
-def _is_service_lock_available(slack_home: Path) -> bool:
-    """Non-blocking probe matching upstream `InstallationLock::try_acquire(service.lock)`."""
-    lock_path = slack_home / "service.lock"
-    if not lock_path.exists():
-        return True
+def _is_file_lock_available(lock_path: Path) -> bool:
+    """Non-blocking probe matching upstream `InstallationLock::try_acquire`.
+
+    Returns True only on genuine absence (`FileNotFoundError`) or confirmed exclusive
+    lock acquisition; returns False on `PermissionError` or any other `OSError` (fail closed).
+    """
     try:
-        with lock_path.open("r+b") as fh:
-            if os.name == "posix":
-                import fcntl
-
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return False
-                try:
-                    return True
-                finally:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            else:
-                import msvcrt
-
-                try:
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    return False
-                try:
-                    return True
-                finally:
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        fh = lock_path.open("r+b")
+    except FileNotFoundError:
+        return True
     except OSError:
         return False
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False
+            try:
+                return True
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        else:
+            import msvcrt
+
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return False
+            try:
+                return True
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        fh.close()
+
+
+def _is_service_lock_available(slack_home: Path) -> bool:
+    return _is_file_lock_available(slack_home / "service.lock")
 
 
 def _is_slack_binary_drifted(slack_home: Path, bin_path: Path) -> bool:
-    """Return True only when the on-disk binary SHA-256 differs from the active pinned hash."""
+    """Return True only when a valid 64-hex pinned SHA-256 differs from the on-disk binary."""
     if not bin_path.is_file():
         return False
     _req_id, pinned_sha, err = read_slack_native_pinned_sha(slack_home)
-    if err or not pinned_sha:
+    if err or not pinned_sha or not _SHA256_HEX_RE.match(pinned_sha):
         return False
     try:
         actual_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest().lower()
     except OSError:
         return False
     return actual_sha != pinned_sha
+
+
+def _can_force_stop_drifted_service(slack_home: Path, bin_path: Path, stop_output: str) -> bool:
+    """Allow OS-level force-stop ONLY for confirmed binary drift with no active lifecycle/update worker."""
+    lower = stop_output.lower()
+    if not any(marker in lower for marker in _DRIFT_STOP_MARKERS):
+        return False
+    if not _is_slack_binary_drifted(slack_home, bin_path):
+        return False
+    if not _is_file_lock_available(slack_home / "native-updates" / "worker.lock"):
+        return False
+    if not _is_file_lock_available(slack_home / "native-manager" / "owner.lock"):
+        return False
+    return True
 
 
 def _wait_slack_service_inactive(
@@ -616,6 +646,28 @@ def _force_stop_enrolled_slack_service(
         )
 
 
+def _run_strict_native_stop(slack_home: Path, bin_path: Path, timeout_s: float) -> tuple[bool, str, str]:
+    """Run `native-stop`; return `(confirmed_inactive, req_id, raw_output)`."""
+    req_id = str(uuid.uuid4())
+    stop_timeout = max(timeout_s, _NATIVE_LIFECYCLE_MIN_TIMEOUT_S)
+    proc = subprocess.run(
+        [str(bin_path), "--home", str(slack_home), "native-stop", "--request-id", req_id],
+        capture_output=True,
+        text=True,
+        timeout=stop_timeout,
+    )
+    combined = f"{proc.stderr}\n{proc.stdout}".strip()
+    if proc.returncode == 0:
+        doc = _parse_native_json(proc.stdout, f"native-stop (request_id={req_id})")
+        state = str(doc.get("state") or "").strip()
+        if state == "inactive":
+            return True, req_id, combined
+        raise RuntimeError(
+            f"acp-slack-adapter native-stop (request_id={req_id}) returned state={state!r} instead of 'inactive'; aborting before binary replacement"
+        )
+    return False, req_id, combined
+
+
 def _stop_slack_native_service(
     slack_home: Path,
     bin_path: Path,
@@ -625,26 +677,13 @@ def _stop_slack_native_service(
     """Stop a `native-manager`-enrolled Slack Connector BEFORE replacing its binary."""
     if not bin_path.is_file():
         raise RuntimeError(f"Expected Slack Connector binary missing at {bin_path}; cannot safely stop enrolled service")
-    req_id = str(uuid.uuid4())
-    stop_timeout = max(timeout_s, _NATIVE_LIFECYCLE_MIN_TIMEOUT_S)
-    proc = subprocess.run(
-        [str(bin_path), "--home", str(slack_home), "native-stop", "--request-id", req_id],
-        capture_output=True,
-        text=True,
-        timeout=stop_timeout,
-    )
-    if proc.returncode == 0:
-        doc = _parse_native_json(proc.stdout, f"native-stop (request_id={req_id})")
-        state = str(doc.get("state") or "").strip()
-        if state == "inactive":
-            return
-        raise RuntimeError(
-            f"acp-slack-adapter native-stop (request_id={req_id}) returned state={state!r} instead of 'inactive'; aborting before binary replacement"
-        )
-    if _is_slack_binary_drifted(slack_home, bin_path):
+    stopped, req_id, combined = _run_strict_native_stop(slack_home, bin_path, timeout_s)
+    if stopped:
+        return
+    if _can_force_stop_drifted_service(slack_home, bin_path, combined):
         _force_stop_enrolled_slack_service(slack_home, bin_path, enrollment, min(timeout_s, 30.0))
         return
-    detail = (proc.stderr or proc.stdout).strip()[-300:] or f"exit {proc.returncode}"
+    detail = combined[-300:] or "non-zero exit"
     raise RuntimeError(
         f"acp-slack-adapter native-stop (request_id={req_id}) failed ({detail}); aborting before binary replacement"
     )
@@ -677,32 +716,43 @@ def _start_slack_native_service(slack_home: Path, bin_path: Path, timeout_s: flo
 def _rollback_slack_after_failed_start(
     slack_home: Path,
     dst: Path,
+    prior_bytes: bytes | None,
     timeout_s: float,
 ) -> str:
-    """Attempt safe rollback to `.prev` only when the service is confirmed not running."""
-    prev = dst.with_name(f"{dst.name}.prev")
-    if not prev.is_file():
-        return "rollback skipped (no .prev backup)"
+    """Attempt safe rollback to `prior_bytes` only after fencing the unfinished start via `native-stop`."""
+    if prior_bytes is None:
+        return "rollback skipped (no prior binary bytes captured)"
+    try:
+        if dst.is_file() and dst.read_bytes() == prior_bytes:
+            return "rollback skipped (binary bytes unchanged by this run)"
+    except OSError as exc:
+        return f"rollback skipped (could not read current binary: {exc})"
     status = _query_slack_native_status(slack_home, dst, timeout_s=10.0)
     if status != "inactive" or not _is_service_lock_available(slack_home):
         return f"rollback skipped (service not confirmed inactive: state={status!r}; .prev preserved)"
+    # Fence the unfinished start request with the NEW binary BEFORE swapping prior bytes back,
+    # otherwise upstream native-start refuses with 'Previous native start is unresolved'.
     try:
-        prev_bytes = prev.read_bytes()
-        if dst.is_file() and dst.read_bytes() != prev_bytes:
-            staged = dst.with_name(f".{dst.name}.rollback")
-            try:
-                staged.write_bytes(prev_bytes)
-                if os.name == "posix":
-                    os.chmod(staged, 0o755)
-                os.replace(staged, dst)
-            finally:
-                if staged.exists():
-                    try:
-                        staged.unlink()
-                    except OSError:
-                        pass
+        fenced, fence_req, fence_out = _run_strict_native_stop(slack_home, dst, timeout_s)
+    except Exception as exc:
+        return f"rollback skipped (failed to fence unfinished start: {exc})"
+    if not fenced:
+        return f"rollback skipped (fence native-stop {fence_req[:8]} failed: {fence_out[-160:]})"
+    try:
+        staged = dst.with_name(f".{dst.name}.rollback")
+        try:
+            staged.write_bytes(prior_bytes)
+            if os.name == "posix":
+                os.chmod(staged, 0o755)
+            os.replace(staged, dst)
+        finally:
+            if staged.exists():
+                try:
+                    staged.unlink()
+                except OSError:
+                    pass
         rb_req = _start_slack_native_service(slack_home, dst, timeout_s)
-        return f"rolled back to .prev and restarted (request_id={rb_req[:8]})"
+        return f"fenced failed start, rolled back to prior binary, and restarted (request_id={rb_req[:8]})"
     except Exception as rb_exc:
         return f"rollback failed: {rb_exc}"
 
@@ -783,6 +833,7 @@ def _upgrade_slack_connector(
     if enrollment is not None:
         if _query_slack_native_status(local.slack_home, existing_bin, timeout_s=10.0) == "retired":
             raise RuntimeError("Slack Connector native installation is retired; re-enroll before upgrading")
+        prior_bytes = existing_bin.read_bytes() if existing_bin.is_file() else None
         _stop_slack_native_service(local.slack_home, existing_bin, enrollment, timeout_s)
         try:
             dst = _replace_slack_binary(local.slack_home, raw_bin, binary_name=bin_name)
@@ -796,7 +847,7 @@ def _upgrade_slack_connector(
         try:
             _start_slack_native_service(local.slack_home, dst, timeout_s)
         except Exception as start_exc:
-            rb_note = _rollback_slack_after_failed_start(local.slack_home, dst, timeout_s)
+            rb_note = _rollback_slack_after_failed_start(local.slack_home, dst, prior_bytes, timeout_s)
             raise RuntimeError(f"{start_exc} ({rb_note})") from start_exc
         detail = (
             "Verified SHA-256, stopped native service, backed up .prev, replaced binary, "
