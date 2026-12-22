@@ -17,7 +17,7 @@ import urllib.request
 from typing import Any
 
 from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
-from .upgrade import check_component_versions
+from .upgrade import check_component_versions, read_slack_native_pinned_sha
 
 
 @dataclass
@@ -355,34 +355,6 @@ def _check_slack_connector(local: LocalConfig, timeout_s: float) -> CheckResult 
         return CheckResult(name="slack_connector", ok=False, optional=True, detail=f"Slack status check failed: {exc}")
 
 
-def _read_native_pinned_sha(nm_dir: Path) -> tuple[str | None, str | None, str | None]:
-    """Return `(req_id, pinned_sha, error_detail)` from `<slack_home>/native-manager`."""
-    active_path = nm_dir / "active.json"
-    if not active_path.is_file():
-        return None, None, "native-manager/active.json is missing"
-    try:
-        active_doc = json.loads(active_path.read_text(encoding="utf-8"))
-        req_id = str(active_doc.get("request_id") or "").strip() if isinstance(active_doc, dict) else ""
-    except Exception as exc:
-        return None, None, f"Could not read native-manager/active.json: {exc}"
-    if not req_id or any(tok in req_id for tok in ("/", "\\", "..")):
-        return None, None, "native-manager/active.json has missing or invalid request_id"
-
-    requests_dir = (nm_dir / "requests").resolve()
-    req_path = (requests_dir / f"{req_id}.json").resolve()
-    if req_path.parent != requests_dir or not req_path.is_file():
-        return req_id, None, f"native-manager active request {req_id[:8]} file is missing"
-    try:
-        req_doc = json.loads(req_path.read_text(encoding="utf-8"))
-        binding = req_doc.get("binding") if isinstance(req_doc, dict) else None
-        pinned_sha = str(binding.get("binary_sha256") or "").strip().lower() if isinstance(binding, dict) else ""
-    except Exception as exc:
-        return req_id, None, f"Could not read native-manager request {req_id[:8]}: {exc}"
-    if not pinned_sha:
-        return req_id, None, f"native-manager request {req_id[:8]} has no binding.binary_sha256"
-    return req_id, pinned_sha, None
-
-
 def _check_slack_native_binding(local: LocalConfig) -> CheckResult | None:
     """Verify `<slack_home>/bin/acp-slack-adapter` matches `native-manager`'s active `binary_sha256`.
 
@@ -393,19 +365,36 @@ def _check_slack_native_binding(local: LocalConfig) -> CheckResult | None:
     """
     if not local.slack_home or not local.slack_home.is_dir():
         return None
-    nm_dir = local.slack_home / "native-manager"
-    if not (nm_dir / "enrollment.json").is_file():
+    if not (local.slack_home / "native-manager" / "enrollment.json").is_file():
         return None
     exe = local.slack_home / "bin" / ("acp-slack-adapter.exe" if sys.platform == "win32" else "acp-slack-adapter")
     if not exe.is_file():
         return None
 
-    remedy = f"Run `agent-pack upgrade --instance {local.slug} --only slack-connector --force` to stop the service and re-register via `native-start`."
-    req_id, pinned_sha, err = _read_native_pinned_sha(nm_dir)
+    remedy = (
+        f"Run `agent-pack upgrade --instance {local.slug} --only slack-connector --force` "
+        f"(or stop the enrolled service offline and run `\"{exe}\" --home \"{local.slack_home}\" native-start --request-id <uuid>`)."
+    )
+    req_id, pinned_sha, err = read_slack_native_pinned_sha(local.slack_home)
     if err or not req_id or not pinned_sha:
-        return CheckResult(name="slack_native_binding", ok=False, optional=True, detail=err or "invalid native-manager state", remedy=remedy)
+        return CheckResult(
+            name="slack_native_binding",
+            ok=False,
+            optional=True,
+            detail=err or "invalid native-manager state",
+            remedy=remedy,
+        )
 
-    actual_sha = hashlib.sha256(exe.read_bytes()).hexdigest().lower()
+    try:
+        actual_sha = hashlib.sha256(exe.read_bytes()).hexdigest().lower()
+    except OSError as exc:
+        return CheckResult(
+            name="slack_native_binding",
+            ok=False,
+            optional=True,
+            detail=f"Could not read Slack Connector binary for hash check: {exc}",
+            remedy=remedy,
+        )
     if actual_sha != pinned_sha:
         return CheckResult(
             name="slack_native_binding",
