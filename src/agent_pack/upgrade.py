@@ -435,13 +435,14 @@ def read_slack_native_pinned_sha(slack_home: Path) -> tuple[str | None, str | No
     active_path = nm_dir / "active.json"
     try:
         active_doc = json.loads(active_path.read_text(encoding="utf-8"))
-        req_id = str(active_doc.get("request_id") or "").strip() if isinstance(active_doc, dict) else ""
+        raw_req_id = active_doc.get("request_id") if isinstance(active_doc, dict) else None
     except FileNotFoundError:
         return None, None, "native-manager/active.json is missing"
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return None, None, f"Could not read native-manager/active.json: {exc}"
-    if not _is_canonical_uuid(req_id):
+    if not isinstance(raw_req_id, str) or not _is_canonical_uuid(raw_req_id):
         return None, None, "native-manager/active.json has missing or invalid request_id"
+    req_id = raw_req_id
 
     try:
         requests_dir = (nm_dir / "requests").resolve()
@@ -449,13 +450,13 @@ def read_slack_native_pinned_sha(slack_home: Path) -> tuple[str | None, str | No
         if req_path.parent != requests_dir or not req_path.is_file():
             return req_id, None, f"native-manager active request {req_id[:8]} file is missing"
         req_doc = json.loads(req_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return req_id, None, f"Could not read native-manager request {req_id[:8]}: {exc}"
     binding = req_doc.get("binding") if isinstance(req_doc, dict) else None
-    pinned_sha = str(binding.get("binary_sha256") or "").strip().lower() if isinstance(binding, dict) else ""
-    if not _SHA256_HEX_RE.match(pinned_sha):
+    raw_sha = binding.get("binary_sha256") if isinstance(binding, dict) else None
+    if not isinstance(raw_sha, str) or not _SHA256_HEX_RE.fullmatch(raw_sha):
         return req_id, None, f"native-manager request {req_id[:8]} has missing or invalid binding.binary_sha256"
-    return req_id, pinned_sha, None
+    return req_id, raw_sha, None
 
 
 def _slack_native_enrollment(slack_home: Path) -> dict[str, Any] | None:
@@ -474,7 +475,7 @@ def _slack_native_enrollment(slack_home: Path) -> dict[str, Any] | None:
         raise RuntimeError(f"Malformed or inaccessible Slack Connector native-manager/enrollment.json: {exc}") from exc
     try:
         doc = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise RuntimeError(f"Malformed Slack Connector native-manager/enrollment.json: {exc}") from exc
     if not isinstance(doc, dict):
         raise RuntimeError("Malformed Slack Connector native-manager/enrollment.json: expected JSON object")
@@ -575,7 +576,7 @@ def _is_slack_binary_drifted(slack_home: Path, bin_path: Path) -> bool:
     if not bin_path.is_file():
         return False
     _req_id, pinned_sha, err = read_slack_native_pinned_sha(slack_home)
-    if err or not pinned_sha or not _SHA256_HEX_RE.match(pinned_sha):
+    if err or not pinned_sha or not _SHA256_HEX_RE.fullmatch(pinned_sha):
         return False
     try:
         actual_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest().lower()
@@ -631,7 +632,7 @@ def _force_stop_enrolled_slack_service(
             raise RuntimeError("Cannot run launchctl bootout on a platform without os.getuid()")
         cmd = ["launchctl", "bootout", f"gui/{getuid()}/{name}"]
     elif manager == "systemd_user":
-        cmd = ["systemctl", "--user", "stop", "--", name]
+        cmd = ["systemctl", "--user", "stop", "--no-block", "--", name]
     elif manager == "scheduled_task":
         cmd = ["schtasks", "/End", "/TN", name]
     else:
@@ -713,13 +714,36 @@ def _start_slack_native_service(slack_home: Path, bin_path: Path, timeout_s: flo
     return req_id
 
 
+def _restore_slack_binary_bytes(dst: Path, prior_bytes: bytes) -> None:
+    staged = dst.with_name(f".{dst.name}.rollback")
+    try:
+        staged.write_bytes(prior_bytes)
+        if os.name == "posix":
+            os.chmod(staged, 0o755)
+        os.replace(staged, dst)
+    finally:
+        if staged.exists():
+            try:
+                staged.unlink()
+            except OSError:
+                pass
+
+
 def _rollback_slack_after_failed_start(
     slack_home: Path,
     dst: Path,
     prior_bytes: bytes | None,
     timeout_s: float,
 ) -> str:
-    """Attempt safe rollback to `prior_bytes` only after fencing the unfinished start via `native-stop`."""
+    """Safely roll back to `prior_bytes` after a failed `native-start`.
+
+    - If the failed start admitted a new active request (pinned hash != `sha256(prior_bytes)`),
+      run a strict `native-stop` with the NEW binary to stop any crash-looping/hung service
+      and fence the unfinished start BEFORE restoring `prior_bytes`.
+    - If the failed start never admitted a new request (e.g. unrunnable binary or pre-admission
+      failure, so pinned hash still matches `prior_bytes`), confirm `service.lock` is free,
+      restore `prior_bytes`, and restart via `native-start` (which re-checks inactivity/fences).
+    """
     if prior_bytes is None:
         return "rollback skipped (no prior binary bytes captured)"
     try:
@@ -727,32 +751,25 @@ def _rollback_slack_after_failed_start(
             return "rollback skipped (binary bytes unchanged by this run)"
     except OSError as exc:
         return f"rollback skipped (could not read current binary: {exc})"
-    status = _query_slack_native_status(slack_home, dst, timeout_s=10.0)
-    if status != "inactive" or not _is_service_lock_available(slack_home):
-        return f"rollback skipped (service not confirmed inactive: state={status!r}; .prev preserved)"
-    # Fence the unfinished start request with the NEW binary BEFORE swapping prior bytes back,
-    # otherwise upstream native-start refuses with 'Previous native start is unresolved'.
-    try:
-        fenced, fence_req, fence_out = _run_strict_native_stop(slack_home, dst, timeout_s)
-    except Exception as exc:
-        return f"rollback skipped (failed to fence unfinished start: {exc})"
-    if not fenced:
-        return f"rollback skipped (fence native-stop {fence_req[:8]} failed: {fence_out[-160:]})"
-    try:
-        staged = dst.with_name(f".{dst.name}.rollback")
+
+    prior_sha = hashlib.sha256(prior_bytes).hexdigest()
+    _req_id, pinned_sha, pin_err = read_slack_native_pinned_sha(slack_home)
+    need_fence = pin_err is not None or pinned_sha != prior_sha
+    if need_fence:
         try:
-            staged.write_bytes(prior_bytes)
-            if os.name == "posix":
-                os.chmod(staged, 0o755)
-            os.replace(staged, dst)
-        finally:
-            if staged.exists():
-                try:
-                    staged.unlink()
-                except OSError:
-                    pass
+            fenced, fence_req, fence_out = _run_strict_native_stop(slack_home, dst, timeout_s)
+        except Exception as exc:
+            return f"rollback skipped (failed to fence unfinished start: {exc})"
+        if not fenced:
+            return f"rollback skipped (fence native-stop {fence_req[:8]} failed: {fence_out[-160:]})"
+    elif not _is_service_lock_available(slack_home):
+        return "rollback skipped (service.lock is still held; .prev preserved)"
+
+    try:
+        _restore_slack_binary_bytes(dst, prior_bytes)
         rb_req = _start_slack_native_service(slack_home, dst, timeout_s)
-        return f"fenced failed start, rolled back to prior binary, and restarted (request_id={rb_req[:8]})"
+        prefix = "fenced failed start, " if need_fence else ""
+        return f"{prefix}rolled back to prior binary, and restarted (request_id={rb_req[:8]})"
     except Exception as rb_exc:
         return f"rollback failed: {rb_exc}"
 
