@@ -7,6 +7,7 @@ broken backends are caught BEFORE opening Slack Connector setup.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -16,7 +17,7 @@ import urllib.request
 from typing import Any
 
 from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
-from .upgrade import check_component_versions
+from .upgrade import check_component_versions, read_slack_native_pinned_sha
 
 
 @dataclass
@@ -352,6 +353,76 @@ def _check_slack_connector(local: LocalConfig, timeout_s: float) -> CheckResult 
         )
     except Exception as exc:
         return CheckResult(name="slack_connector", ok=False, optional=True, detail=f"Slack status check failed: {exc}")
+
+
+def _check_slack_native_binding(local: LocalConfig) -> CheckResult | None:
+    """Verify `<slack_home>/bin/acp-slack-adapter` matches `native-manager`'s active `binary_sha256`.
+
+    When an installation uses `native-manager`, replacing the binary in place without
+    running `native-stop` -> replace -> `native-start` leaves `native-manager/requests/<id>.json`
+    pinned to the old binary hash, causing `Native launch installation changed` crash loops
+    on the next service restart.
+    """
+    if not local.slack_home or not local.slack_home.is_dir():
+        return None
+    enrollment_path = local.slack_home / "native-manager" / "enrollment.json"
+    try:
+        enrollment_path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return CheckResult(
+            name="slack_native_binding",
+            ok=False,
+            optional=True,
+            detail=f"Could not access native-manager/enrollment.json: {exc}",
+            remedy=f"Check permissions on {enrollment_path} and re-verify.",
+        )
+    exe = local.slack_home / "bin" / ("acp-slack-adapter.exe" if sys.platform == "win32" else "acp-slack-adapter")
+    if not exe.is_file():
+        return None
+
+    remedy = (
+        f"Run `agent-pack upgrade --instance {local.slug} --only slack-connector --force` "
+        f"(or stop the enrolled service offline and run `\"{exe}\" --home \"{local.slack_home}\" native-start --request-id <uuid>`)."
+    )
+    req_id, pinned_sha, err = read_slack_native_pinned_sha(local.slack_home)
+    if err or not req_id or not pinned_sha:
+        return CheckResult(
+            name="slack_native_binding",
+            ok=False,
+            optional=True,
+            detail=err or "invalid native-manager state",
+            remedy=remedy,
+        )
+
+    try:
+        actual_sha = hashlib.sha256(exe.read_bytes()).hexdigest().lower()
+    except OSError as exc:
+        return CheckResult(
+            name="slack_native_binding",
+            ok=False,
+            optional=True,
+            detail=f"Could not read Slack Connector binary for hash check: {exc}",
+            remedy=remedy,
+        )
+    if actual_sha != pinned_sha:
+        return CheckResult(
+            name="slack_native_binding",
+            ok=False,
+            optional=True,
+            detail=(
+                f"binary SHA-256 ({actual_sha[:12]}) != native-manager pinned hash ({pinned_sha[:12]}) "
+                f"in request {req_id[:8]}; next restart will fail with 'Native launch installation changed'"
+            ),
+            remedy=remedy,
+        )
+    return CheckResult(
+        name="slack_native_binding",
+        ok=True,
+        optional=True,
+        detail=f"binary SHA-256 matches native-manager request {req_id[:8]} ({actual_sha[:12]})",
+    )
 
 
 def _extract_home_arg(args: list[Any]) -> str | None:
@@ -719,6 +790,9 @@ def verify_instance(
     slack_res = _check_slack_connector(local, timeout_s)
     if slack_res is not None:
         report.checks.append(slack_res)
+    slack_binding = _check_slack_native_binding(local)
+    if slack_binding is not None:
+        report.checks.append(slack_binding)
     slack_target = _check_slack_acp_target(local)
     if slack_target is not None:
         report.checks.append(slack_target)
