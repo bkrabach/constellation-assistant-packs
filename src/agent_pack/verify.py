@@ -7,6 +7,7 @@ broken backends are caught BEFORE opening Slack Connector setup.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -352,6 +353,76 @@ def _check_slack_connector(local: LocalConfig, timeout_s: float) -> CheckResult 
         )
     except Exception as exc:
         return CheckResult(name="slack_connector", ok=False, optional=True, detail=f"Slack status check failed: {exc}")
+
+
+def _read_native_pinned_sha(nm_dir: Path) -> tuple[str | None, str | None, str | None]:
+    """Return `(req_id, pinned_sha, error_detail)` from `<slack_home>/native-manager`."""
+    active_path = nm_dir / "active.json"
+    if not active_path.is_file():
+        return None, None, "native-manager/active.json is missing"
+    try:
+        active_doc = json.loads(active_path.read_text(encoding="utf-8"))
+        req_id = str(active_doc.get("request_id") or "").strip() if isinstance(active_doc, dict) else ""
+    except Exception as exc:
+        return None, None, f"Could not read native-manager/active.json: {exc}"
+    if not req_id or any(tok in req_id for tok in ("/", "\\", "..")):
+        return None, None, "native-manager/active.json has missing or invalid request_id"
+
+    requests_dir = (nm_dir / "requests").resolve()
+    req_path = (requests_dir / f"{req_id}.json").resolve()
+    if req_path.parent != requests_dir or not req_path.is_file():
+        return req_id, None, f"native-manager active request {req_id[:8]} file is missing"
+    try:
+        req_doc = json.loads(req_path.read_text(encoding="utf-8"))
+        binding = req_doc.get("binding") if isinstance(req_doc, dict) else None
+        pinned_sha = str(binding.get("binary_sha256") or "").strip().lower() if isinstance(binding, dict) else ""
+    except Exception as exc:
+        return req_id, None, f"Could not read native-manager request {req_id[:8]}: {exc}"
+    if not pinned_sha:
+        return req_id, None, f"native-manager request {req_id[:8]} has no binding.binary_sha256"
+    return req_id, pinned_sha, None
+
+
+def _check_slack_native_binding(local: LocalConfig) -> CheckResult | None:
+    """Verify `<slack_home>/bin/acp-slack-adapter` matches `native-manager`'s active `binary_sha256`.
+
+    When an installation uses `native-manager`, replacing the binary in place without
+    running `native-stop` -> replace -> `native-start` leaves `native-manager/requests/<id>.json`
+    pinned to the old binary hash, causing `Native launch installation changed` crash loops
+    on the next service restart.
+    """
+    if not local.slack_home or not local.slack_home.is_dir():
+        return None
+    nm_dir = local.slack_home / "native-manager"
+    if not (nm_dir / "enrollment.json").is_file():
+        return None
+    exe = local.slack_home / "bin" / ("acp-slack-adapter.exe" if sys.platform == "win32" else "acp-slack-adapter")
+    if not exe.is_file():
+        return None
+
+    remedy = f"Run `agent-pack upgrade --instance {local.slug} --only slack-connector --force` to stop the service and re-register via `native-start`."
+    req_id, pinned_sha, err = _read_native_pinned_sha(nm_dir)
+    if err or not req_id or not pinned_sha:
+        return CheckResult(name="slack_native_binding", ok=False, optional=True, detail=err or "invalid native-manager state", remedy=remedy)
+
+    actual_sha = hashlib.sha256(exe.read_bytes()).hexdigest().lower()
+    if actual_sha != pinned_sha:
+        return CheckResult(
+            name="slack_native_binding",
+            ok=False,
+            optional=True,
+            detail=(
+                f"binary SHA-256 ({actual_sha[:12]}) != native-manager pinned hash ({pinned_sha[:12]}) "
+                f"in request {req_id[:8]}; next restart will fail with 'Native launch installation changed'"
+            ),
+            remedy=remedy,
+        )
+    return CheckResult(
+        name="slack_native_binding",
+        ok=True,
+        optional=True,
+        detail=f"binary SHA-256 matches native-manager request {req_id[:8]} ({actual_sha[:12]})",
+    )
 
 
 def _extract_home_arg(args: list[Any]) -> str | None:
@@ -719,6 +790,9 @@ def verify_instance(
     slack_res = _check_slack_connector(local, timeout_s)
     if slack_res is not None:
         report.checks.append(slack_res)
+    slack_binding = _check_slack_native_binding(local)
+    if slack_binding is not None:
+        report.checks.append(slack_binding)
     slack_target = _check_slack_acp_target(local)
     if slack_target is not None:
         report.checks.append(slack_target)

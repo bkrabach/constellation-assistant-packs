@@ -21,6 +21,7 @@ import tarfile
 import tempfile
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from typing import Any, Callable
 
@@ -345,21 +346,23 @@ def _extract_member_bytes(archive_bytes: bytes, *, is_zip: bool, binary_name: st
     raise ValueError(f"Archive did not contain {binary_name}")
 
 
-def upgrade_slack_binary_from_archive(
-    slack_home: Path,
+def _validate_and_extract_slack_binary(
     archive_bytes: bytes,
     expected_sha256: str,
     *,
     is_zip: bool,
     binary_name: str,
-) -> Path:
-    """Verify SHA-256 and replace ONLY `<slack_home>/bin/<binary_name>` (backing up `.prev`)."""
+) -> bytes:
+    """Verify the archive SHA-256 and extract the Slack Connector binary bytes in memory."""
     actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
     clean_expected = expected_sha256.strip().split()[0].lower()
     if actual_sha != clean_expected:
         raise ValueError(f"SHA-256 mismatch for Slack Connector archive: expected {clean_expected}, got {actual_sha}")
+    return _extract_member_bytes(archive_bytes, is_zip=is_zip, binary_name=binary_name)
 
-    raw_bin = _extract_member_bytes(archive_bytes, is_zip=is_zip, binary_name=binary_name)
+
+def _replace_slack_binary(slack_home: Path, raw_bin: bytes, *, binary_name: str) -> Path:
+    """Atomically replace `<slack_home>/bin/<binary_name>`, backing up the previous binary as `.prev`."""
     bin_dir = slack_home / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     dst, prev, staged = bin_dir / binary_name, bin_dir / f"{binary_name}.prev", bin_dir / f".{binary_name}.new"
@@ -370,6 +373,125 @@ def upgrade_slack_binary_from_archive(
         shutil.copy2(dst, prev)
     os.replace(staged, dst)
     return dst
+
+
+def upgrade_slack_binary_from_archive(
+    slack_home: Path,
+    archive_bytes: bytes,
+    expected_sha256: str,
+    *,
+    is_zip: bool,
+    binary_name: str,
+) -> Path:
+    """Verify SHA-256 and replace ONLY `<slack_home>/bin/<binary_name>` (backing up `.prev`)."""
+    raw_bin = _validate_and_extract_slack_binary(
+        archive_bytes,
+        expected_sha256,
+        is_zip=is_zip,
+        binary_name=binary_name,
+    )
+    return _replace_slack_binary(slack_home, raw_bin, binary_name=binary_name)
+
+
+def _slack_native_enrollment(slack_home: Path) -> dict[str, Any] | None:
+    """Read `<slack_home>/native-manager/enrollment.json` if this install uses native-manager."""
+    enrollment_path = slack_home / "native-manager" / "enrollment.json"
+    if not enrollment_path.is_file():
+        return None
+    try:
+        doc = json.loads(enrollment_path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def _force_stop_enrolled_slack_service(enrollment: dict[str, Any], plat: str, timeout_s: float) -> None:
+    """Best-effort OS-level stop for a native-manager Slack service when `native-stop` cannot run.
+
+    Used to recover installations whose on-disk binary already drifted from the active
+    `native-manager` launch request (where `native-stop` refuses with `Managed executable changed`).
+    """
+    svc = enrollment.get("service") if isinstance(enrollment.get("service"), dict) else {}
+    manager = str(svc.get("manager") or "").strip().lower()
+    name = str(svc.get("name") or "").strip()
+    if not name:
+        return
+    if manager == "launch_agent" or (not manager and plat == "macos"):
+        getuid = getattr(os, "getuid", None)
+        if callable(getuid):
+            subprocess.run(
+                ["launchctl", "bootout", f"gui/{getuid()}/{name}"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+    elif manager == "systemd_user" or (not manager and plat == "linux"):
+        subprocess.run(
+            ["systemctl", "--user", "stop", name],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    elif plat == "windows" or "task" in manager or "windows" in manager:
+        subprocess.run(
+            ["schtasks", "/End", "/TN", name],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+
+
+def _stop_slack_native_service(
+    slack_home: Path,
+    bin_path: Path,
+    enrollment: dict[str, Any],
+    plat: str,
+    timeout_s: float,
+) -> None:
+    """Stop a `native-manager`-enrolled Slack Connector BEFORE replacing its binary."""
+    if bin_path.is_file():
+        try:
+            proc = subprocess.run(
+                [str(bin_path), "--home", str(slack_home), "native-stop", "--request-id", str(uuid.uuid4())],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            if proc.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _force_stop_enrolled_slack_service(enrollment, plat, min(timeout_s, 15.0))
+
+
+def _start_slack_native_service(slack_home: Path, bin_path: Path, timeout_s: float) -> None:
+    """Start a `native-manager`-enrolled Slack Connector via `native-start` to bind the new binary SHA-256."""
+    proc = subprocess.run(
+        [str(bin_path), "--home", str(slack_home), "native-start", "--request-id", str(uuid.uuid4())],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[-300:] or f"exit {proc.returncode}"
+        raise RuntimeError(
+            f"acp-slack-adapter native-start failed after binary swap ({detail}); previous binary preserved as .prev"
+        )
+    out = proc.stdout.strip()
+    if out.startswith("{"):
+        try:
+            doc = json.loads(out)
+        except json.JSONDecodeError:
+            doc = None
+        if isinstance(doc, dict):
+            state = str(doc.get("state") or "")
+            if state and state != "ready":
+                raise RuntimeError(
+                    f"acp-slack-adapter native-start reported state={state!r} instead of 'ready'; previous binary preserved as .prev"
+                )
 
 
 def _slack_asset_suffix(platform: str) -> tuple[str, str]:
@@ -437,9 +559,35 @@ def _upgrade_slack_connector(
     if not arch_a or not sha_a:
         raise RuntimeError(f"Release {rel.get('tag_name')} missing asset or .sha256 for {triple}{ext}")
     bin_name = "acp-slack-adapter.exe" if plat == "windows" else "acp-slack-adapter"
-    dst = upgrade_slack_binary_from_archive(local.slack_home, bytes_fetcher(str(arch_a["browser_download_url"]), timeout_s), fetcher(str(sha_a["browser_download_url"]), timeout_s), is_zip=(ext == ".zip"), binary_name=bin_name)
-    _restart_service(plat, (f"com.amplifier.acp-slack-adapter.{local.slug}",), f"acp-slack-adapter-{local.slug}.service")
-    return UpgradeStepResult("slack-connector", "upgraded", v.installed, _binary_version(dst, timeout_s) or str(rel.get("tag_name", "")).lstrip("v"), "Verified SHA-256, backed up .prev, replaced binary only; adapter.json/secrets/state untouched.")
+    raw_bin = _validate_and_extract_slack_binary(
+        bytes_fetcher(str(arch_a["browser_download_url"]), timeout_s),
+        fetcher(str(sha_a["browser_download_url"]), timeout_s),
+        is_zip=(ext == ".zip"),
+        binary_name=bin_name,
+    )
+    existing_bin = local.slack_home / "bin" / bin_name
+    enrollment = _slack_native_enrollment(local.slack_home)
+    if enrollment is not None:
+        _stop_slack_native_service(local.slack_home, existing_bin, enrollment, plat, min(timeout_s, 30.0))
+        try:
+            dst = _replace_slack_binary(local.slack_home, raw_bin, binary_name=bin_name)
+        except Exception:
+            if existing_bin.is_file():
+                try:
+                    _start_slack_native_service(local.slack_home, existing_bin, min(timeout_s, 30.0))
+                except Exception:
+                    pass
+            raise
+        _start_slack_native_service(local.slack_home, dst, min(timeout_s, 45.0))
+        detail = (
+            "Verified SHA-256, stopped native service, backed up .prev, replaced binary, "
+            "and re-registered via native-start; adapter.json/secrets/state untouched."
+        )
+    else:
+        dst = _replace_slack_binary(local.slack_home, raw_bin, binary_name=bin_name)
+        _restart_service(plat, (f"com.amplifier.acp-slack-adapter.{local.slug}",), f"acp-slack-adapter-{local.slug}.service")
+        detail = "Verified SHA-256, backed up .prev, replaced binary only; adapter.json/secrets/state untouched."
+    return UpgradeStepResult("slack-connector", "upgraded", v.installed, _binary_version(dst, timeout_s) or str(rel.get("tag_name", "")).lstrip("v"), detail)
 
 
 def _upgrade_one(

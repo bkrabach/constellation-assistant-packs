@@ -10,15 +10,19 @@ import tempfile
 import unittest
 import zipfile
 
+from agent_pack.pack import LocalConfig
 from agent_pack.upgrade import (
+    ComponentVersion,
     _ScopedAuthRedirectHandler,
     _bridge_venv_python,
     _github_headers,
+    _upgrade_slack_connector,
     is_outdated,
     parse_semver,
     upgrade_instance,
     upgrade_slack_binary_from_archive,
 )
+from agent_pack.verify import _check_slack_native_binding
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -164,6 +168,259 @@ class UpgradeTests(unittest.TestCase):
             self.assertIsNotNone(same_host)
             assert same_host is not None
             self.assertEqual(same_host.get_header("Authorization"), "Bearer ghp_dummy_token_for_test")
+
+    def _make_slack_local(self, root: Path) -> LocalConfig:
+        return LocalConfig(
+            slug="nova",
+            instance_name="Nova",
+            pack="packs/personal-assistant",
+            repo_path=REPO_ROOT,
+            agent_instance_home=root / "ai",
+            vigil_home=root / "vigil",
+            slack_home=root / "slack",
+            owner_name="Alex",
+            owner_email="alex@example.com",
+            timezone="UTC",
+        )
+
+    def _make_slack_zip(self, content: bytes, binary_name: str = "acp-slack-adapter") -> tuple[bytes, str]:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(f"package/{binary_name}", content)
+        raw = buf.getvalue()
+        return raw, hashlib.sha256(raw).hexdigest()
+
+    def test_slack_upgrade_native_manager_stops_before_swap_and_reregisters(self) -> None:
+        from unittest.mock import patch
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local = self._make_slack_local(root)
+            assert local.slack_home is not None
+            (local.slack_home / "bin").mkdir(parents=True)
+            (local.slack_home / "native-manager").mkdir(parents=True)
+            old_bin = local.slack_home / "bin" / "acp-slack-adapter"
+            old_bin.write_bytes(b"OLD_BIN_0_18_4")
+            (local.slack_home / "native-manager" / "enrollment.json").write_text(
+                json.dumps({"service": {"manager": "launch_agent", "name": "acp-slack-adapter-test-uuid"}}),
+                encoding="utf-8",
+            )
+
+            archive, sha = self._make_slack_zip(b"NEW_BIN_0_18_5")
+            events: list[tuple[str, bytes]] = []
+
+            def fake_run(cmd: list[str], **_kwargs):
+                if "native-stop" in cmd:
+                    events.append(("native-stop", old_bin.read_bytes()))
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"phase":"inactive"}', stderr="")
+                if "native-start" in cmd:
+                    events.append(("native-start", old_bin.read_bytes()))
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"state":"ready"}', stderr="")
+                if "--version" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="acp-slack-adapter 0.18.5\n", stderr="")
+                raise AssertionError(f"unexpected subprocess call: {cmd}")
+
+            def fake_fetch(url: str, _t: float) -> str:
+                if "releases/latest" in url:
+                    return json.dumps({
+                        "tag_name": "v0.18.5",
+                        "assets": [
+                            {"name": "acp-slack-adapter-aarch64-apple-darwin.zip", "browser_download_url": "https://example.test/bin.zip"},
+                            {"name": "acp-slack-adapter-aarch64-apple-darwin.zip.sha256", "browser_download_url": "https://example.test/bin.zip.sha256"},
+                        ],
+                    })
+                return f"{sha}  acp-slack-adapter-aarch64-apple-darwin.zip\n"
+
+            v = ComponentVersion("slack-connector", "0.18.4", "0.18.5", "outdated", str(old_bin), "")
+            with (
+                patch("agent_pack.upgrade._slack_asset_suffix", return_value=("aarch64-apple-darwin", ".zip")),
+                patch("agent_pack.upgrade.subprocess.run", side_effect=fake_run),
+            ):
+                res = _upgrade_slack_connector(local, v, "macos", 30.0, fake_fetch, lambda _u, _t: archive)
+
+            self.assertEqual(res.action, "upgraded")
+            self.assertEqual(res.after, "0.18.5")
+            # native-stop ran BEFORE swap (saw OLD bytes); native-start ran AFTER swap (saw NEW bytes)
+            self.assertEqual(events, [("native-stop", b"OLD_BIN_0_18_4"), ("native-start", b"NEW_BIN_0_18_5")])
+            self.assertEqual((local.slack_home / "bin" / "acp-slack-adapter.prev").read_bytes(), b"OLD_BIN_0_18_4")
+
+    def test_slack_upgrade_aborts_before_native_stop_on_sha_mismatch(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local = self._make_slack_local(root)
+            assert local.slack_home is not None
+            (local.slack_home / "bin").mkdir(parents=True)
+            (local.slack_home / "native-manager").mkdir(parents=True)
+            old_bin = local.slack_home / "bin" / "acp-slack-adapter"
+            old_bin.write_bytes(b"OLD_BIN_0_18_4")
+            (local.slack_home / "native-manager" / "enrollment.json").write_text(
+                json.dumps({"service": {"manager": "systemd_user", "name": "acp-slack-adapter-test.service"}}),
+                encoding="utf-8",
+            )
+            archive, _sha = self._make_slack_zip(b"NEW_BIN_0_18_5")
+
+            def fake_fetch(url: str, _t: float) -> str:
+                if "releases/latest" in url:
+                    return json.dumps({
+                        "tag_name": "v0.18.5",
+                        "assets": [
+                            {"name": "acp-slack-adapter-aarch64-apple-darwin.zip", "browser_download_url": "https://example.test/bin.zip"},
+                            {"name": "acp-slack-adapter-aarch64-apple-darwin.zip.sha256", "browser_download_url": "https://example.test/bin.zip.sha256"},
+                        ],
+                    })
+                return "0" * 64 + "  acp-slack-adapter.zip\n"
+
+            v = ComponentVersion("slack-connector", "0.18.4", "0.18.5", "outdated", str(old_bin), "")
+            with (
+                patch("agent_pack.upgrade._slack_asset_suffix", return_value=("aarch64-apple-darwin", ".zip")),
+                patch("agent_pack.upgrade.subprocess.run") as mock_run,
+            ):
+                with self.assertRaises(ValueError):
+                    _upgrade_slack_connector(local, v, "linux", 30.0, fake_fetch, lambda _u, _t: archive)
+                mock_run.assert_not_called()
+            self.assertEqual(old_bin.read_bytes(), b"OLD_BIN_0_18_4")
+
+    def test_slack_upgrade_recovers_when_already_drifted(self) -> None:
+        from unittest.mock import patch
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local = self._make_slack_local(root)
+            assert local.slack_home is not None
+            (local.slack_home / "bin").mkdir(parents=True)
+            (local.slack_home / "native-manager").mkdir(parents=True)
+            old_bin = local.slack_home / "bin" / "acp-slack-adapter"
+            old_bin.write_bytes(b"DRIFTED_BIN")
+            (local.slack_home / "native-manager" / "enrollment.json").write_text(
+                json.dumps({"service": {"manager": "systemd_user", "name": "acp-slack-adapter-test.service"}}),
+                encoding="utf-8",
+            )
+            archive, sha = self._make_slack_zip(b"FRESH_BIN_0_18_6")
+            cmds: list[list[str]] = []
+
+            def fake_run_recover(cmd: list[str], **_kwargs):
+                cmds.append(cmd)
+                if "native-stop" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Managed executable changed\n")
+                if cmd[:3] == ["systemctl", "--user", "stop"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "native-start" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"state":"ready"}', stderr="")
+                if "--version" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="acp-slack-adapter 0.18.6\n", stderr="")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            def fake_fetch(url: str, _t: float) -> str:
+                if "releases/latest" in url:
+                    return json.dumps({
+                        "tag_name": "v0.18.6",
+                        "assets": [
+                            {"name": "acp-slack-adapter-x86_64-unknown-linux-gnu.zip", "browser_download_url": "https://example.test/bin.zip"},
+                            {"name": "acp-slack-adapter-x86_64-unknown-linux-gnu.zip.sha256", "browser_download_url": "https://example.test/bin.zip.sha256"},
+                        ],
+                    })
+                return f"{sha}  bin.zip\n"
+
+            v = ComponentVersion("slack-connector", "0.18.5", "0.18.6", "outdated", str(old_bin), "")
+            with (
+                patch("agent_pack.upgrade._slack_asset_suffix", return_value=("x86_64-unknown-linux-gnu", ".zip")),
+                patch("agent_pack.upgrade.subprocess.run", side_effect=fake_run_recover),
+            ):
+                res = _upgrade_slack_connector(local, v, "linux", 30.0, fake_fetch, lambda _u, _t: archive)
+            self.assertEqual(res.action, "upgraded")
+            self.assertIn(["systemctl", "--user", "stop", "acp-slack-adapter-test.service"], cmds)
+
+    def test_slack_upgrade_fails_loud_when_native_start_not_ready(self) -> None:
+        from unittest.mock import patch
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local = self._make_slack_local(root)
+            assert local.slack_home is not None
+            (local.slack_home / "bin").mkdir(parents=True)
+            (local.slack_home / "native-manager").mkdir(parents=True)
+            old_bin = local.slack_home / "bin" / "acp-slack-adapter"
+            old_bin.write_bytes(b"OLD_BIN_0_18_5")
+            (local.slack_home / "native-manager" / "enrollment.json").write_text(
+                json.dumps({"service": {"manager": "systemd_user", "name": "acp-slack-adapter-test.service"}}),
+                encoding="utf-8",
+            )
+            archive, sha = self._make_slack_zip(b"FRESH_BIN_0_18_6")
+
+            def fake_run_bad_start(cmd: list[str], **_kwargs):
+                if "native-stop" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "native-start" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"state":"starting_or_unknown"}', stderr="")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            def fake_fetch(url: str, _t: float) -> str:
+                if "releases/latest" in url:
+                    return json.dumps({
+                        "tag_name": "v0.18.6",
+                        "assets": [
+                            {"name": "acp-slack-adapter-x86_64-unknown-linux-gnu.zip", "browser_download_url": "https://example.test/bin.zip"},
+                            {"name": "acp-slack-adapter-x86_64-unknown-linux-gnu.zip.sha256", "browser_download_url": "https://example.test/bin.zip.sha256"},
+                        ],
+                    })
+                return f"{sha}  bin.zip\n"
+
+            v = ComponentVersion("slack-connector", "0.18.5", "0.18.6", "outdated", str(old_bin), "")
+            with (
+                patch("agent_pack.upgrade._slack_asset_suffix", return_value=("x86_64-unknown-linux-gnu", ".zip")),
+                patch("agent_pack.upgrade.subprocess.run", side_effect=fake_run_bad_start),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "starting_or_unknown"):
+                    _upgrade_slack_connector(local, v, "linux", 30.0, fake_fetch, lambda _u, _t: archive)
+            self.assertEqual((local.slack_home / "bin" / "acp-slack-adapter.prev").read_bytes(), b"OLD_BIN_0_18_5")
+
+    def test_verify_detects_slack_native_binding_hash_mismatch_and_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local = self._make_slack_local(root)
+            assert local.slack_home is not None
+            (local.slack_home / "bin").mkdir(parents=True)
+            bin_name = "acp-slack-adapter.exe" if sys.platform == "win32" else "acp-slack-adapter"
+            exe = local.slack_home / "bin" / bin_name
+            exe.write_bytes(b"CURRENT_BINARY")
+
+            # Without native-manager enrollment, check is skipped (None)
+            self.assertIsNone(_check_slack_native_binding(local))
+
+            nm = local.slack_home / "native-manager"
+            (nm / "requests").mkdir(parents=True)
+            (nm / "enrollment.json").write_text('{"service":{"name":"svc"}}', encoding="utf-8")
+            (nm / "active.json").write_text('{"request_id":"req-12345678"}', encoding="utf-8")
+            good_sha = hashlib.sha256(b"CURRENT_BINARY").hexdigest()
+            (nm / "requests" / "req-12345678.json").write_text(
+                json.dumps({"binding": {"binary_sha256": good_sha}}),
+                encoding="utf-8",
+            )
+            ok_res = _check_slack_native_binding(local)
+            self.assertIsNotNone(ok_res)
+            assert ok_res is not None
+            self.assertTrue(ok_res.ok)
+
+            # Replacing binary without updating native-manager triggers failure
+            exe.write_bytes(b"DRIFTED_BINARY")
+            bad_res = _check_slack_native_binding(local)
+            self.assertIsNotNone(bad_res)
+            assert bad_res is not None
+            self.assertFalse(bad_res.ok)
+            self.assertIn("Native launch installation changed", bad_res.detail)
+
+            # Path traversal in active.json request_id is rejected
+            (nm / "active.json").write_text('{"request_id":"../enrollment"}', encoding="utf-8")
+            trav_res = _check_slack_native_binding(local)
+            self.assertIsNotNone(trav_res)
+            assert trav_res is not None
+            self.assertFalse(trav_res.ok)
+            self.assertIn("invalid request_id", trav_res.detail)
 
 
 if __name__ == "__main__":
