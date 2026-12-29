@@ -46,7 +46,7 @@ def to_launchd_plist(svc: ServiceDef) -> dict[str, Any]:
     else:
         payload["RunAtLoad"] = True
         payload["KeepAlive"] = True
-        payload["ThrottleInterval"] = 5
+        payload["ThrottleInterval"] = 2
     return payload
 
 
@@ -91,7 +91,7 @@ def to_systemd_service(svc: ServiceDef) -> str:
     for k, v in svc.env.items():
         lines.append(f'Environment="{k}={v}"')
     if svc.interval_seconds is None:
-        lines.extend(["Restart=on-failure", "RestartSec=5"])
+        lines.extend(["Restart=on-failure", "RestartSec=2"])
     lines.extend([
         f"StandardOutput=append:{svc.log_dir / f'{svc.log_prefix}.stdout.log'}",
         f"StandardError=append:{svc.log_dir / f'{svc.log_prefix}.stderr.log'}",

@@ -166,9 +166,25 @@ class CrossPlatformTests(unittest.TestCase):
             ado_plist = plistlib.loads((svc_dir / "io.constellation.helper-ado-mcp-bridge.plist").read_bytes())
             self.assertIn(str(custom_node), ado_plist["ProgramArguments"])
             self.assertTrue(ado_plist["EnvironmentVariables"]["PATH"].startswith(f"{custom_node.parent}:"))
+            self.assertEqual(ado_plist["ThrottleInterval"], 2)
 
             # 3. Missing team_pulse_config emits clear warning note.
             self.assertTrue(any("team_pulse_config" in n for n in res.notes))
+
+    def test_persistent_daemon_restart_intervals_stay_short(self) -> None:
+        from agent_pack.services import ServiceDef, to_launchd_plist, to_systemd_service
+
+        svc = ServiceDef(
+            name="agent-pack-helper-workiq",
+            macos_label="io.constellation.helper-workiq-mcp-bridge",
+            argv=["/usr/bin/env", "workiq-mcp-bridge"],
+            workdir=Path("/tmp"),
+            env={"PATH": "/usr/bin"},
+            log_dir=Path("/tmp"),
+            log_prefix="workiq",
+        )
+        self.assertEqual(to_launchd_plist(svc)["ThrottleInterval"], 2)
+        self.assertIn("RestartSec=2", to_systemd_service(svc))
 
 
 if __name__ == "__main__":
