@@ -622,6 +622,7 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             native_bin = ai_home / "tools" / "workiq-mcp" / "node_modules" / "@microsoft" / "workiq" / "bin" / "osx-arm64" / "workiq"
             native_bin.parent.mkdir(parents=True)
             native_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            native_bin.chmod(0o755)
 
             inst_cfg = cfg_root / "nova"
             inst_cfg.mkdir(parents=True)
@@ -876,6 +877,7 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             native_bin = ai_home / "tools" / "workiq-mcp" / "node_modules" / "@microsoft" / "workiq" / "bin" / "osx-arm64" / "workiq"
             native_bin.parent.mkdir(parents=True)
             native_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            native_bin.chmod(0o755)
 
             inst_cfg = cfg_root / "nova"
             inst_cfg.mkdir(parents=True)
@@ -886,14 +888,120 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                 f'agent_instance_home = {json.dumps(str(ai_home))}\n'
                 f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
                 f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = "/deleted/global/node"\n\n'
                 f'[integrations]\nworkiq = true\n\n'
                 f'[integrations.workiq_config]\nmanage_service = true\nnode_bin = "/deleted/node"\n',
                 encoding="utf-8",
             )
 
+            # Default run_npm=True must NEVER probe Node or invoke npm when native WorkIQ binary is used.
             with patch("agent_pack.apply.py_platform.machine", return_value="arm64"), \
-                 patch("agent_pack.apply.resolve_trusted_node", side_effect=AssertionError("Node must not be probed when native WorkIQ binary is used")):
+                 patch("agent_pack.apply.resolve_trusted_node", side_effect=AssertionError("Node must not be probed when native WorkIQ binary is used")), \
+                 patch("agent_pack.apply.subprocess.run", side_effect=AssertionError("npm must not be invoked when native WorkIQ binary is used")):
                 res = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+            self.assertEqual(res.slug, "nova")
+            parsed = plistlib.loads((svc_dir / "io.constellation.nova-workiq-mcp-bridge.plist").read_bytes())
+            self.assertIn(str(native_bin), parsed["ProgramArguments"])
+
+            # Verify also skips unused node_bin when only native WorkIQ is enabled.
+            with patch("agent_pack.apply.py_platform.machine", return_value="arm64"):
+                report = verify_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    check_acp=False,
+                    check_mcp=False,
+                    check_versions=False,
+                    timeout_s=1.0,
+                )
+            self.assertNotIn("node_bin", {c.name for c in report.checks})
+
+            # Explicit executable workiq_bin also bypasses Node + npm completely.
+            explicit_bin = root / "bin" / "workiq"
+            explicit_bin.parent.mkdir(parents=True)
+            explicit_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            explicit_bin.chmod(0o755)
+            native_bin.unlink()
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = "/deleted/global/node"\n\n'
+                f'[integrations]\nworkiq = true\n\n'
+                f'[integrations.workiq_config]\nmanage_service = true\nworkiq_bin = {json.dumps(str(explicit_bin))}\n',
+                encoding="utf-8",
+            )
+            with patch("agent_pack.apply.resolve_trusted_node", side_effect=AssertionError("Node must not be probed for explicit workiq_bin")), \
+                 patch("agent_pack.apply.subprocess.run", side_effect=AssertionError("npm must not be invoked for explicit workiq_bin")):
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+            parsed_exp = plistlib.loads((svc_dir / "io.constellation.nova-workiq-mcp-bridge.plist").read_bytes())
+            self.assertIn(str(explicit_bin), parsed_exp["ProgramArguments"])
+            report_exp = verify_instance(
+                "nova",
+                config_root=cfg_root,
+                check_acp=False,
+                check_mcp=False,
+                check_versions=False,
+                timeout_s=1.0,
+            )
+            self.assertNotIn("node_bin", {c.name for c in report_exp.checks})
+
+    def test_workiq_non_executable_or_missing_native_bin_does_not_bypass_node(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home, vigil_home, cfg_root, svc_dir = root / "ai", root / "vigil", root / "cfg", root / "svc"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+
+            # 1. Non-executable sibling native binary (mode 0o644) must NOT bypass Node.
+            non_exec_sibling = ai_home / "tools" / "workiq-mcp" / "node_modules" / "@microsoft" / "workiq" / "bin" / "osx-arm64" / "workiq"
+            non_exec_sibling.parent.mkdir(parents=True)
+            non_exec_sibling.write_text("#!/bin/sh\n", encoding="utf-8")
+            non_exec_sibling.chmod(0o644)
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            base_toml = (
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[integrations]\nworkiq = true\n\n'
+            )
+            (inst_cfg / "local.toml").write_text(
+                base_toml + '[integrations.workiq_config]\nmanage_service = true\n',
+                encoding="utf-8",
+            )
+            with patch("agent_pack.apply.py_platform.machine", return_value="arm64"), \
+                 patch("agent_pack.apply.resolve_trusted_node", return_value=None), \
+                 self.assertRaises(RuntimeError):
+                apply_instance(
                     "nova",
                     config_root=cfg_root,
                     service_dir=svc_dir,
@@ -903,9 +1011,79 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                     agent_pack_bin="/usr/local/bin/agent-pack",
                     platform_override="macos",
                 )
-            self.assertEqual(res.slug, "nova")
-            parsed = plistlib.loads((svc_dir / "io.constellation.nova-workiq-mcp-bridge.plist").read_bytes())
-            self.assertIn(str(native_bin), parsed["ProgramArguments"])
+
+            # 2. Missing, directory, or non-executable explicit workiq_bin must NOT bypass Node.
+            non_exec_explicit = root / "not-exec-workiq"
+            non_exec_explicit.write_text("#!/bin/sh\n", encoding="utf-8")
+            non_exec_explicit.chmod(0o644)
+            dir_explicit = root / "workiq-dir"
+            dir_explicit.mkdir()
+            for bad_bin in ("/nonexistent/workiq", str(non_exec_explicit), str(dir_explicit)):
+                (inst_cfg / "local.toml").write_text(
+                    base_toml + f'[integrations.workiq_config]\nmanage_service = true\nworkiq_bin = {json.dumps(bad_bin)}\n',
+                    encoding="utf-8",
+                )
+                with patch("agent_pack.apply.py_platform.machine", return_value="arm64"), \
+                     patch("agent_pack.apply.resolve_trusted_node", return_value=None), \
+                     self.assertRaises(RuntimeError):
+                    apply_instance(
+                        "nova",
+                        config_root=cfg_root,
+                        service_dir=svc_dir,
+                        manage_services=False,
+                        use_live_cli=False,
+                        run_npm=False,
+                        agent_pack_bin="/usr/local/bin/agent-pack",
+                        platform_override="macos",
+                    )
+
+    def test_verify_scopes_node_bin_check_to_enabled_node_sidecars(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home, vigil_home, cfg_root = root / "ai", root / "vigil", root / "cfg"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+
+            base = (
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = "/deleted/global/node"\n\n'
+            )
+
+            # 1. No Node sidecars enabled -> unused [tools].node_bin must not fail verify.
+            (inst_cfg / "local.toml").write_text(base + '[integrations]\nworkiq = false\n', encoding="utf-8")
+            r_none = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            self.assertNotIn("node_bin", {c.name for c in r_none.checks})
+
+            # 2. Unmanaged WorkIQ -> unused node_bin must not fail verify.
+            (inst_cfg / "local.toml").write_text(
+                base + '[integrations]\nworkiq = true\n\n[integrations.workiq_config]\nmanage_service = false\nnode_bin = "/deleted/wiq/node"\n',
+                encoding="utf-8",
+            )
+            r_unmanaged = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            self.assertNotIn("node_bin", {c.name for c in r_unmanaged.checks})
+
+            # 3. Managed WorkIQ WITHOUT native binary (uses workiq.js) -> missing node_bin MUST fail verify.
+            (inst_cfg / "local.toml").write_text(
+                base + '[integrations]\nworkiq = true\n\n[integrations.workiq_config]\nmanage_service = true\nnode_bin = "/deleted/wiq/node"\n',
+                encoding="utf-8",
+            )
+            r_js = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            by_js = {c.name: c for c in r_js.checks}
+            self.assertIn("node_bin", by_js)
+            self.assertFalse(by_js["node_bin"].ok)
+            self.assertIn("[integrations.workiq_config].node_bin=/deleted/wiq/node", by_js["node_bin"].detail)
 
 
 if __name__ == "__main__":

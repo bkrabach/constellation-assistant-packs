@@ -8,8 +8,10 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 import json
+import ntpath
 import os
 from pathlib import Path, PureWindowsPath
+import posixpath
 import re
 import shutil
 import stat
@@ -20,7 +22,10 @@ import tempfile
 from .platform import detect_platform
 
 MIN_NODE_MAJOR = 22
-NODE_VERSION_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+NODE_VERSION_RE = re.compile(
+    r"\Av(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z",
+    re.ASCII,
+)
 NODE_PROBE_TIMEOUT_SECONDS = 5.0
 NODE_PROBE_EXPR = "JSON.stringify({v:process.version,e:process.execPath})"
 WINDOWS_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -65,14 +70,32 @@ def _dedupe_paths(paths: Sequence[Path], *, windows: bool) -> list[Path]:
     return out
 
 
+def _has_invalid_path_chars(path: Path) -> bool:
+    raw = str(path)
+    if "\x00" in raw:
+        return True
+    try:
+        raw.encode("utf-8")
+    except UnicodeError:
+        return True
+    return False
+
+
 def _is_absolute_path(path: Path, *, windows: bool) -> bool:
     if windows:
         return PureWindowsPath(str(path)).is_absolute() or path.is_absolute()
     return path.is_absolute()
 
 
+def _posix_norm_path(path: Path) -> Path:
+    norm = posixpath.normpath(str(path))
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return Path(norm)
+
+
 def _windows_norm_parts(path: Path) -> tuple[str, ...]:
-    raw = str(path).replace("/", "\\")
+    raw = ntpath.normpath(str(path).replace("/", "\\"))
     return tuple(p.lower() for p in PureWindowsPath(raw).parts if p)
 
 
@@ -82,7 +105,7 @@ def _path_is_within(child: Path, parent: Path, *, windows: bool) -> bool:
         p_parts = _windows_norm_parts(parent)
         return bool(p_parts) and len(c_parts) >= len(p_parts) and c_parts[: len(p_parts)] == p_parts
     try:
-        return child.is_relative_to(parent)
+        return _posix_norm_path(child).is_relative_to(_posix_norm_path(parent))
     except ValueError:
         return False
 
@@ -90,7 +113,8 @@ def _path_is_within(child: Path, parent: Path, *, windows: bool) -> bool:
 def _is_filesystem_root(path: Path, *, windows: bool) -> bool:
     if windows:
         return len(_windows_norm_parts(path)) <= 1
-    return path.parent == path
+    norm = _posix_norm_path(path)
+    return norm.parent == norm
 
 
 def _default_trusted_group_gids() -> frozenset[int]:
@@ -108,28 +132,6 @@ def _default_trusted_group_gids() -> frozenset[int]:
     return frozenset(gids)
 
 
-def _default_temp_dirs(platform: str, env: Mapping[str, str]) -> list[Path]:
-    raw: list[str] = []
-    try:
-        if td := tempfile.gettempdir():
-            raw.append(td)
-    except OSError:
-        pass
-    raw.extend(val for k in ("TMPDIR", "TEMP", "TMP") if (val := str(env.get(k) or "").strip()))
-    if platform != "windows":
-        raw.extend(("/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"))
-    paths: list[Path] = []
-    for item in raw:
-        p = Path(item)
-        paths.append(p)
-        if platform != "windows":
-            try:
-                paths.append(p.resolve(strict=False))
-            except OSError:
-                pass
-    return _dedupe_paths(paths, windows=(platform == "windows"))
-
-
 def _env_get_ci(env: Mapping[str, str], key: str) -> str:
     """Case-insensitive environment lookup (safe across Windows and POSIX test dicts)."""
     if key in env:
@@ -139,6 +141,35 @@ def _env_get_ci(env: Mapping[str, str], key: str) -> str:
         if k.lower() == target:
             return str(v or "").strip()
     return ""
+
+
+def _default_temp_dirs(platform: str, env: Mapping[str, str]) -> list[Path]:
+    raw: list[str] = []
+    try:
+        if td := tempfile.gettempdir():
+            raw.append(td)
+    except OSError:
+        pass
+    raw.extend(val for k in ("TMPDIR", "TEMP", "TMP") if (val := _env_get_ci(env, k)))
+    if platform == "windows":
+        sys_root = _env_get_ci(env, "SystemRoot") or r"C:\Windows"
+        raw.extend((f"{sys_root}\\Temp", f"{sys_root}\\Tasks", r"C:\Windows\Temp", r"C:\Windows\Tasks"))
+        if local_app := _env_get_ci(env, "LocalAppData"):
+            raw.append(f"{local_app}\\Temp")
+        if user_profile := _env_get_ci(env, "UserProfile"):
+            raw.append(f"{user_profile}\\AppData\\Local\\Temp")
+    else:
+        raw.extend(("/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"))
+    paths: list[Path] = []
+    for item in raw:
+        p = Path(item)
+        paths.append(p)
+        if platform != "windows":
+            try:
+                paths.append(p.resolve(strict=False))
+            except (OSError, ValueError, UnicodeError):
+                pass
+    return _dedupe_paths(paths, windows=(platform == "windows"))
 
 
 def default_trusted_roots(
@@ -183,10 +214,12 @@ def is_executable_file(
     access_fn: AccessFn = os.access,
 ) -> bool:
     """Return True if ``path`` exists, is a regular file, and is executable."""
+    if _has_invalid_path_chars(path):
+        return False
     plat = detect_platform(platform)
     try:
         st = stat_fn(path)
-    except OSError:
+    except (OSError, ValueError, UnicodeError):
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
@@ -194,7 +227,30 @@ def is_executable_file(
         return path.suffix.lower() in (".exe", ".cmd", ".bat")
     if (st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)) == 0:
         return False
-    return bool(access_fn(path, os.X_OK))
+    try:
+        return bool(access_fn(path, os.X_OK))
+    except (OSError, ValueError, UnicodeError):
+        return False
+
+
+def is_valid_executable_path(
+    path_str: str | Path | None,
+    *,
+    platform: str | None = None,
+    stat_fn: StatFn = os.stat,
+    access_fn: AccessFn = os.access,
+) -> bool:
+    """Return True if ``path_str`` is an absolute, existing, executable regular file."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False
+    plat = detect_platform(platform)
+    candidate = Path(raw).expanduser()
+    if _has_invalid_path_chars(candidate):
+        return False
+    if not _is_absolute_path(candidate, windows=(plat == "windows")):
+        return False
+    return is_executable_file(candidate, platform=plat, stat_fn=stat_fn, access_fn=access_fn)
 
 
 def is_valid_configured_node_bin(
@@ -205,14 +261,7 @@ def is_valid_configured_node_bin(
     access_fn: AccessFn = os.access,
 ) -> bool:
     """Return True if a configured ``node_bin`` is an absolute, existing, executable file."""
-    raw = str(path_str or "").strip()
-    if not raw:
-        return False
-    plat = detect_platform(platform)
-    candidate = Path(raw).expanduser()
-    if not _is_absolute_path(candidate, windows=(plat == "windows")):
-        return False
-    return is_executable_file(candidate, platform=plat, stat_fn=stat_fn, access_fn=access_fn)
+    return is_valid_executable_path(path_str, platform=platform, stat_fn=stat_fn, access_fn=access_fn)
 
 
 def _is_in_disallowed_location(
@@ -222,11 +271,18 @@ def _is_in_disallowed_location(
         return True
     if cwd is None or _is_filesystem_root(cwd, windows=windows):
         return False
-    same_as_home = _windows_norm_parts(cwd) == _windows_norm_parts(home) if windows else cwd == home
-    if not same_as_home:
-        return _path_is_within(path, cwd, windows=windows)
-    parent = Path(str(PureWindowsPath(str(path)).parent)) if windows else path.parent
-    return _windows_norm_parts(parent) == _windows_norm_parts(cwd) if windows else parent == cwd
+    if windows:
+        c_parts = _windows_norm_parts(cwd)
+        h_parts = _windows_norm_parts(home)
+        if c_parts != h_parts:
+            return _path_is_within(path, cwd, windows=True)
+        p_parts = _windows_norm_parts(path)
+        return len(p_parts) == len(c_parts) + 1 and p_parts[:-1] == c_parts
+    c_norm = _posix_norm_path(cwd)
+    h_norm = _posix_norm_path(home)
+    if c_norm != h_norm:
+        return _path_is_within(path, c_norm, windows=False)
+    return _posix_norm_path(path).parent == c_norm
 
 
 def _matches_trusted_roots(
@@ -238,7 +294,7 @@ def _matches_trusted_roots(
         if not windows:
             try:
                 resolved_root = resolve_fn(root) if resolve_fn is not None else root.resolve(strict=False)
-            except OSError:
+            except (OSError, ValueError, UnicodeError):
                 resolved_root = root
             if resolved_root != root and _path_is_within(path, resolved_root, windows=windows):
                 return True
@@ -255,7 +311,7 @@ def _check_posix_ancestry(
         checked.add(p)
         try:
             st = stat_fn(p)
-        except OSError:
+        except (OSError, ValueError, UnicodeError):
             return False
         if st.st_uid not in (0, self_uid) or (st.st_mode & stat.S_IWOTH) != 0:
             return False
@@ -276,13 +332,19 @@ def _check_trusted_file_mode(
 ) -> bool:
     try:
         st = stat_fn(resolved)
-    except OSError:
+    except (OSError, ValueError, UnicodeError):
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
     if windows:
         return resolved.suffix.lower() == ".exe"
-    if (st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)) == 0 or not access_fn(resolved, os.X_OK):
+    try:
+        is_exec = (st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)) != 0 and bool(
+            access_fn(resolved, os.X_OK)
+        )
+    except (OSError, ValueError, UnicodeError):
+        return False
+    if not is_exec:
         return False
     uid_callable = getuid_fn if getuid_fn is not None else getattr(os, "getuid", lambda: 0)
     gids = trusted_group_gids if trusted_group_gids is not None else _default_trusted_group_gids()
@@ -309,6 +371,8 @@ def is_trusted_node_path(
     require_trusted_root: bool = True,
 ) -> Path | None:
     """Pre-execution trust gate for a candidate Node.js binary; returns resolved Path or None."""
+    if _has_invalid_path_chars(path):
+        return None
     plat = detect_platform(platform)
     windows = plat == "windows"
     if not _is_absolute_path(path, windows=windows):
@@ -320,7 +384,7 @@ def is_trusted_node_path(
     if eff_cwd is None:
         try:
             eff_cwd = Path.cwd() if windows else Path.cwd().resolve()
-        except OSError:
+        except (OSError, ValueError, UnicodeError):
             eff_cwd = None
     eff_roots = list(trusted_roots) if trusted_roots is not None else default_trusted_roots(plat, home=h, env=e)
 
@@ -328,9 +392,9 @@ def is_trusted_node_path(
         return None
     try:
         resolved = resolve_fn(path) if resolve_fn is not None else path.resolve(strict=True)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError, UnicodeError):
         return None
-    if not _is_absolute_path(resolved, windows=windows):
+    if _has_invalid_path_chars(resolved) or not _is_absolute_path(resolved, windows=windows):
         return None
     if _is_in_disallowed_location(resolved, windows=windows, temp_dirs=eff_temp, cwd=eff_cwd, home=h):
         return None
@@ -430,8 +494,8 @@ def discover_node_candidates(
 def _minimal_probe_env(platform: str, home: Path, env: Mapping[str, str]) -> dict[str, str]:
     if platform == "windows":
         return {
-            "SYSTEMROOT": str(env.get("SYSTEMROOT") or r"C:\Windows"),
-            "COMSPEC": str(env.get("COMSPEC") or r"C:\Windows\System32\cmd.exe"),
+            "SYSTEMROOT": _env_get_ci(env, "SYSTEMROOT") or r"C:\Windows",
+            "COMSPEC": _env_get_ci(env, "COMSPEC") or r"C:\Windows\System32\cmd.exe",
             "PATH": "",
         }
     return {"HOME": str(home), "PATH": "/usr/bin:/bin"}
@@ -450,7 +514,10 @@ def _parse_probe_payload(stdout: str, *, min_major: int) -> tuple[tuple[int, int
     parsed = parse_node_version(raw_ver)
     if parsed is None or parsed[0] < min_major:
         return None
-    return parsed, raw_ver, Path(raw_exec.strip())
+    exec_path = Path(raw_exec.strip())
+    if _has_invalid_path_chars(exec_path):
+        return None
+    return parsed, raw_ver, exec_path
 
 
 def probe_node_candidate(
@@ -472,48 +539,61 @@ def probe_node_candidate(
     run_fn: RunFn = subprocess.run,
 ) -> ResolvedNode | None:
     """Validate ``path`` before execution, probe version/execPath, and re-validate execPath."""
-    plat = detect_platform(platform)
-    h = home if home is not None else Path.home()
-    e = env if env is not None else os.environ
-    eff_roots = list(trusted_roots) if trusted_roots is not None else default_trusted_roots(plat, home=h, env=e)
-    trust_kw: dict[str, object] = {
-        "platform": plat, "home": h, "env": e, "cwd": cwd, "temp_dirs": temp_dirs,
-        "trusted_roots": eff_roots, "stat_fn": stat_fn, "access_fn": access_fn,
-        "getuid_fn": getuid_fn, "trusted_group_gids": trusted_group_gids,
-        "resolve_fn": resolve_fn, "require_trusted_root": True,
-    }
-    resolved = is_trusted_node_path(path, **trust_kw)  # type: ignore[arg-type]
-    if resolved is None:
-        return None
-
-    probe_cwd = str(PureWindowsPath(str(resolved)).parent) if plat == "windows" else str(resolved.parent)
-    probe_kwargs: dict[str, object] = {
-        "capture_output": True, "text": True, "timeout": timeout_s,
-        "cwd": probe_cwd, "env": _minimal_probe_env(plat, h, e), "stdin": subprocess.DEVNULL,
-    }
-    if plat == "windows" and (sys.platform == "win32" or run_fn is not subprocess.run):
-        probe_kwargs["creationflags"] = WINDOWS_CREATE_NO_WINDOW
     try:
+        plat = detect_platform(platform)
+        h = home if home is not None else Path.home()
+        e = env if env is not None else os.environ
+        eff_roots = list(trusted_roots) if trusted_roots is not None else default_trusted_roots(plat, home=h, env=e)
+        trust_kw: dict[str, object] = {
+            "platform": plat, "home": h, "env": e, "cwd": cwd, "temp_dirs": temp_dirs,
+            "trusted_roots": eff_roots, "stat_fn": stat_fn, "access_fn": access_fn,
+            "getuid_fn": getuid_fn, "trusted_group_gids": trusted_group_gids,
+            "resolve_fn": resolve_fn, "require_trusted_root": True,
+        }
+        resolved = is_trusted_node_path(path, **trust_kw)  # type: ignore[arg-type]
+        if resolved is None:
+            return None
+
+        probe_cwd = str(PureWindowsPath(str(resolved)).parent) if plat == "windows" else str(resolved.parent)
+        probe_kwargs: dict[str, object] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": timeout_s,
+            "cwd": probe_cwd,
+            "env": _minimal_probe_env(plat, h, e),
+            "stdin": subprocess.DEVNULL,
+        }
+        if plat == "windows" and (sys.platform == "win32" or run_fn is not subprocess.run):
+            probe_kwargs["creationflags"] = WINDOWS_CREATE_NO_WINDOW
         proc = run_fn([str(resolved), "-p", NODE_PROBE_EXPR], **probe_kwargs)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0 or not (proc.stdout or "").strip():
-        return None
+        raw_stdout = proc.stdout
+        if isinstance(raw_stdout, bytes):
+            stdout_text = raw_stdout.decode("utf-8", errors="replace")
+        elif isinstance(raw_stdout, str):
+            stdout_text = raw_stdout
+        else:
+            return None
+        if proc.returncode != 0 or not stdout_text.strip():
+            return None
 
-    parsed_out = _parse_probe_payload(proc.stdout, min_major=min_major)
-    if parsed_out is None:
-        return None
-    parsed_ver, raw_ver, exec_candidate = parsed_out
-    trusted_exec = is_trusted_node_path(exec_candidate, **trust_kw)  # type: ignore[arg-type]
-    if trusted_exec is None:
-        return None
+        parsed_out = _parse_probe_payload(stdout_text, min_major=min_major)
+        if parsed_out is None:
+            return None
+        parsed_ver, raw_ver, exec_candidate = parsed_out
+        trusted_exec = is_trusted_node_path(exec_candidate, **trust_kw)  # type: ignore[arg-type]
+        if trusted_exec is None:
+            return None
 
-    emit_path = (
-        path
-        if _matches_trusted_roots(path, eff_roots, windows=(plat == "windows"), resolve_fn=resolve_fn)
-        else trusted_exec
-    )
-    return ResolvedNode(path=emit_path, exec_path=trusted_exec, version=parsed_ver, version_str=raw_ver)
+        emit_path = (
+            path
+            if _matches_trusted_roots(path, eff_roots, windows=(plat == "windows"), resolve_fn=resolve_fn)
+            else trusted_exec
+        )
+        return ResolvedNode(path=emit_path, exec_path=trusted_exec, version=parsed_ver, version_str=raw_ver)
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return None
 
 
 def resolve_trusted_node(
@@ -553,14 +633,19 @@ def resolve_trusted_node(
     best: ResolvedNode | None = None
     seen_resolved: set[str] = set()
     for cand in cand_list:
-        trusted_resolved = is_trusted_node_path(cand, require_trusted_root=True, **common_kw)  # type: ignore[arg-type]
-        if trusted_resolved is None:
+        try:
+            trusted_resolved = is_trusted_node_path(cand, require_trusted_root=True, **common_kw)  # type: ignore[arg-type]
+            if trusted_resolved is None:
+                continue
+            rkey = str(trusted_resolved).lower() if plat == "windows" else str(trusted_resolved)
+            if rkey in seen_resolved:
+                continue
+            seen_resolved.add(rkey)
+            probed = probe_node_candidate(
+                cand, min_major=min_major, timeout_s=timeout_s, run_fn=run_fn, **common_kw
+            )  # type: ignore[arg-type]
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
             continue
-        rkey = str(trusted_resolved).lower() if plat == "windows" else str(trusted_resolved)
-        if rkey in seen_resolved:
-            continue
-        seen_resolved.add(rkey)
-        probed = probe_node_candidate(cand, min_major=min_major, timeout_s=timeout_s, run_fn=run_fn, **common_kw)  # type: ignore[arg-type]
         if probed is not None and (best is None or probed.version > best.version):
             best = probed
     return best

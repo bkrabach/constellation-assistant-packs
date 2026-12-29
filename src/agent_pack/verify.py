@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from .apply import enabled_node_dependent_sidecars
 from .node_runtime import MIN_NODE_MAJOR, is_valid_configured_node_bin
 from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
 from .runtime_checks import (
@@ -244,8 +245,11 @@ def _node_remediation(slug: str | None) -> str:
     )
 
 
-def _check_node_bin(local: LocalConfig, rendered: RenderedPack) -> CheckResult | None:
-    """Validate configured global and per-sidecar ``node_bin`` paths on disk."""
+def _collect_required_node_bins(
+    local: LocalConfig,
+    rendered: RenderedPack,
+    node_sids: list[str],
+) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -264,24 +268,42 @@ def _check_node_bin(local: LocalConfig, rendered: RenderedPack) -> CheckResult |
     if raw_tools_node:
         _add("[tools].node_bin", raw_tools_node)
 
-    for sid in ("workiq", "ado", "azure_readonly"):
-        if sid not in rendered.sidecars:
-            continue
+    any_fallback = False
+    for sid in node_sids:
         ucfg = rendered.sidecars[sid].get("user_config") or {}
         raw_override = str(ucfg.get("node_bin") or "").strip()
         if raw_override:
             _add(f"[integrations.{sid}_config].node_bin", raw_override)
+        else:
+            any_fallback = True
 
-    if local.node_bin and not any(path == str(Path(local.node_bin).expanduser()) for _, path in entries):
+    if (
+        any_fallback
+        and local.node_bin
+        and not any(path == str(Path(local.node_bin).expanduser()) for _, path in entries)
+    ):
         _add("local.node_bin", local.node_bin)
+    return entries
 
+
+def _check_node_bin(
+    local: LocalConfig,
+    rendered: RenderedPack,
+    *,
+    platform: str | None = None,
+) -> CheckResult | None:
+    """Validate configured ``node_bin`` paths strictly when enabled sidecars require Node.js."""
+    node_sids = enabled_node_dependent_sidecars(local, rendered, platform=platform)
+    if not node_sids:
+        return None
+    entries = _collect_required_node_bins(local, rendered, node_sids)
     if not entries:
         return None
 
     missing = [
         f"{label}={path_str}"
         for label, path_str in entries
-        if not is_valid_configured_node_bin(path_str)
+        if not is_valid_configured_node_bin(path_str, platform=platform)
     ]
     if missing:
         return CheckResult(

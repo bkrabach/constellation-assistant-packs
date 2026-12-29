@@ -29,9 +29,11 @@ def _fake_stat(mode: int, uid: int = 0, gid: int = 0) -> os.stat_result:
 
 class NodeRuntimeTests(unittest.TestCase):
     def test_parse_node_version_is_strict(self) -> None:
+        self.assertEqual(parse_node_version("v0.0.0"), (0, 0, 0))
         self.assertEqual(parse_node_version("v22.0.0"), (22, 0, 0))
         self.assertEqual(parse_node_version("v22.14.3"), (22, 14, 3))
         self.assertEqual(parse_node_version("v24.1.0"), (24, 1, 0))
+        self.assertEqual(parse_node_version("v999999999.0.0"), (999999999, 0, 0))
         for bad in (
             "",
             "22.14.0",
@@ -43,6 +45,13 @@ class NodeRuntimeTests(unittest.TestCase):
             "v22.0.0\n",
             " v22.0.0",
             "node v22.0.0",
+            "v２２.０.０",
+            "v٢٢.0.0",
+            "v022.0.0",
+            "v22.01.0",
+            "v22.0.00",
+            "v1000000000.0.0",
+            "v" + ("9" * 5000) + ".0.0",
         ):
             self.assertIsNone(parse_node_version(bad), f"expected rejection for {bad!r}")
 
@@ -387,6 +396,159 @@ class NodeRuntimeTests(unittest.TestCase):
             npm_bin.unlink()
             fallback = resolve_npm_for_node(node_bin, platform="macos", which_fn=lambda _: "/other/path/npm")
             self.assertEqual(fallback, "/other/path/npm")
+
+    def test_posix_normpath_and_windows_systemroot_temp_tasks_exclusions(self) -> None:
+        self_uid = 501
+        root = Path("/opt/pkg")
+
+        def _stat_ok(_p: Path) -> os.stat_result:
+            return _fake_stat(stat.S_IFREG | 0o755, uid=self_uid, gid=0)
+
+        posix_common = dict(
+            platform="macos",
+            home=Path("/home/dev"),
+            cwd=Path("/workspace/app"),
+            temp_dirs=[Path("/tmp")],
+            trusted_roots=[root],
+            stat_fn=_stat_ok,
+            access_fn=lambda _p, _m: True,
+            getuid_fn=lambda: self_uid,
+            trusted_group_gids={0},
+            resolve_fn=lambda p: p,
+        )
+        # Traversal out of trusted root into /tmp and leading //tmp must be rejected.
+        self.assertIsNone(is_trusted_node_path(Path("/opt/pkg/../tmp/node"), **posix_common))
+        self.assertIsNone(is_trusted_node_path(Path("//tmp/node"), **posix_common))
+        self.assertIsNone(is_trusted_node_path(Path("/opt/pkg/../../tmp/node"), **posix_common))
+
+        win_env = {
+            "ProgramFiles": r"C:\Program Files",
+            "UserProfile": r"C:\Profiles\dev",
+            "SystemRoot": r"C:\Windows",
+            "COMSPEC": r"C:\Windows\System32\cmd.exe",
+        }
+        win_common = dict(
+            platform="windows",
+            home=Path(r"C:\Profiles\dev"),
+            env=win_env,
+            cwd=Path(r"C:\Work\repo"),
+            stat_fn=_stat_ok,
+            resolve_fn=lambda p: p,
+        )
+        # SystemRoot itself is not in default_trusted_roots, and SystemRoot\Temp + Windows\Tasks are disallowed even if rooted.
+        self.assertIsNone(is_trusted_node_path(Path(r"C:\Windows\System32\node.exe"), **win_common))
+        self.assertIsNone(
+            is_trusted_node_path(
+                Path(r"C:\Windows\Temp\node.exe"),
+                trusted_roots=[Path(r"C:\Windows")],
+                **win_common,
+            )
+        )
+        self.assertIsNone(
+            is_trusted_node_path(
+                Path(r"C:\Windows\Tasks\node.exe"),
+                trusted_roots=[Path(r"C:\Windows")],
+                **win_common,
+            )
+        )
+        self.assertIsNone(
+            is_trusted_node_path(
+                Path(r"C:\Program Files\..\Windows\Temp\node.exe"),
+                trusted_roots=[Path(r"C:\Program Files"), Path(r"C:\Windows")],
+                **win_common,
+            )
+        )
+
+    def test_candidate_level_exception_containment_and_guarded_utf8_decoding(self) -> None:
+        self_uid = 501
+        root = Path("/opt/pkg")
+        bad_pre_os = root / "bad-pre-os" / "node"
+        bad_pre_val = root / "bad-pre-val" / "node"
+        bad_probe_uni = root / "bad-probe-uni" / "node"
+        bad_probe_sub = root / "bad-probe-sub" / "node"
+        bad_surrogate_exec = root / "bad-surrogate" / "node"
+        bad_post_val = root / "bad-post-val" / "node"
+        bad_bytes_out = root / "bad-bytes" / "node"
+        good_node = root / "good" / "bin" / "node"
+
+        all_nodes = {
+            bad_pre_os,
+            bad_pre_val,
+            bad_probe_uni,
+            bad_probe_sub,
+            bad_surrogate_exec,
+            bad_post_val,
+            bad_bytes_out,
+            good_node,
+        }
+
+        def _stat(p: Path) -> os.stat_result:
+            if p == bad_pre_os:
+                raise OSError("EIO on broken mount")
+            if p == bad_pre_val:
+                raise ValueError("bad path value")
+            if p == root / "post-crash" / "node":
+                raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+            if p in all_nodes:
+                return _fake_stat(stat.S_IFREG | 0o755, uid=self_uid, gid=0)
+            return _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0)
+
+        seen_encoding: list[tuple[object, object]] = []
+
+        def _fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[object]:
+            seen_encoding.append((kwargs.get("encoding"), kwargs.get("errors")))
+            exe = Path(argv[0])
+            if exe == bad_probe_uni:
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+            if exe == bad_probe_sub:
+                raise subprocess.SubprocessError("boom")
+            if exe == bad_surrogate_exec:
+                # Valid JSON containing an unpaired UTF-16 surrogate in execPath.
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout='{"v":"v24.0.0","e":"/opt/pkg/good/bin/node\\ud800"}', stderr=""
+                )
+            if exe == bad_post_val:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps({"v": "v24.0.0", "e": "/opt/pkg/post-crash/node"}), stderr=""
+                )
+            if exe == bad_bytes_out:
+                return subprocess.CompletedProcess(argv, 0, stdout=b"\xff\xfenot-utf8", stderr=b"")
+            if exe == good_node:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps({"v": "v22.14.0", "e": str(good_node)}), stderr=""
+                )
+            raise AssertionError(f"Unexpected candidate: {exe}")
+
+        best = resolve_trusted_node(
+            candidates=[
+                bad_pre_os,
+                bad_pre_val,
+                Path("/opt/pkg/\ud800/node"),
+                bad_probe_uni,
+                bad_probe_sub,
+                bad_surrogate_exec,
+                bad_post_val,
+                bad_bytes_out,
+                good_node,
+            ],
+            platform="linux",
+            home=Path("/home/dev"),
+            cwd=Path("/workspace"),
+            temp_dirs=[Path("/tmp")],
+            trusted_roots=[root],
+            stat_fn=_stat,
+            access_fn=lambda _p, _m: True,
+            getuid_fn=lambda: self_uid,
+            trusted_group_gids={0},
+            resolve_fn=lambda p: p,
+            run_fn=_fake_run,  # type: ignore[arg-type]
+        )
+        self.assertIsNotNone(best)
+        assert best is not None
+        self.assertEqual(best.path, good_node)
+        self.assertEqual(best.version, (22, 14, 0))
+        self.assertTrue(seen_encoding)
+        self.assertTrue(all(enc == "utf-8" and err == "replace" for enc, err in seen_encoding))
 
 
 if __name__ == "__main__":

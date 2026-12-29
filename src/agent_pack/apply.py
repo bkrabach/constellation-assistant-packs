@@ -22,7 +22,9 @@ from urllib.parse import urlparse
 from .node_runtime import (
     MIN_NODE_MAJOR,
     ResolvedNode,
+    is_executable_file,
     is_valid_configured_node_bin,
+    is_valid_executable_path,
     resolve_npm_for_node,
     resolve_trusted_node,
 )
@@ -1233,13 +1235,16 @@ def _sync_sidecar_assets(
     *,
     run_npm: bool = True,
     platform: str | None = None,
+    preflight: _SidecarRuntimePreflight | None = None,
 ) -> set[str]:
     plat = detect_platform(platform)
     changed_sidecars: set[str] = set()
     tools_dir = local.agent_instance_home / "tools"
     tools_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     packs_root = local.repo_path / "packs"
-    host_node_cache: dict[str, ResolvedNode | None] = {}
+    host_node_cache: dict[str, ResolvedNode | None] = (
+        preflight.host_node_cache if preflight is not None else {}
+    )
 
     if "google_workspace" in rendered.sidecars:
         spec = rendered.sidecars["google_workspace"]
@@ -1275,24 +1280,32 @@ def _sync_sidecar_assets(
 
     if "workiq" in rendered.sidecars and bool(rendered.sidecars["workiq"]["user_config"].get("manage_service")):
         spec = rendered.sidecars["workiq"]
-        pkg_src = Path(spec["_pack_dir"]) / "sidecars" / "workiq" / "package.json"
-        if pkg_src.is_file():
-            wiq_dir = tools_dir / "workiq-mcp"
-            wiq_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            pkg_dst = wiq_dir / "package.json"
-            pkg_changed = _private_write_bytes(pkg_dst, pkg_src.read_bytes(), 0o600)
-            if pkg_changed:
-                result.changed_files.append(str(pkg_dst))
-                changed_sidecars.add("workiq")
-            if run_npm and (pkg_changed or not (wiq_dir / "node_modules").is_dir()):
-                npm_bin, paired_node = _resolve_npm_for_sidecars(
-                    local, [spec["user_config"]], plat, host_node_cache
-                )
-                if npm_bin:
-                    _run_npm_install(npm_bin, wiq_dir, paired_node_bin=paired_node, platform=plat)
+        wiq_native_bin = (
+            preflight.wiq_native_bin
+            if preflight is not None
+            else _resolve_effective_workiq_native_bin(local, spec, plat)[1]
+        )
+        # Complete native WorkIQ bypass: when WorkIQ uses an executable native binary,
+        # never probe Node.js or invoke npm for workiq-mcp.
+        if wiq_native_bin is None:
+            pkg_src = Path(spec["_pack_dir"]) / "sidecars" / "workiq" / "package.json"
+            if pkg_src.is_file():
+                wiq_dir = tools_dir / "workiq-mcp"
+                wiq_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                pkg_dst = wiq_dir / "package.json"
+                pkg_changed = _private_write_bytes(pkg_dst, pkg_src.read_bytes(), 0o600)
+                if pkg_changed:
+                    result.changed_files.append(str(pkg_dst))
                     changed_sidecars.add("workiq")
-                else:
-                    result.notes.append("npm not found alongside Node.js or on PATH; skipped workiq-mcp install")
+                if run_npm and (pkg_changed or not (wiq_dir / "node_modules").is_dir()):
+                    npm_bin, paired_node = _resolve_npm_for_sidecars(
+                        local, [spec["user_config"]], plat, host_node_cache
+                    )
+                    if npm_bin:
+                        _run_npm_install(npm_bin, wiq_dir, paired_node_bin=paired_node, platform=plat)
+                        changed_sidecars.add("workiq")
+                    else:
+                        result.notes.append("npm not found alongside Node.js or on PATH; skipped workiq-mcp install")
 
     node_sids = [sid for sid in ("ado", "azure_readonly") if sid in rendered.sidecars]
     if node_sids:
@@ -1333,6 +1346,21 @@ def _prepend_bin_to_path(bin_path: str, path_env: str, platform: str) -> str:
     return sep.join(parts)
 
 
+def _workiq_js_path(local: LocalConfig, spec: dict[str, Any]) -> Path:
+    tools_dir = local.agent_instance_home / "tools"
+    ucfg = spec.get("user_config") or {}
+    return Path(
+        str(
+            ucfg.get("workiq_js")
+            or (
+                tools_dir
+                / "workiq-mcp"
+                / str(spec.get("entrypoint") or "node_modules/@microsoft/workiq/bin/workiq.js")
+            )
+        )
+    ).expanduser()
+
+
 def _resolve_workiq_native_bin(workiq_js: Path, platform: str) -> Path | None:
     """Return the sibling native WorkIQ executable next to ``workiq.js`` when installed."""
     machine = py_platform.machine().lower()
@@ -1346,7 +1374,64 @@ def _resolve_workiq_native_bin(workiq_js: Path, platform: str) -> Path | None:
     else:
         return None
     candidate = workiq_js.parent / subdir / exe
-    return candidate if candidate.is_file() else None
+    return candidate if is_executable_file(candidate, platform=platform) else None
+
+
+def _resolve_effective_workiq_native_bin(
+    local: LocalConfig,
+    spec: dict[str, Any],
+    platform: str,
+    *,
+    notes: list[str] | None = None,
+) -> tuple[Path, Path | None]:
+    """Return ``(workiq_js_path, native_bin_or_None)`` for managed WorkIQ.
+
+    Explicit ``workiq_bin`` is accepted only when it is an absolute, existing,
+    executable regular file; auto-discovered sibling binaries must also be executable.
+    """
+    wiq_js_path = _workiq_js_path(local, spec)
+    ucfg = spec.get("user_config") or {}
+    explicit_bin = str(ucfg.get("workiq_bin") or "").strip()
+    if explicit_bin:
+        cand = Path(explicit_bin).expanduser()
+        if is_valid_executable_path(explicit_bin, platform=platform):
+            return wiq_js_path, cand
+        if notes is not None:
+            notes.append(
+                f"Configured [integrations.workiq_config].workiq_bin ({explicit_bin}) is missing or not executable; "
+                "falling back to installed native binary or Node.js entrypoint."
+            )
+    return wiq_js_path, _resolve_workiq_native_bin(wiq_js_path, platform)
+
+
+def enabled_node_dependent_sidecars(
+    local: LocalConfig,
+    rendered: RenderedPack,
+    platform: str | None = None,
+) -> list[str]:
+    """Return enabled managed sidecar IDs that actually require Node.js."""
+    plat = detect_platform(platform)
+    required: list[str] = []
+    if "workiq" in rendered.sidecars and bool(
+        (rendered.sidecars["workiq"].get("user_config") or {}).get("manage_service")
+    ):
+        _, wiq_native_bin = _resolve_effective_workiq_native_bin(local, rendered.sidecars["workiq"], plat)
+        if wiq_native_bin is None:
+            required.append("workiq")
+    for sid in ("ado", "azure_readonly"):
+        if sid in rendered.sidecars:
+            required.append(sid)
+    return required
+
+
+@dataclass
+class _SidecarRuntimePreflight:
+    wiq_managed: bool
+    wiq_js_path: Path | None
+    wiq_native_bin: Path | None
+    resolved_nodes: dict[str, str]
+    host_node_cache: dict[str, ResolvedNode | None]
+    notes: list[str]
 
 
 def _resolve_sidecar_node_bin(
@@ -1389,35 +1474,27 @@ def _resolve_sidecar_node_bin(
     return str(host_node.path)
 
 
-def _build_sidecar_defs(
+def _preflight_sidecar_runtimes(
     local: LocalConfig,
     rendered: RenderedPack,
     platform: str,
-    notes: list[str] | None = None,
-) -> dict[str, ServiceDef]:
-    tools_dir = local.agent_instance_home / "tools"
-    secrets_dir = local.agent_instance_home / "secrets"
-    bridge_bin = default_workiq_bridge_bin(platform)
-    base_path = default_env_path(platform)
-    base_env = {"HOME": str(Path.home()), "PATH": base_path}
-    defs: dict[str, ServiceDef] = {}
+) -> _SidecarRuntimePreflight:
+    """Resolve WorkIQ native binary and required Node.js runtimes before any file/secret mutations."""
+    notes: list[str] = []
     host_node_cache: dict[str, ResolvedNode | None] = {}
+    resolved_nodes: dict[str, str] = {}
 
-    # Pre-resolve WorkIQ binary choice and Node.js executables for ALL Node-dependent
-    # sidecars before writing any secrets or service definitions so a missing Node
-    # runtime fails cleanly without clobbering existing working configurations.
-    wiq_managed = "workiq" in rendered.sidecars and bool(rendered.sidecars["workiq"]["user_config"].get("manage_service"))
+    wiq_managed = "workiq" in rendered.sidecars and bool(
+        (rendered.sidecars["workiq"].get("user_config") or {}).get("manage_service")
+    )
     wiq_js_path: Path | None = None
     wiq_native_bin: Path | None = None
-    resolved_nodes: dict[str, str] = {}
     if wiq_managed:
         wiq_spec = rendered.sidecars["workiq"]
         wiq_ucfg = wiq_spec["user_config"]
-        wiq_js_path = Path(
-            str(wiq_ucfg.get("workiq_js") or (tools_dir / "workiq-mcp" / str(wiq_spec.get("entrypoint") or "node_modules/@microsoft/workiq/bin/workiq.js")))
+        wiq_js_path, wiq_native_bin = _resolve_effective_workiq_native_bin(
+            local, wiq_spec, platform, notes=notes
         )
-        explicit_bin = str(wiq_ucfg.get("workiq_bin") or "").strip()
-        wiq_native_bin = Path(explicit_bin).expanduser() if explicit_bin else _resolve_workiq_native_bin(wiq_js_path, platform)
         if wiq_native_bin is None:
             resolved_nodes["workiq"] = _resolve_sidecar_node_bin(
                 sid="workiq",
@@ -1437,6 +1514,43 @@ def _build_sidecar_defs(
                 notes=notes,
                 host_node_cache=host_node_cache,
             )
+    return _SidecarRuntimePreflight(
+        wiq_managed=wiq_managed,
+        wiq_js_path=wiq_js_path,
+        wiq_native_bin=wiq_native_bin,
+        resolved_nodes=resolved_nodes,
+        host_node_cache=host_node_cache,
+        notes=notes,
+    )
+
+
+def _build_sidecar_defs(
+    local: LocalConfig,
+    rendered: RenderedPack,
+    platform: str,
+    notes: list[str] | None = None,
+    *,
+    preflight: _SidecarRuntimePreflight | None = None,
+) -> dict[str, ServiceDef]:
+    tools_dir = local.agent_instance_home / "tools"
+    secrets_dir = local.agent_instance_home / "secrets"
+    bridge_bin = default_workiq_bridge_bin(platform)
+    base_path = default_env_path(platform)
+    base_env = {"HOME": str(Path.home()), "PATH": base_path}
+    defs: dict[str, ServiceDef] = {}
+
+    if preflight is None:
+        preflight = _preflight_sidecar_runtimes(local, rendered, platform)
+        if notes is not None:
+            notes.extend(preflight.notes)
+
+    wiq_managed = preflight.wiq_managed
+    wiq_js_path = preflight.wiq_js_path
+    wiq_native_bin = preflight.wiq_native_bin
+    if wiq_managed and wiq_native_bin is None and wiq_js_path is not None:
+        # Re-check after _sync_sidecar_assets in case npm install just staged the native binary.
+        wiq_native_bin = _resolve_workiq_native_bin(wiq_js_path, platform)
+    resolved_nodes = preflight.resolved_nodes
 
     if wiq_managed:
         spec = rendered.sidecars["workiq"]
@@ -1819,6 +1933,11 @@ def apply_instance(
     rendered = render_pack(pack, local)
     result = ApplyResult(slug=local.slug, pack_id=pack.id, pack_version=pack.version)
 
+    # Pre-resolve and validate all required Node.js runtimes BEFORE any secret,
+    # config, live-API, sidecar-asset, or service mutations so refusal leaves disk untouched.
+    preflight = _preflight_sidecar_runtimes(local, rendered, plat)
+    result.notes.extend(preflight.notes)
+
     state_path = cfg_dir / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     raw_owned = state.get("managed_mcp_mutations")
@@ -1839,11 +1958,15 @@ def apply_instance(
     _reconcile_vigil_monitors(local, rendered, result)
     _reconcile_vigil_github(local, result)
 
-    changed_sidecars = _sync_sidecar_assets(local, rendered, result, run_npm=run_npm, platform=plat)
+    changed_sidecars = _sync_sidecar_assets(
+        local, rendered, result, run_npm=run_npm, platform=plat, preflight=preflight
+    )
 
     target_service_dir = service_dir or launch_agents_dir or default_service_dir(plat)
     cli_bin = agent_pack_bin or shutil.which("agent-pack") or str(Path(sys.executable).parent / "agent-pack")
-    sidecar_defs = _build_sidecar_defs(local, rendered, plat, notes=result.notes)
+    sidecar_defs = _build_sidecar_defs(
+        local, rendered, plat, notes=result.notes, preflight=preflight
+    )
     sync_def = _build_sync_def(local, cli_bin, plat, config_root=config_root)
 
     reconcile_services(

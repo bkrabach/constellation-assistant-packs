@@ -826,13 +826,23 @@ class ApplyAndSyncTests(unittest.TestCase):
             svc_dir = root / "services"
             svc_dir.mkdir(parents=True)
             (ai_home / "engine").mkdir(parents=True)
-            (ai_home / "config.json").write_text(
-                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
-                encoding="utf-8",
-            )
-            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            (ai_home / "secrets").mkdir(parents=True)
+            (ai_home / "bin").mkdir(parents=True)
+            ai_bin = ai_home / "bin" / ("agent-instance.exe" if sys.platform == "win32" else "agent-instance")
+            ai_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            ai_bin.chmod(0o755)
+
+            orig_cfg_bytes = json.dumps(
+                {"revision": 1, "config": {"instructions": "keep-me", "tool_connections": []}}
+            ).encode("utf-8")
+            orig_rt_bytes = json.dumps({"trusted_mcp_readonly_urls": []}).encode("utf-8")
+            orig_vigil_bytes = b"[daemon]\ninterval = 3600\n"
+            orig_secret_bytes = b"Bearer keep-existing"
+            (ai_home / "config.json").write_bytes(orig_cfg_bytes)
+            (ai_home / "engine" / "runtime.json").write_bytes(orig_rt_bytes)
+            (ai_home / "secrets" / "existing-auth").write_bytes(orig_secret_bytes)
             vigil_home.mkdir(parents=True)
-            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+            (vigil_home / "vigil.toml").write_bytes(orig_vigil_bytes)
 
             # Pre-seed an existing working plist that must NOT be overwritten on failure.
             existing_ado = svc_dir / "io.constellation.nova-ado-mcp-bridge.plist"
@@ -841,6 +851,8 @@ class ApplyAndSyncTests(unittest.TestCase):
 
             inst_cfg = cfg_root / "nova"
             inst_cfg.mkdir(parents=True)
+            orig_state_bytes = json.dumps({"pack_id": "microsoft"}).encode("utf-8")
+            (inst_cfg / "state.json").write_bytes(orig_state_bytes)
             (inst_cfg / "local.toml").write_text(
                 f'pack = "packs/microsoft"\n'
                 f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
@@ -856,6 +868,10 @@ class ApplyAndSyncTests(unittest.TestCase):
 
             with (
                 mock.patch("agent_pack.apply.resolve_trusted_node", return_value=None),
+                mock.patch(
+                    "agent_pack.apply.subprocess.run",
+                    side_effect=AssertionError("No live CLI or npm calls allowed when Node preflight fails"),
+                ),
                 self.assertRaises(RuntimeError) as ctx,
             ):
                 apply_instance(
@@ -863,14 +879,21 @@ class ApplyAndSyncTests(unittest.TestCase):
                     config_root=cfg_root,
                     service_dir=svc_dir,
                     manage_services=False,
-                    use_live_cli=False,
-                    run_npm=False,
+                    use_live_cli=True,
+                    run_npm=True,
                     agent_pack_bin="/usr/local/bin/agent-pack",
                     platform_override="macos",
                 )
             self.assertIn("Node.js >= 22", str(ctx.exception))
             self.assertIn("agent-pack apply --instance nova", str(ctx.exception))
-            # Existing working service file was preserved intact and sync plist was not written.
+            # Zero secret, config, state, asset, or service mutations occurred before refusal.
+            self.assertEqual((ai_home / "config.json").read_bytes(), orig_cfg_bytes)
+            self.assertEqual((ai_home / "engine" / "runtime.json").read_bytes(), orig_rt_bytes)
+            self.assertEqual((vigil_home / "vigil.toml").read_bytes(), orig_vigil_bytes)
+            self.assertEqual((inst_cfg / "state.json").read_bytes(), orig_state_bytes)
+            self.assertEqual(sorted(p.name for p in (ai_home / "secrets").iterdir()), ["existing-auth"])
+            self.assertEqual((ai_home / "secrets" / "existing-auth").read_bytes(), orig_secret_bytes)
+            self.assertFalse((ai_home / "tools").exists())
             self.assertEqual(existing_ado.read_bytes(), sentinel_bytes)
             self.assertFalse((svc_dir / "io.constellation.agent-pack-sync.nova.plist").exists())
 
