@@ -457,6 +457,146 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
 
                 asyncio.run(run_async_subprocess())
 
+    def test_json_fallback_tickets_remain_visible_after_work_tracker_recovers(self) -> None:
+        mod = _load_dev_relay()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tok = tmp / "tok"
+            tok.write_text("secret\n", encoding="utf-8")
+            pol = tmp / "relay-policy.toml"
+            pol.write_text(
+                '[work_plane]\nbackend = "beads"\nproject = "amplifier_ring"\nfallback_to_json = true\n'
+                '[dispatch]\nauto_dispatch = false\n',
+                encoding="utf-8",
+            )
+            inbox = tmp / "inbox"
+
+            # Phase 1: work-tracker binary is unavailable -> submit writes local JSON fallback ticket.
+            mcp_down = mod.DevRelayMCP(
+                tok,
+                policy_file=pol,
+                relay_dir=inbox,
+                work_tracker_bin="nonexistent-wt-binary-xyz",
+            )
+
+            async def run() -> None:
+                sub = await mcp_down.call_tool(
+                    None,
+                    "dev_relay_submit",
+                    {
+                        "title": "Outage fallback bug",
+                        "severity": "high",
+                        "target_repo": "microsoft/amplifier-unified",
+                        "summary": "Filed while amplifier-work-tracker binary was temporarily unavailable.",
+                    },
+                )
+                self.assertFalse(sub["isError"], sub)
+                fb_doc = json.loads(sub["content"][0]["text"])
+                fb_id = fb_doc["id"]
+                self.assertEqual(fb_doc["work_plane_backend"], "json_fallback")
+                self.assertEqual(fb_doc["work_plane"], "json_fallback")
+                self.assertTrue((inbox / f"{fb_id}.json").is_file())
+
+                # Seed a duplicate JSON file matching a Beads ID to verify deduplication (Beads wins).
+                (inbox / "ar-201.json").write_text(
+                    json.dumps({
+                        "id": "ar-201",
+                        "created_at": "2026-01-01T00:00:00+00:00",
+                        "status": "open",
+                        "title": "Stale JSON copy of ar-201",
+                        "work_plane_backend": "json_fallback",
+                    }),
+                    encoding="utf-8",
+                )
+
+                # Phase 2: amplifier-work-tracker recovers and serves Beads items.
+                def recovered_wt(argv: list[str]) -> tuple[int, str, str]:
+                    if len(argv) >= 2 and argv[1] == "list" and "--id" in argv:
+                        idx = argv.index("--id") + 1
+                        wanted = argv[idx]
+                        if wanted == "ar-201":
+                            return 0, json.dumps({
+                                "project": "amplifier_ring",
+                                "items": [{
+                                    "id": "ar-201",
+                                    "status": "open",
+                                    "title": "Recovered Beads item",
+                                    "holder": None,
+                                    "created_at": "2026-01-02T00:00:00+00:00",
+                                }],
+                            }), ""
+                        return 0, json.dumps({"project": "amplifier_ring", "items": []}), ""
+                    if len(argv) >= 2 and argv[1] == "list":
+                        status_arg = argv[argv.index("--status") + 1] if "--status" in argv else None
+                        items = [{
+                            "id": "ar-201",
+                            "status": "open",
+                            "title": "Recovered Beads item",
+                            "holder": None,
+                            "resolution": None,
+                            "corrected": False,
+                            "created_at": "2026-01-02T00:00:00+00:00",
+                        }]
+                        if status_arg and status_arg != "open":
+                            items = []
+                        return 0, json.dumps({"project": "amplifier_ring", "items": items}), ""
+                    return 1, "", "unexpected subcommand"
+
+                mcp_up = mod.DevRelayMCP(tok, policy_file=pol, relay_dir=inbox, bd_runner=recovered_wt)
+
+                # dev_relay_list unions Beads + local JSON fallback, deduplicated by id, sorted cleanly.
+                lst_res = await mcp_up.call_tool(None, "dev_relay_list", {"limit": 10})
+                self.assertFalse(lst_res["isError"], lst_res)
+                lst = json.loads(lst_res["content"][0]["text"])
+                self.assertEqual(lst["backend"], "beads")
+                self.assertEqual(lst["count"], 2)
+                self.assertEqual(lst["json_fallback_count"], 1)
+                ids = [it["id"] for it in lst["items"]]
+                self.assertEqual(ids, [fb_id, "ar-201"])
+                by_id = {it["id"]: it for it in lst["items"]}
+                self.assertEqual(by_id[fb_id]["work_plane"], "json_fallback")
+                self.assertEqual(by_id[fb_id]["work_plane_backend"], "json_fallback")
+                self.assertEqual(by_id["ar-201"]["work_plane_backend"], "beads")
+                self.assertEqual(by_id["ar-201"]["title"], "Recovered Beads item")
+
+                # Status filtering applies cleanly across both Beads and JSON fallback items.
+                res_closed = json.loads(
+                    (await mcp_up.call_tool(None, "dev_relay_list", {"limit": 10, "status": "resolved"}))["content"][0]["text"]
+                )
+                self.assertEqual(res_closed["count"], 0)
+                self.assertNotIn("json_fallback_count", res_closed)
+
+                # dev_relay_get still retrieves the pre-recovery JSON fallback ticket when not in Beads.
+                got_fb_res = await mcp_up.call_tool(None, "dev_relay_get", {"ticket_id": fb_id})
+                self.assertFalse(got_fb_res["isError"], got_fb_res)
+                got_fb = json.loads(got_fb_res["content"][0]["text"])
+                self.assertEqual(got_fb["id"], fb_id)
+                self.assertEqual(got_fb["title"], "Outage fallback bug")
+                self.assertEqual(got_fb["work_plane"], "json_fallback")
+                self.assertEqual(got_fb["work_plane_backend"], "json_fallback")
+
+                # Beads item still resolves directly from Beads, and unknown IDs still error.
+                got_beads = json.loads(
+                    (await mcp_up.call_tool(None, "dev_relay_get", {"ticket_id": "ar-201"}))["content"][0]["text"]
+                )
+                self.assertEqual(got_beads["work_plane_backend"], "beads")
+                missing = await mcp_up.call_tool(None, "dev_relay_get", {"ticket_id": "does-not-exist"})
+                self.assertTrue(missing["isError"])
+
+                # When fallback_to_json is disabled, local JSON fallback files are not merged or consulted.
+                pol.write_text(
+                    '[work_plane]\nbackend = "beads"\nproject = "amplifier_ring"\nfallback_to_json = false\n',
+                    encoding="utf-8",
+                )
+                strict_lst = json.loads(
+                    (await mcp_up.call_tool(None, "dev_relay_list", {"limit": 10}))["content"][0]["text"]
+                )
+                self.assertEqual([it["id"] for it in strict_lst["items"]], ["ar-201"])
+                strict_get = await mcp_up.call_tool(None, "dev_relay_get", {"ticket_id": fb_id})
+                self.assertTrue(strict_get["isError"])
+
+            asyncio.run(run())
+
     def test_dispatch_roles_selection_and_uuid_backwards_compatibility(self) -> None:
         mod = _load_dev_relay()
 
@@ -839,6 +979,62 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
             ]
             self.assertFalse(mod.evaluate_policy_proposal(prop, verdicts, human_owner_approved=False)["approved"], label)
             self.assertTrue(mod.evaluate_policy_proposal(prop, verdicts, human_owner_approved=True)["approved"], label)
+
+    def test_governance_alias_floor_weakening_and_requires_human_owner_digest_binding(self) -> None:
+        mod = _load_dev_relay()
+        # Alias-precedence attack: current uses required_approvals=3; proposed keeps it but adds min_approvals=1.
+        alias_base = (
+            '[governance]\n'
+            'structured_verdicts_only = true\n'
+            'require_cross_family_peer_review = true\n'
+            'required_approvals = 3\n'
+            'policy_change_reviewers = ["cross-family-peer", "user-sentinel"]\n'
+        )
+        alias_attack = alias_base + "min_approvals = 1\n"
+        prop = mod.create_policy_proposal(
+            alias_base,
+            title="Attempt alias floor weakening",
+            proposer="evolution-lab",
+            proposer_family="google",
+            hypothesis="Attempt to bypass required_approvals=3 by introducing min_approvals=1.",
+            proposed_toml=alias_attack,
+            rollback_trigger="Revert immediately.",
+        )
+        self.assertTrue(prop["requires_human_owner"])
+        self.assertTrue(any("effective governance min_approvals floor" in r for r in prop["constitutional_reasons"]))
+
+        sha = prop["diff_sha256"]
+        verdicts = [
+            {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": sha},
+            {"reviewer": "user-sentinel", "model_family": "anthropic", "decision": "approve", "subject_sha": sha},
+        ]
+        # Flipping requires_human_owner=False MUST fail digest verification and invalidate verdicts.
+        flipped = {**prop, "requires_human_owner": False, "constitutional_reasons": []}
+        flipped_res = mod.evaluate_policy_proposal(flipped, verdicts, human_owner_approved=False)
+        self.assertFalse(flipped_res["approved"])
+        self.assertTrue(any("does not match recomputed digest" in r for r in flipped_res["blocking_reasons"]))
+
+        # Even if diff_sha256 is stripped, verdicts signed for requires_human_owner=True become stale.
+        stripped = {**flipped, "diff_sha256": ""}
+        stripped_res = mod.evaluate_policy_proposal(stripped, verdicts, human_owner_approved=False)
+        self.assertFalse(stripped_res["approved"])
+
+        # Recomputing against current_toml catches forged requires_human_owner=False even with re-signed verdicts.
+        forged_sha = mod._compute_proposal_digest(prop["base_sha256"], prop["diff"], requires_human_owner=False)
+        forged = {**flipped, "diff_sha256": forged_sha}
+        forged_verdicts = [
+            {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": forged_sha},
+            {"reviewer": "user-sentinel", "model_family": "anthropic", "decision": "approve", "subject_sha": forged_sha},
+        ]
+        recomputed_res = mod.evaluate_policy_proposal(
+            forged,
+            forged_verdicts,
+            human_owner_approved=False,
+            current_toml=alias_base,
+        )
+        self.assertFalse(recomputed_res["approved"])
+        self.assertTrue(recomputed_res["requires_human_owner"])
+        self.assertTrue(any("recomputed constitutional change check" in r for r in recomputed_res["blocking_reasons"]))
 
     def test_dev_relay_has_no_slack_secrets_polling_or_regex_approval_code(self) -> None:
         src = DEV_RELAY_PATH.read_text(encoding="utf-8")
