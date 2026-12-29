@@ -281,6 +281,23 @@ def _git_head_short(repo: Path, timeout_s: float = 5.0) -> str | None:
         return None
 
 
+def _repo_pyproject_version(repo_root: Path) -> str | None:
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    try:
+        text = pyproject.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("version") and "=" in s:
+                val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    return val
+    except OSError:
+        pass
+    return None
+
+
 def check_agent_pack_install(
     local: LocalConfig,
     *,
@@ -298,6 +315,8 @@ def check_agent_pack_install(
         installed_ver: str | None = importlib_metadata.version("constellation-agent-pack")
     except Exception:
         installed_ver = None
+    if is_editable:
+        installed_ver = _repo_pyproject_version(repo_root) or installed_ver
 
     local_sha = _git_head_short(repo_root, timeout_s)
     lat_ver, lat_sha = _fetch_repo_version_and_sha(AGENT_PACK_REPO, timeout_s, fetch)
