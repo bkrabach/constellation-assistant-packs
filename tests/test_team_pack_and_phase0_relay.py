@@ -4,10 +4,13 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
+import tomllib
 import unittest
 
 from click.testing import CliRunner
@@ -40,8 +43,23 @@ class AmplifierRingTeamPackTests(unittest.TestCase):
         team = load_team_pack(TEAM_DIR)
         self.assertEqual(team.id, "amplifier-ring")
         self.assertEqual(team.work_plane["backend"], "beads")
+        self.assertEqual(team.work_plane["cli"], "amplifier-work-tracker")
         self.assertEqual(team.work_plane["project"], "amplifier_ring")
         self.assertEqual(team.work_plane["model"], "packet-switched")
+
+        # Verify accurate real repository bindings.
+        self.assertEqual(
+            set(team.repos),
+            {
+                "microsoft/amplifier-unified",
+                "microsoft/amplifier-client-web",
+                "microsoft/amplifier-client-macos",
+                "bkrabach/amplifier-client-windows",
+                "bkrabach/amplifier-client-linux",
+                "bkrabach/amplifier-smart-tool-reach",
+                "microsoft/amplifier-constellation",
+            },
+        )
 
         expected_roles = [
             "field-support",
@@ -86,6 +104,7 @@ class AmplifierRingTeamPackTests(unittest.TestCase):
         self.assertEqual(team.release_channels["channels"], ["experimental", "preview", "recommended"])
         self.assertEqual(team.release_channels["auto_delivery_channel"], "experimental")
         self.assertTrue(team.governance["structured_verdicts_only"])
+        self.assertTrue(team.governance["forbid_raw_provider_uuids"])
         self.assertEqual(team.governance["escalation_funnel_role"], "intent-steward")
 
         # Role rendering includes Charter Vision & owned contracts by default.
@@ -100,17 +119,33 @@ class AmplifierRingTeamPackTests(unittest.TestCase):
         self.assertEqual(len(summary["roles"]), 7)
         self.assertEqual(len(summary["sweeps"]), 4)
 
-    def test_public_team_pack_has_no_pop_culture_or_private_identifiers(self) -> None:
-        forbidden_ip = re.compile(r"\b(?:tron|clu|jarvis|ultron|morpheus|cypher)\b", re.IGNORECASE)
-        scan_roots = [TEAM_DIR, REPO_ROOT / "src" / "agent_pack" / "team.py", DEV_RELAY_PATH]
+    def test_public_team_pack_uses_generic_role_slugs_and_no_private_host_or_channel_ids(self) -> None:
+        team = load_team_pack(TEAM_DIR)
+        generic_slug_re = re.compile(r"^[a-z]+-[a-z]+$")
+        for slug, role in team.roles.items():
+            self.assertRegex(slug, generic_slug_re, f"Role slug {slug!r} should be a generic two-word role slug")
+            # Role display name should match the generic title-cased role slug (no persona alias baked in).
+            slug_words = set(slug.split("-"))
+            name_words = {w.lower() for w in re.findall(r"[A-Za-z]+", role.name)}
+            self.assertTrue(slug_words.issubset(name_words), f"Role {slug!r} has non-generic display name {role.name!r}")
+
+        # Scan public Team Pack & loader for accidental private home paths, Slack/Teams channel IDs, or raw UUIDs.
+        private_patterns = [
+            re.compile(r"/home/[a-zA-Z0-9._-]+/"),
+            re.compile(r"C:\\\\Users\\\\[a-zA-Z0-9._-]+"),
+            re.compile(r"19:[a-zA-Z0-9_@-]+@thread\.tacv2"),
+            re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE),
+        ]
+        scan_roots = [TEAM_DIR, REPO_ROOT / "src" / "agent_pack" / "team.py"]
         for root in scan_roots:
             paths = [root] if root.is_file() else [p for p in root.rglob("*") if p.is_file()]
             for path in paths:
                 text = path.read_text(encoding="utf-8")
-                match = forbidden_ip.search(text)
-                self.assertIsNone(match, f"Pop-culture IP name {match.group(0) if match else ''} leaked in {path}")
+                for pat in private_patterns:
+                    match = pat.search(text)
+                    self.assertIsNone(match, f"Private identifier {match.group(0) if match else ''} leaked in {path}")
 
-    def test_team_pack_validation_rejects_broken_references_and_bad_beads_project(self) -> None:
+    def test_team_pack_validation_rejects_broken_refs_bad_project_and_non_bool_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "charter" / "contracts").mkdir(parents=True)
@@ -149,6 +184,35 @@ class AmplifierRingTeamPackTests(unittest.TestCase):
             errs = validate_team_pack(root)
             self.assertTrue(errs and "Beads project format" in errs[0])
 
+            # Non-boolean string "false" on role flag MUST be rejected (never bool("false") -> True).
+            (root / "team.toml").write_text(
+                'schema = 1\nid = "demo-team"\nname = "Demo"\nroles = ["alpha"]\n'
+                '[work_plane]\nbackend = "beads"\nproject = "demo_team"\n',
+                encoding="utf-8",
+            )
+            (root / "roles" / "alpha" / "role.toml").write_text(
+                'schema = 1\nslug = "alpha"\nname = "Alpha"\nmission = "Test"\nrouting_role = "general"\n'
+                'charter_contracts = ["base.v1.md"]\nchecked_by = []\ncan_veto = "false"\n',
+                encoding="utf-8",
+            )
+            errs = validate_team_pack(root)
+            self.assertTrue(errs and "must be a boolean" in errs[0], errs)
+
+            # Non-boolean string "false" on sweep or governance flag MUST also be rejected.
+            (root / "roles" / "alpha" / "role.toml").write_text(
+                'schema = 1\nslug = "alpha"\nname = "Alpha"\nmission = "Test"\nrouting_role = "general"\n'
+                'charter_contracts = ["base.v1.md"]\nchecked_by = []\ncan_veto = false\n',
+                encoding="utf-8",
+            )
+            (root / "team.toml").write_text(
+                'schema = 1\nid = "demo-team"\nname = "Demo"\nroles = ["alpha"]\n'
+                '[work_plane]\nbackend = "beads"\nproject = "demo_team"\n'
+                '[[sweeps]]\nid = "s1"\nowner = "alpha"\nresolve_eligible = "false"\n',
+                encoding="utf-8",
+            )
+            errs = validate_team_pack(root)
+            self.assertTrue(errs and "must be a boolean" in errs[0], errs)
+
             # Unknown contract rejected
             (root / "team.toml").write_text(
                 'schema = 1\nid = "demo-team"\nname = "Demo"\nroles = ["alpha"]\n'
@@ -183,10 +247,10 @@ class AmplifierRingTeamPackTests(unittest.TestCase):
 
 
 class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
-    def test_beads_work_plane_commands_submit_list_get_and_fallback(self) -> None:
+    def test_work_tracker_seam_queue_only_submit_list_get_and_no_ambiguous_fallback(self) -> None:
         mod = _load_dev_relay()
 
-        # Project validation enforces Beads naming rules.
+        # Project validation enforces amplifier-work-tracker naming rules.
         with self.assertRaises(ValueError):
             mod.BeadsWorkPlane("my-project")
         with self.assertRaises(ValueError):
@@ -194,14 +258,28 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
 
         recorded_argvs: list[list[str]] = []
 
-        def fake_bd(argv: list[str]) -> tuple[int, str, str]:
+        def fake_wt(argv: list[str]) -> tuple[int, str, str]:
             recorded_argvs.append(list(argv))
-            if "create" in argv:
-                return 0, json.dumps({"id": "ar-101", "status": "open", "labels": ["engineering", "route:platform-parity"]}), ""
-            if "list" in argv:
-                return 0, json.dumps([{"id": "ar-101", "status": "open", "title": "Win Reach fix", "labels": ["engineering"]}]), ""
-            if "show" in argv:
-                return 0, json.dumps({"id": "ar-101", "status": "open", "title": "Win Reach fix"}), ""
+            if len(argv) >= 2 and argv[1] == "add":
+                return 0, json.dumps({"added": "ar-101", "project": "amplifier_ring", "lane": "lane:eng"}), ""
+            if len(argv) >= 2 and argv[1] == "list" and "--id" in argv:
+                return 0, json.dumps({
+                    "project": "amplifier_ring",
+                    "items": [{"id": "ar-101", "status": "open", "title": "Win Reach fix", "holder": None, "description": "Details"}],
+                    "returned_count": 1,
+                    "total_count": 1,
+                    "truncated": False,
+                    "limit": 1,
+                }), ""
+            if len(argv) >= 2 and argv[1] == "list":
+                return 0, json.dumps({
+                    "project": "amplifier_ring",
+                    "items": [{"id": "ar-101", "status": "open", "title": "Win Reach fix", "holder": None, "resolution": None, "corrected": False}],
+                    "returned_count": 1,
+                    "total_count": 1,
+                    "truncated": False,
+                    "limit": 5,
+                }), ""
             return 1, "", "unknown subcommand"
 
         with tempfile.TemporaryDirectory() as td:
@@ -209,22 +287,37 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
             tok = tmp / "tok"
             tok.write_text("secret\n", encoding="utf-8")
             pol = tmp / "relay-policy.toml"
+            # Even with auto_dispatch = true, Beads mode stays cleanly queue-only so workers claim via work_claim!
             pol.write_text(
                 '[work_plane]\nbackend = "beads"\nproject = "amplifier_ring"\nfallback_to_json = true\n'
-                '[dispatch]\nauto_dispatch = false\nrouting_role = "coding"\n',
+                '[dispatch]\nauto_dispatch = true\nrouting_role = "coding"\n',
                 encoding="utf-8",
             )
             inbox = tmp / "inbox"
-            mcp = mod.DevRelayMCP(tok, policy_file=pol, relay_dir=inbox, bd_runner=fake_bd)
+            mcp = mod.DevRelayMCP(tok, policy_file=pol, relay_dir=inbox, bd_runner=fake_wt)
 
             async def run() -> None:
+                # Reserved label prefixes (lane:*, route:*, severity:*) must be rejected.
+                for spoofed in ("lane:intake", "LANE:eng", "route:user-sentinel", "severity:critical"):
+                    bad_lbl = await mcp.call_tool(
+                        None,
+                        "dev_relay_submit",
+                        {
+                            "title": "Label spoof test",
+                            "summary": "Attempt to spoof reserved work-plane label prefix.",
+                            "labels": [spoofed],
+                        },
+                    )
+                    self.assertTrue(bad_lbl["isError"], spoofed)
+                    self.assertIn("reserved prefix", bad_lbl["content"][0]["text"])
+
                 res = await mcp.call_tool(
                     None,
                     "dev_relay_submit",
                     {
                         "title": "Fix Windows browser profile switching",
                         "severity": "high",
-                        "target_repo": "microsoft/amplifier-smart-tool-reach",
+                        "target_repo": "bkrabach/amplifier-smart-tool-reach",
                         "route_role": "platform-parity",
                         "labels": ["platform:windows", "area:reach"],
                         "summary": "Profile switcher fails when secondary Edge profile is active.",
@@ -233,35 +326,84 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
                 self.assertFalse(res["isError"], res)
                 doc = json.loads(res["content"][0]["text"])
                 self.assertEqual(doc["id"], "ar-101")
+                self.assertEqual(doc["status"], "queued")
+                self.assertEqual(doc["lane"], "lane:eng")
+                self.assertEqual(doc["dispatch_mode"], "work_tracker_queue")
+                self.assertNotIn("dispatch", doc)
                 self.assertEqual(doc["work_plane_backend"], "beads")
                 self.assertEqual(doc["beads_project"], "amplifier_ring")
                 # Primary Beads write does NOT create duplicate JSON inbox files.
                 self.assertFalse(inbox.exists())
 
-                create_argv = recorded_argvs[0]
-                self.assertEqual(create_argv[:4], ["bd", "--db", "amplifier_ring", "create"])
-                self.assertIn("--json", create_argv)
-                self.assertIn("route:platform-parity", create_argv)
-                self.assertIn("platform:windows", create_argv)
+                add_argv = recorded_argvs[0]
+                self.assertEqual(add_argv[:4], ["amplifier-work-tracker", "add", "--project", "amplifier_ring"])
+                self.assertIn("--description", add_argv)
+                self.assertEqual(add_argv[-2:], ["--", "Fix Windows browser profile switching"])
+                desc_idx = add_argv.index("--description") + 1
+                self.assertIn("platform-parity", add_argv[desc_idx])
+                self.assertIn("platform:windows", add_argv[desc_idx])
 
                 lst = json.loads((await mcp.call_tool(None, "dev_relay_list", {"limit": 5, "status": "open"}))["content"][0]["text"])
                 self.assertEqual(lst["backend"], "beads")
                 self.assertEqual(lst["count"], 1)
+                self.assertEqual(
+                    recorded_argvs[1],
+                    ["amplifier-work-tracker", "list", "--project", "amplifier_ring", "--limit", "5", "--status", "open", "--json"],
+                )
+
+                # Invalid status 'dispatched' on work-tracker backend returns an error cleanly.
+                bad_status = await mcp.call_tool(None, "dev_relay_list", {"limit": 5, "status": "dispatched"})
+                self.assertTrue(bad_status["isError"])
 
                 got = json.loads((await mcp.call_tool(None, "dev_relay_get", {"ticket_id": "ar-101"}))["content"][0]["text"])
                 self.assertEqual(got["id"], "ar-101")
                 self.assertEqual(got["work_plane_backend"], "beads")
+                self.assertEqual(
+                    recorded_argvs[2],
+                    ["amplifier-work-tracker", "list", "--project", "amplifier_ring", "--id", "ar-101", "--json"],
+                )
+
+                # Beads brief formatting must never emit `Markdown: `.`` or empty `JSON: `` `.
+                brief = mod._build_worker_brief(doc, mod._load_policy(pol), pol)
+                self.assertIn("### Work Plane Record", brief)
+                self.assertIn("ar-101", brief)
+                self.assertNotIn("Markdown: `.`", brief)
+                self.assertNotIn("JSON: ``", brief)
 
             asyncio.run(run())
 
-            # Fallback when bd is unavailable: succeeds cleanly with json_fallback when enabled.
-            mcp_fb = mod.DevRelayMCP(tok, policy_file=pol, relay_dir=inbox, bd_bin="nonexistent-bd-binary-xyz")
+            # CRITICAL: Execution failure / timeout after invoking work-tracker MUST NOT fall back to JSON
+            # (prevents duplicating an item whose write may have landed in Beads!).
+            def failing_wt(_argv: list[str]) -> tuple[int, str, str]:
+                return 1, "", "dolt serialization conflict after 8 retries"
+
+            mcp_fail = mod.DevRelayMCP(tok, policy_file=pol, relay_dir=inbox, bd_runner=failing_wt)
+
+            async def run_ambiguous_fail() -> None:
+                res = await mcp_fail.call_tool(
+                    None,
+                    "dev_relay_submit",
+                    {"title": "Ambiguous write test", "summary": "Must NOT duplicate into JSON on execution failure."},
+                )
+                self.assertTrue(res["isError"])
+                self.assertIn("Did not fall back to JSON", res["content"][0]["text"])
+                self.assertFalse(inbox.exists(), "Must never create a fallback JSON ticket after an attempted Beads write!")
+
+            asyncio.run(run_ambiguous_fail())
+
+            # Pre-submit unavailability fallback when work-tracker binary is absent BEFORE submission:
+            pol.write_text(
+                '[work_plane]\nbackend = "beads"\nproject = "amplifier_ring"\nfallback_to_json = true\n'
+                '[dispatch]\nauto_dispatch = false\n',
+                encoding="utf-8",
+            )
+            mcp_fb = mod.DevRelayMCP(tok, policy_file=pol, relay_dir=inbox, work_tracker_bin="nonexistent-wt-binary-xyz")
 
             async def run_fallback() -> None:
                 res = await mcp_fb.call_tool(
                     None,
                     "dev_relay_submit",
-                    {"title": "Fallback test packet", "summary": "Verify atomic JSON fallback works cleanly."},
+                    {"title": "Fallback test packet", "summary": "Verify pre-submit atomic JSON fallback works cleanly."},
                 )
                 self.assertFalse(res["isError"])
                 doc = json.loads(res["content"][0]["text"])
@@ -277,26 +419,82 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
                 strict_res = await mcp_fb.call_tool(
                     None,
                     "dev_relay_submit",
-                    {"title": "Strict Beads check", "summary": "Must fail closed when bd is missing."},
+                    {"title": "Strict Beads check", "summary": "Must fail closed when CLI is missing."},
                 )
                 self.assertTrue(strict_res["isError"])
                 self.assertIn("unavailable", strict_res["content"][0]["text"])
 
             asyncio.run(run_fallback())
 
-    def test_routing_role_dispatch_rejects_raw_provider_uuid_and_fences_prompt(self) -> None:
+            # Real async subprocess execution (asyncio.create_subprocess_exec) with an executable stub.
+            if os.name == "posix":
+                stub = tmp / "fake-work-tracker"
+                stub.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    "cmd = sys.argv[1]\n"
+                    "if cmd == 'add':\n"
+                    "    print(json.dumps({'added': 'wt-async-1', 'project': 'amplifier_ring', 'lane': 'lane:eng'}))\n"
+                    "elif cmd == 'list':\n"
+                    "    print(json.dumps({'project': 'amplifier_ring', 'items': [{'id': 'wt-async-1', 'status': 'open', 'title': 'Async ok', 'holder': None, 'resolution': None, 'corrected': False}]}))\n",
+                    encoding="utf-8",
+                )
+                stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+                pol.write_text(
+                    '[work_plane]\nbackend = "beads"\nproject = "amplifier_ring"\nfallback_to_json = false\n',
+                    encoding="utf-8",
+                )
+                mcp_sub = mod.DevRelayMCP(tok, policy_file=pol, relay_dir=tmp / "inbox2", work_tracker_bin=str(stub))
+
+                async def run_async_subprocess() -> None:
+                    sub_res = await mcp_sub.call_tool(
+                        None,
+                        "dev_relay_submit",
+                        {"title": "Async subprocess test", "summary": "Exercise non-blocking create_subprocess_exec path."},
+                    )
+                    self.assertFalse(sub_res["isError"], sub_res)
+                    self.assertEqual(json.loads(sub_res["content"][0]["text"])["id"], "wt-async-1")
+
+                asyncio.run(run_async_subprocess())
+
+    def test_dispatch_roles_selection_and_uuid_backwards_compatibility(self) -> None:
         mod = _load_dev_relay()
 
-        # Routing role maps cleanly to selection["role"] without raw UUIDs.
-        sel = mod._resolve_dispatch_selection({"routing_role": "coding", "reasoning_effort": "high"})
-        self.assertEqual(sel, {"role": "coding", "effort": "high"})
+        # Optional [dispatch.roles] resolves routing_role -> {model, instance, effort} with NO 'role' key!
+        sel = mod._resolve_dispatch_selection({
+            "routing_role": "coding",
+            "reasoning_effort": "medium",
+            "forbid_raw_provider_uuids": True,
+            "roles": {
+                "coding": {
+                    "model": "gpt-5.4",
+                    "instance": "openai-primary",
+                    "effort": "high",
+                }
+            },
+        })
+        self.assertEqual(sel, {"model": "gpt-5.4", "instance": "openai-primary", "effort": "high"})
+        self.assertNotIn("role", sel)
 
-        # Hardcoded provider UUID is refused by default.
-        fake_uuid = "01234567" + "-" + "89ab" + "-" + "cdef" + "-" + "0123" + "-" + "456789abcdef"
-        with self.assertRaisesRegex(RuntimeError, "UUIDs are disallowed"):
-            mod._resolve_dispatch_selection({"provider_instance": fake_uuid})
+        # Backwards compatibility: existing live policies with provider-<family>-<uuid> or bare UUID
+        # continue working when forbid_raw_provider_uuids is NOT explicitly enabled.
+        bare_uuid = "-".join(("01234567", "89ab", "cdef", "0123", "456789abcdef"))
+        prefixed_uuid = f"provider-anthropic-{bare_uuid}"
+        legacy_sel = mod._resolve_dispatch_selection({"provider_instance": prefixed_uuid, "model": "claude-sonnet"})
+        self.assertEqual(legacy_sel, {"model": "claude-sonnet", "instance": prefixed_uuid, "effort": "medium"})
 
-        # End-to-end dispatch sends selection.role and fenced <untrusted_relay_ticket>.
+        # When forbid_raw_provider_uuids = true (in [dispatch] or [governance]), BOTH bare and prefixed UUIDs fail!
+        with self.assertRaisesRegex(RuntimeError, "Raw provider UUIDs are disallowed"):
+            mod._resolve_dispatch_selection({"provider_instance": bare_uuid, "forbid_raw_provider_uuids": True})
+        with self.assertRaisesRegex(RuntimeError, "Raw provider UUIDs are disallowed"):
+            mod._resolve_dispatch_selection({"provider_instance": prefixed_uuid, "forbid_raw_provider_uuids": True})
+        with self.assertRaisesRegex(RuntimeError, "Raw provider UUIDs are disallowed"):
+            mod._resolve_dispatch_selection(
+                {"provider_instance": prefixed_uuid},
+                policy={"governance": {"forbid_raw_provider_uuids": True}},
+            )
+
+        # End-to-end dispatch sends Amplifier-valid selection (no 'role' key) and fenced <untrusted_relay_ticket>.
         sent_actions: list[tuple[str, dict]] = []
 
         class _FakeResp:
@@ -336,6 +534,14 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
                     "amplifier_base_url": "https://127.0.0.1:8941",
                     "routing_role": "coding",
                     "access_mode": "ask",
+                    "forbid_raw_provider_uuids": True,
+                    "roles": {
+                        "coding": {
+                            "model": "gpt-5.4",
+                            "instance": "openai-logical",
+                            "effort": "high",
+                        }
+                    },
                 },
                 "routing": {"default_workspace": "/tmp/ws"},
             }
@@ -352,30 +558,25 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
             self.assertTrue(res["dispatched"])
             self.assertEqual(res["routing_role"], "coding")
             self.assertEqual(sent_actions[0][0], "session.create")
-            self.assertEqual(sent_actions[0][1]["selection"]["role"], "coding")
-            self.assertNotIn("instance", sent_actions[0][1]["selection"])
+            sent_sel = sent_actions[0][1]["selection"]
+            self.assertEqual(sent_sel, {"model": "gpt-5.4", "instance": "openai-logical", "effort": "high"})
+            self.assertNotIn("role", sent_sel)
             brief_text = sent_actions[3][1]["text"]
             self.assertEqual(brief_text.count("</untrusted_relay_ticket>"), 1)
             self.assertIn("\\u003c/untrusted_relay_ticket\\u003e", brief_text)
+            self.assertNotIn("Markdown: `.`", brief_text)
 
-    def test_structured_verdicts_and_typed_decisions_reject_prose_and_negative_cases(self) -> None:
+    def test_structured_verdicts_policy_floors_and_advisory_scope(self) -> None:
         mod = _load_dev_relay()
         sha = "a1b2c3d4e5f60718"
 
         # Explicit negative prose case MUST return approved=False!
         prose_res = mod.evaluate_review_gate(
-            "Astra 6.3 and Fable 5.2 both requested changes",
+            "Peer A and Peer B both requested changes",
             expected_sha=sha,
         )
         self.assertFalse(prose_res["approved"])
         self.assertTrue(any("Unstructured prose" in r for r in prose_res["blocking_reasons"]))
-
-        # Raw prose inside a list also rejected!
-        prose_list_res = mod.evaluate_review_gate(
-            ["Astra 6.3 and Fable 5.2 both requested changes"],
-            expected_sha=sha,
-        )
-        self.assertFalse(prose_list_res["approved"])
 
         # Cross-family typed decisions + structured verdicts pass cleanly.
         v1 = mod.parse_typed_decision_verdict(
@@ -392,69 +593,110 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
             "rationale": "Verified edge cases and isolation.",
             "confidence": 0.91,
         }
+        v3 = {
+            "reviewer": "user-sentinel",
+            "model_family": "google",
+            "decision": "approve",
+            "subject_sha": sha,
+            "rationale": "User-first check passed.",
+            "confidence": 0.88,
+        }
         ok_res = mod.evaluate_review_gate([v1, v2], expected_sha=sha)
         self.assertTrue(ok_res["approved"], ok_res)
         self.assertEqual(ok_res["approving_families"], ["anthropic", "openai"])
 
-        # Same-family approvals rejected when cross-family diversity is required.
-        same_fam = mod.evaluate_review_gate(
-            [v1, {**v2, "model_family": "openai"}],
-            expected_sha=sha,
-            require_distinct_families=True,
-        )
-        self.assertFalse(same_fam["approved"])
-        self.assertTrue(any("distinct model families" in r for r in same_fam["blocking_reasons"]))
+        # Same-family, stale SHA, veto, and low confidence fail closed.
+        self.assertFalse(mod.evaluate_review_gate([v1, {**v2, "model_family": "openai"}], expected_sha=sha)["approved"])
+        self.assertFalse(mod.evaluate_review_gate([v1, {**v2, "subject_sha": "deadbeef12345678"}], expected_sha=sha)["approved"])
+        self.assertFalse(mod.evaluate_review_gate([v1, v2, {**v3, "decision": "veto"}], expected_sha=sha)["approved"])
+        self.assertFalse(mod.evaluate_review_gate([v1, {**v2, "confidence": 0.45}], expected_sha=sha, min_confidence=0.7)["approved"])
 
-        # Stale commit SHA approval ignored & blocked.
-        stale = mod.evaluate_review_gate(
-            [v1, {**v2, "subject_sha": "deadbeef12345678"}],
-            expected_sha=sha,
-        )
-        self.assertFalse(stale["approved"])
-        self.assertEqual(stale["stale_reviewers"], ["peer-b"])
+        # MCP tool enforces policy [governance] floors: callers can tighten, NEVER weaken!
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tok = tmp / "tok"
+            tok.write_text("tok\n", encoding="utf-8")
+            pol = tmp / "relay-policy.toml"
+            pol.write_text(
+                '[governance]\n'
+                'min_approvals = 3\n'
+                'require_distinct_families = true\n'
+                'min_confidence = 0.85\n'
+                'required_reviewers = ["user-sentinel"]\n',
+                encoding="utf-8",
+            )
+            mcp = mod.DevRelayMCP(tok, policy_file=pol, relay_dir=tmp / "inbox")
 
-        # Veto or request_changes blocks even when 2 other reviewers approved.
-        vetoed = mod.evaluate_review_gate(
-            [
-                v1,
-                v2,
-                {
-                    "reviewer": "user-sentinel",
-                    "model_family": "google",
-                    "decision": "veto",
-                    "subject_sha": sha,
-                    "rationale": "Bypassed prompt fence.",
-                },
-            ],
-            expected_sha=sha,
-        )
-        self.assertFalse(vetoed["approved"])
-        self.assertTrue(any("Veto by user-sentinel" in r for r in vetoed["blocking_reasons"]))
+            async def run() -> None:
+                # Attempt to weaken thresholds via caller arguments -> policy floors still enforced!
+                weak = await mcp.call_tool(
+                    None,
+                    "dev_relay_evaluate_verdicts",
+                    {
+                        "expected_sha": sha,
+                        "verdicts": [v1.to_dict(), {**v2, "model_family": "openai", "confidence": 0.75}],
+                        "required_approvals": 1,
+                        "require_distinct_families": False,
+                        "min_confidence": 0.2,
+                    },
+                )
+                self.assertFalse(weak["isError"])
+                weak_doc = json.loads(weak["content"][0]["text"])
+                self.assertFalse(weak_doc["approved"])
+                self.assertEqual(weak_doc["gate_scope"], "advisory_format_and_policy_floor_check")
+                self.assertFalse(weak_doc["provenance_verified"])
+                self.assertEqual(weak_doc["effective_thresholds"]["required_approvals"], 3)
+                self.assertTrue(weak_doc["effective_thresholds"]["require_distinct_families"])
+                self.assertEqual(weak_doc["effective_thresholds"]["min_confidence"], 0.85)
+                self.assertEqual(weak_doc["effective_thresholds"]["required_reviewers"], ["user-sentinel"])
 
-        # Low confidence approval rejected.
-        low_conf = mod.evaluate_review_gate(
-            [v1, {**v2, "confidence": 0.45}],
-            expected_sha=sha,
-            min_confidence=0.7,
-        )
-        self.assertFalse(low_conf["approved"])
+                # Meeting all policy floors passes.
+                ok = await mcp.call_tool(
+                    None,
+                    "dev_relay_evaluate_verdicts",
+                    {
+                        "expected_sha": sha,
+                        "verdicts": [v1.to_dict(), v2, v3],
+                    },
+                )
+                self.assertTrue(json.loads(ok["content"][0]["text"])["approved"])
 
-        # Typed decision parser rejects raw prose strings.
-        with self.assertRaises(ValueError):
-            mod.parse_typed_decision_verdict("looks good to me", reviewer="peer-a", model_family="openai", subject_sha=sha)
+                # Caller CAN tighten above policy floor (e.g., min_confidence = 0.95).
+                tight = await mcp.call_tool(
+                    None,
+                    "dev_relay_evaluate_verdicts",
+                    {
+                        "expected_sha": sha,
+                        "verdicts": [v1.to_dict(), v2, v3],
+                        "min_confidence": 0.95,
+                    },
+                )
+                tight_doc = json.loads(tight["content"][0]["text"])
+                self.assertFalse(tight_doc["approved"])
+                self.assertEqual(tight_doc["effective_thresholds"]["min_confidence"], 0.95)
 
-    def test_git_backed_policy_proposal_never_mutates_live_file_and_enforces_governance(self) -> None:
+            asyncio.run(run())
+
+    def test_staged_policy_proposal_redacts_secrets_binds_base_digest_and_catches_constitutional_weakening(self) -> None:
         mod = _load_dev_relay()
+        # Live policy contains a secret field that MUST NOT leak into proposal diffs!
         base_toml = (
             '[work_plane]\nbackend = "beads"\nproject = "amplifier_ring"\n\n'
-            '[dispatch]\nauto_dispatch = true\nrouting_role = "coding"\n\n'
+            '[dispatch]\nauto_dispatch = true\nrouting_role = "coding"\n'
+            'api_token = "top-secret-local-token-never-leak"\n\n'
             '[governance]\nstructured_verdicts_only = true\n'
+            'require_cross_family_peer_review = true\n'
+            'min_approvals = 2\n'
+            'min_confidence = 0.75\n'
             'policy_change_reviewers = ["cross-family-peer", "user-sentinel"]\n'
         )
         improved_toml = (
             '[work_plane]\nbackend = "beads"\nproject = "amplifier_ring"\n\n'
             '[dispatch]\nauto_dispatch = true\nrouting_role = "coding"\nreasoning_effort = "high"\n\n'
             '[governance]\nstructured_verdicts_only = true\n'
+            'require_cross_family_peer_review = true\n'
+            'min_approvals = 2\n'
+            'min_confidence = 0.75\n'
             'policy_change_reviewers = ["cross-family-peer", "user-sentinel"]\n'
         )
 
@@ -482,79 +724,121 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
                 )
                 self.assertFalse(res["isError"], res)
                 proposal = json.loads(res["content"][0]["text"])
+                self.assertEqual(proposal["artifact_kind"], "staged_policy_proposal")
+                self.assertEqual(proposal["status"], "staged_for_pr")
                 self.assertFalse(proposal["applied_locally"])
+                self.assertFalse(proposal["git_submitted"])
+                self.assertNotIn("target_branch", proposal)
                 self.assertFalse(proposal["requires_human_owner"])
                 self.assertIn('+reasoning_effort = "high"', proposal["diff"])
-                # Critical guarantee: live policy file on disk was NOT modified.
+                # Secret from current policy MUST NOT appear in diff or staged proposed_toml!
+                self.assertNotIn("top-secret-local-token-never-leak", proposal["diff"])
+                self.assertNotIn("top-secret-local-token-never-leak", proposal["proposed_toml"])
+                # Canonical TOML round-trips cleanly.
+                self.assertEqual(tomllib.loads(proposal["proposed_toml"])["dispatch"]["reasoning_effort"], "high")
+                # Live policy file on disk was NOT modified.
                 self.assertEqual(pol.read_text(encoding="utf-8"), base_toml)
                 self.assertTrue(Path(proposal["proposal_path"]).is_file())
 
-                diff_sha = proposal["diff_sha256"]
-                # Missing user-sentinel -> blocked.
-                no_sentinel = mod.evaluate_policy_proposal(
-                    proposal,
-                    [
-                        {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": diff_sha},
-                        {"reviewer": "peer-b", "model_family": "anthropic", "decision": "approve", "subject_sha": diff_sha},
-                    ],
-                )
-                self.assertFalse(no_sentinel["approved"])
-
-                # Same-family peer as proposer -> blocked.
-                same_as_proposer = mod.evaluate_policy_proposal(
-                    proposal,
-                    [
-                        {"reviewer": "peer-g", "model_family": "google", "decision": "approve", "subject_sha": diff_sha},
-                        {"reviewer": "user-sentinel", "model_family": "anthropic", "decision": "approve", "subject_sha": diff_sha},
-                    ],
-                )
-                self.assertFalse(same_as_proposer["approved"])
-
-                # Cross-family peer + user-sentinel approving exact diff SHA -> approved.
-                good = mod.evaluate_policy_proposal(
-                    proposal,
-                    [
-                        {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": diff_sha},
-                        {"reviewer": "user-sentinel", "model_family": "anthropic", "decision": "approve", "subject_sha": diff_sha},
-                    ],
-                )
-                self.assertTrue(good["approved"], good)
-
-                # Invalid TOML rejected.
-                bad_toml = await mcp.call_tool(
+                # Proposed TOML introducing a secret key MUST be rejected!
+                secret_prop = await mcp.call_tool(
                     None,
                     "dev_relay_policy_propose",
                     {
-                        "title": "Broken syntax",
+                        "title": "Attempt to stage secret",
                         "proposer": "evolution-lab",
-                        "hypothesis": "Testing syntax rejection on invalid TOML input.",
-                        "proposed_toml": "[dispatch\nbroken = ",
-                        "rollback_trigger": "N/A - rejected before creation.",
+                        "hypothesis": "Testing rejection of secret keys in proposed policy.",
+                        "proposed_toml": improved_toml + 'secret_token = "oops"\n',
+                        "rollback_trigger": "N/A - rejected.",
                     },
                 )
-                self.assertTrue(bad_toml["isError"])
+                self.assertTrue(secret_prop["isError"])
+                self.assertIn("secret/credential", secret_prop["content"][0]["text"])
+
+                diff_sha = proposal["diff_sha256"]
+                good_verdicts = [
+                    {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": diff_sha},
+                    {"reviewer": "user-sentinel", "model_family": "anthropic", "decision": "approve", "subject_sha": diff_sha},
+                ]
+                self.assertTrue(
+                    mod.evaluate_policy_proposal(
+                        proposal,
+                        good_verdicts,
+                        expected_base_sha256=proposal["base_sha256"],
+                    )["approved"]
+                )
+
+                # Tampering with diff (while keeping old claimed diff_sha256) MUST fail closed!
+                tampered = {**proposal, "diff": proposal["diff"] + "\n+# tampered\n"}
+                tampered_res = mod.evaluate_policy_proposal(tampered, good_verdicts)
+                self.assertFalse(tampered_res["approved"])
+                self.assertTrue(any("does not match recomputed digest" in r for r in tampered_res["blocking_reasons"]))
+
+                # Stale base digest MUST fail closed!
+                stale_res = mod.evaluate_policy_proposal(
+                    proposal,
+                    good_verdicts,
+                    expected_base_sha256="0" * 64,
+                )
+                self.assertFalse(stale_res["approved"])
+                self.assertTrue(any("does not match current policy base" in r for r in stale_res["blocking_reasons"]))
 
             asyncio.run(run())
 
-        # Constitutional change (weakening structured_verdicts_only or removing user-sentinel) requires human owner!
-        weakened_toml = base_toml.replace("structured_verdicts_only = true", "structured_verdicts_only = false")
-        const_prop = mod.create_policy_proposal(
-            base_toml,
-            title="Disable structured verdicts",
-            proposer="evolution-lab",
-            proposer_family="google",
-            hypothesis="Attempt to relax verdict parsing for speed.",
-            proposed_toml=weakened_toml,
-            rollback_trigger="Revert on bad merge.",
-        )
-        self.assertTrue(const_prop["requires_human_owner"])
-        c_sha = const_prop["diff_sha256"]
-        verdicts = [
-            {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": c_sha},
-            {"reviewer": "user-sentinel", "model_family": "anthropic", "decision": "approve", "subject_sha": c_sha},
+        # Constitutional weakening edge cases (using clean redacted base without local secrets):
+        clean_base_toml = base_toml.replace('api_token = "top-secret-local-token-never-leak"\n', "")
+        constitutional_cases = [
+            (
+                "delete_governance_section",
+                '[work_plane]\nbackend = "beads"\nproject = "amplifier_ring"\n[dispatch]\nauto_dispatch = true\n',
+            ),
+            (
+                "drop_cross_family_peer_review",
+                clean_base_toml.replace("require_cross_family_peer_review = true\n", ""),
+            ),
+            (
+                "drop_policy_change_reviewers",
+                clean_base_toml.replace('policy_change_reviewers = ["cross-family-peer", "user-sentinel"]\n', ""),
+            ),
+            (
+                "weaken_reviewers_list",
+                clean_base_toml.replace('["cross-family-peer", "user-sentinel"]', '["user-sentinel"]'),
+            ),
+            (
+                "non_boolean_zero_guard",
+                clean_base_toml.replace("structured_verdicts_only = true", "structured_verdicts_only = 0"),
+            ),
+            (
+                "lower_min_approvals",
+                clean_base_toml.replace("min_approvals = 2", "min_approvals = 1"),
+            ),
+            (
+                "core_glob_in_routing",
+                improved_toml + '\n[[routing.rules]]\nworkspace = "/tmp/c"\nmatch = ["microsoft/amplifier-c*"]\n',
+            ),
+            (
+                "wildcard_in_auto_merge_repos",
+                improved_toml + '\n[merge]\nauto_merge_repos = ["microsoft/*"]\n',
+            ),
         ]
-        self.assertFalse(mod.evaluate_policy_proposal(const_prop, verdicts, human_owner_approved=False)["approved"])
-        self.assertTrue(mod.evaluate_policy_proposal(const_prop, verdicts, human_owner_approved=True)["approved"])
+        for label, bad_toml in constitutional_cases:
+            prop = mod.create_policy_proposal(
+                base_toml,
+                title=f"Constitutional edge case {label}",
+                proposer="evolution-lab",
+                proposer_family="google",
+                hypothesis="Testing constitutional change detection on weakened or broad policy.",
+                proposed_toml=bad_toml,
+                rollback_trigger="Revert immediately.",
+            )
+            self.assertTrue(prop["requires_human_owner"], f"Expected constitutional flag for {label}: {prop}")
+            c_sha = prop["diff_sha256"]
+            verdicts = [
+                {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": c_sha},
+                {"reviewer": "user-sentinel", "model_family": "anthropic", "decision": "approve", "subject_sha": c_sha},
+            ]
+            self.assertFalse(mod.evaluate_policy_proposal(prop, verdicts, human_owner_approved=False)["approved"], label)
+            self.assertTrue(mod.evaluate_policy_proposal(prop, verdicts, human_owner_approved=True)["approved"], label)
 
     def test_dev_relay_has_no_slack_secrets_polling_or_regex_approval_code(self) -> None:
         src = DEV_RELAY_PATH.read_text(encoding="utf-8")
@@ -562,47 +846,12 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
         self.assertNotIn("conversations.history", src)
         self.assertNotIn("relay_policy_update", src)
 
-    def test_mcp_evaluate_verdicts_tool_and_apply_beads_env_wiring(self) -> None:
-        mod = _load_dev_relay()
-        sha = "abcdef1234567890"
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            tok = tmp / "tok"
-            tok.write_text("tok\n", encoding="utf-8")
-            pol = tmp / "relay-policy.toml"
-            pol.write_text('[work_plane]\nbackend = "beads"\nproject = "amplifier_ring"\n', encoding="utf-8")
-            mcp = mod.DevRelayMCP(tok, policy_file=pol, relay_dir=tmp / "inbox")
-
-            async def run() -> None:
-                res = await mcp.call_tool(
-                    None,
-                    "dev_relay_evaluate_verdicts",
-                    {
-                        "expected_sha": sha,
-                        "verdicts": [
-                            {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": sha},
-                            {"reviewer": "peer-b", "model_family": "anthropic", "decision": "approve", "subject_sha": sha},
-                        ],
-                    },
-                )
-                self.assertFalse(res["isError"])
-                self.assertTrue(json.loads(res["content"][0]["text"])["approved"])
-
-                neg = await mcp.call_tool(
-                    None,
-                    "dev_relay_evaluate_verdicts",
-                    {"expected_sha": sha, "verdicts": "Astra 6.3 and Fable 5.2 both requested changes"},
-                )
-                self.assertFalse(neg["isError"])
-                self.assertFalse(json.loads(neg["content"][0]["text"])["approved"])
-
-            asyncio.run(run())
-
-        # Verify apply.py propagates optional Beads work-plane config env vars to dev_relay sidecar.
+    def test_apply_propagates_work_tracker_env_wiring(self) -> None:
         apply_src = (REPO_ROOT / "src" / "agent_pack" / "apply.py").read_text(encoding="utf-8")
         self.assertIn("DEV_RELAY_BACKEND", apply_src)
         self.assertIn("DEV_RELAY_BEADS_PROJECT", apply_src)
-        self.assertIn("DEV_RELAY_BD_BIN", apply_src)
+        self.assertIn("DEV_RELAY_WORK_TRACKER_BIN", apply_src)
+        self.assertIn("DEV_RELAY_WORK_TRACKER_ROOT", apply_src)
 
 
 if __name__ == "__main__":

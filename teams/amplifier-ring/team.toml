@@ -8,9 +8,9 @@ repos = [
   "microsoft/amplifier-unified",
   "microsoft/amplifier-client-web",
   "microsoft/amplifier-client-macos",
-  "microsoft/amplifier-client-windows",
-  "microsoft/amplifier-client-linux",
-  "microsoft/amplifier-smart-tool-reach",
+  "bkrabach/amplifier-client-windows",
+  "bkrabach/amplifier-client-linux",
+  "bkrabach/amplifier-smart-tool-reach",
   "microsoft/amplifier-constellation",
 ]
 
@@ -26,6 +26,7 @@ roles = [
 
 [work_plane]
 backend = "beads"
+cli = "amplifier-work-tracker"
 project = "amplifier_ring"
 model = "packet-switched"
 default_intake_role = "field-support"
@@ -85,7 +86,7 @@ gates = ["preview-soak-clean", "platform-parity-tier1-green", "user-sentinel-sig
 policy_source = "git"
 structured_verdicts_only = true
 disallow_prose_heuristics = true
-disallow_provider_uuids = true
+forbid_raw_provider_uuids = true
 require_cross_family_peer_review = true
 policy_change_reviewers = ["cross-family-peer", "user-sentinel"]
 escalation_funnel_role = "intent-steward"

@@ -76,6 +76,18 @@ def _str_list(raw: Any, field_name: str) -> list[str]:
     return [x.strip() for x in raw]
 
 
+def _strict_bool(raw: Any, field_name: str, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be a boolean (true/false), got {type(raw).__name__}")
+    return raw
+
+
+def _is_schema_one(raw: Any) -> bool:
+    return isinstance(raw, int) and not isinstance(raw, bool) and raw == 1
+
+
 def _load_charter(team_root: Path, charter_rel: str) -> CharterDoc:
     charter_dir = _resolve_within(team_root, charter_rel, "charter")
     if not charter_dir.is_dir():
@@ -119,7 +131,7 @@ def _load_role(team_root: Path, slug: str) -> TeamRole:
         raise ValueError(f"Missing or empty role instructions: {instr_path}")
 
     raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-    if raw.get("schema") != 1:
+    if not _is_schema_one(raw.get("schema")):
         raise ValueError(f"Unsupported role schema in {manifest_path}")
     declared_slug = str(raw.get("slug") or "").strip()
     if declared_slug != slug:
@@ -146,9 +158,13 @@ def _load_role(team_root: Path, slug: str) -> TeamRole:
         powers=_str_list(raw.get("powers"), f"roles.{slug}.powers"),
         prohibitions=_str_list(raw.get("prohibitions"), f"roles.{slug}.prohibitions"),
         capabilities=_str_list(raw.get("capabilities"), f"roles.{slug}.capabilities"),
-        can_veto=bool(raw.get("can_veto", False)),
-        can_escalate_to_human=bool(raw.get("can_escalate_to_human", False)),
-        resolve_handback_eligible=bool(raw.get("resolve_handback_eligible", False)),
+        can_veto=_strict_bool(raw.get("can_veto"), f"roles.{slug}.can_veto", default=False),
+        can_escalate_to_human=_strict_bool(
+            raw.get("can_escalate_to_human"), f"roles.{slug}.can_escalate_to_human", default=False
+        ),
+        resolve_handback_eligible=_strict_bool(
+            raw.get("resolve_handback_eligible"), f"roles.{slug}.resolve_handback_eligible", default=False
+        ),
         raw=raw,
     )
 
@@ -177,6 +193,9 @@ def _validate_sweeps(raw_sweeps: Any, roles: dict[str, TeamRole]) -> list[dict[s
         if sid in seen_sweeps:
             raise ValueError(f"Duplicate sweep id {sid!r}")
         seen_sweeps.add(sid)
+        sweep["resolve_eligible"] = _strict_bool(
+            sweep.get("resolve_eligible"), f"sweeps.{sid}.resolve_eligible", default=False
+        )
         for ref_key in ("owner", "tracked_by", "sla_watched_by"):
             ref_val = str(sweep.get(ref_key) or "").strip()
             if ref_key == "owner" and not ref_val:
@@ -197,9 +216,21 @@ def _validate_work_plane_and_governance(
             raise ValueError(
                 f"work_plane.project {project!r} must match Beads project format {_BEADS_PROJECT_RE.pattern}"
             )
+    for wp_bool in ("allow_free_reassignment", "fallback_to_json"):
+        if wp_bool in work_plane:
+            _strict_bool(work_plane[wp_bool], f"work_plane.{wp_bool}")
     intake_role = str(work_plane.get("default_intake_role") or "").strip()
     if intake_role and intake_role not in roles:
         raise ValueError(f"work_plane.default_intake_role references unknown role {intake_role!r}")
+    for gov_bool in (
+        "structured_verdicts_only",
+        "disallow_prose_heuristics",
+        "forbid_raw_provider_uuids",
+        "require_cross_family_peer_review",
+        "require_distinct_families",
+    ):
+        if gov_bool in governance:
+            _strict_bool(governance[gov_bool], f"governance.{gov_bool}")
     esc_role = str(governance.get("escalation_funnel_role") or "").strip()
     if esc_role and esc_role not in roles:
         raise ValueError(f"governance.escalation_funnel_role references unknown role {esc_role!r}")
@@ -213,7 +244,7 @@ def load_team_pack(team_dir: Path) -> LoadedTeamPack:
         raise ValueError(f"Team manifest not found: {manifest_path}")
 
     raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-    if raw.get("schema") != 1:
+    if not _is_schema_one(raw.get("schema")):
         raise ValueError(f"Unsupported team schema in {manifest_path}")
 
     team_id = str(raw.get("id") or "").strip()

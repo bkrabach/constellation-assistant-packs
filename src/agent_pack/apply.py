@@ -1787,6 +1787,10 @@ def _build_sidecar_defs(
             env["DEV_RELAY_BACKEND"] = str(ucfg["backend"]).strip().lower()
         if ucfg.get("beads_project"):
             env["DEV_RELAY_BEADS_PROJECT"] = str(ucfg["beads_project"]).strip()
+        if ucfg.get("work_tracker_bin"):
+            env["DEV_RELAY_WORK_TRACKER_BIN"] = str(ucfg["work_tracker_bin"]).strip()
+        if ucfg.get("work_tracker_root"):
+            env["DEV_RELAY_WORK_TRACKER_ROOT"] = str(Path(str(ucfg["work_tracker_root"])).expanduser())
         if ucfg.get("bd_bin"):
             env["DEV_RELAY_BD_BIN"] = str(ucfg["bd_bin"]).strip()
         defs["dev_relay"] = ServiceDef(
