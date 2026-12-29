@@ -17,6 +17,12 @@ import urllib.request
 from typing import Any
 
 from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
+from .runtime_checks import (
+    check_agent_pack_install,
+    check_node_runtime,
+    check_teams_workiq_adapter,
+    check_workiq_service,
+)
 from .upgrade import check_component_versions, read_slack_native_pinned_sha
 
 
@@ -843,6 +849,13 @@ def verify_instance(
     if inst_att is not None:
         report.checks.append(inst_att)
 
+    for raw_check in (
+        check_workiq_service(local),
+        check_node_runtime(local, rendered, timeout_s=min(timeout_s, 5.0)),
+    ):
+        if raw_check is not None:
+            report.checks.append(CheckResult(**raw_check))
+
     if check_versions:
         for cv in check_component_versions(local, check_remote=True, timeout_s=min(timeout_s, 8.0)):
             remedy = (
@@ -859,5 +872,9 @@ def verify_instance(
                     remedy=remedy,
                 )
             )
+        report.checks.append(CheckResult(**check_agent_pack_install(local, timeout_s=min(timeout_s, 8.0))))
+        teams_wiq = check_teams_workiq_adapter(local, timeout_s=min(timeout_s, 8.0))
+        if teams_wiq is not None:
+            report.checks.append(CheckResult(**teams_wiq))
 
     return report
