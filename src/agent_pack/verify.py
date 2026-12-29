@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from .node_runtime import MIN_NODE_MAJOR, is_valid_configured_node_bin
 from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
 from .runtime_checks import (
     check_agent_pack_install,
@@ -235,7 +236,105 @@ def _probe_bridge_health(url: str, timeout_s: float) -> dict[str, Any] | None:
         return None
 
 
-def _probe_mcp_endpoint(name: str, url: str, auth_file: Path, optional: bool, timeout_s: float) -> CheckResult:
+def _node_remediation(slug: str | None) -> str:
+    inst = slug or "<instance>"
+    return (
+        f"Install or upgrade Node.js {MIN_NODE_MAJOR}+ LTS, update or remove any stale node_bin in local.toml, "
+        f"and run `agent-pack apply --instance {inst}`."
+    )
+
+
+def _check_node_bin(local: LocalConfig, rendered: RenderedPack) -> CheckResult | None:
+    """Validate configured global and per-sidecar ``node_bin`` paths on disk."""
+    entries: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(label: str, raw_val: str) -> None:
+        cleaned = raw_val.strip()
+        if not cleaned:
+            return
+        expanded = str(Path(cleaned).expanduser())
+        key = (label, expanded)
+        if key not in seen:
+            seen.add(key)
+            entries.append(key)
+
+    tools_raw = local.raw.get("tools") if isinstance(local.raw, dict) else None
+    raw_tools_node = str(tools_raw.get("node_bin") or "").strip() if isinstance(tools_raw, dict) else ""
+    if raw_tools_node:
+        _add("[tools].node_bin", raw_tools_node)
+
+    for sid in ("workiq", "ado", "azure_readonly"):
+        if sid not in rendered.sidecars:
+            continue
+        ucfg = rendered.sidecars[sid].get("user_config") or {}
+        raw_override = str(ucfg.get("node_bin") or "").strip()
+        if raw_override:
+            _add(f"[integrations.{sid}_config].node_bin", raw_override)
+
+    if local.node_bin and not any(path == str(Path(local.node_bin).expanduser()) for _, path in entries):
+        _add("local.node_bin", local.node_bin)
+
+    if not entries:
+        return None
+
+    missing = [
+        f"{label}={path_str}"
+        for label, path_str in entries
+        if not is_valid_configured_node_bin(path_str)
+    ]
+    if missing:
+        return CheckResult(
+            name="node_bin",
+            ok=False,
+            detail=f"Configured node_bin missing or not executable on disk: {', '.join(missing)}",
+            remedy=_node_remediation(local.slug),
+        )
+    summary = ", ".join(f"{label}={path_str}" for label, path_str in entries)
+    return CheckResult(
+        name="node_bin",
+        ok=True,
+        detail=f"Configured node_bin executable ({summary})",
+    )
+
+
+def _bridge_health_issue(
+    name: str,
+    health: dict[str, Any] | None,
+    optional: bool,
+    slug: str | None,
+) -> CheckResult | None:
+    if not health:
+        return None
+    if name == "workiq" and health.get("auth_required"):
+        last_err = health.get("last_error") if isinstance(health.get("last_error"), dict) else {}
+        detail = str(last_err.get("message") or "WorkIQ bridge reports re-authentication is required")[:220]
+        remedy = str(last_err.get("remedy") or "Run `workiq auth login --account <email>` in your work browser profile, then retry.")
+        return CheckResult(name=f"mcp:{name}", ok=False, detail=detail, remedy=remedy, optional=optional)
+    if health.get("node_source") == "missing":
+        last_err = health.get("last_error") if isinstance(health.get("last_error"), dict) else {}
+        extra = str(last_err.get("message") or health.get("configured_node") or "").strip()
+        suffix = f" ({extra[:160]})" if extra else ""
+        remedy = str(last_err.get("remedy") or "") or _node_remediation(slug)
+        return CheckResult(
+            name=f"mcp:{name}",
+            ok=False,
+            detail=f"Bridge reports node_source=missing{suffix}",
+            remedy=remedy,
+            optional=optional,
+        )
+    return None
+
+
+def _probe_mcp_endpoint(
+    name: str,
+    url: str,
+    auth_file: Path,
+    optional: bool,
+    timeout_s: float,
+    *,
+    slug: str | None = None,
+) -> CheckResult:
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
@@ -258,22 +357,62 @@ def _probe_mcp_endpoint(name: str, url: str, auth_file: Path, optional: bool, ti
                 err = data["error"]
                 err_data = err.get("data") if isinstance(err.get("data"), dict) else {}
                 err_msg = str(err.get("message") or err)[:220]
+                health = _probe_bridge_health(url, timeout_s)
+                if health and health.get("node_source") == "missing":
+                    remedy = str(err_data.get("remedy") or "") or _node_remediation(slug)
+                    return CheckResult(
+                        name=f"mcp:{name}",
+                        ok=False,
+                        detail=f"MCP error: {err_msg} (bridge node_source=missing)",
+                        remedy=remedy,
+                        optional=optional,
+                    )
                 remedy = str(err_data.get("remedy") or "") or (
                     "Check `workiq-mcp-bridge` logs and upstream command/auth."
                     if name == "workiq"
                     else f"Check `{name}` sidecar logs on {url}."
                 )
                 return CheckResult(name=f"mcp:{name}", ok=False, detail=f"MCP error: {err_msg}", remedy=remedy, optional=optional)
-            if name == "workiq":
-                health = _probe_bridge_health(url, timeout_s)
-                if health and health.get("auth_required"):
-                    last_err = health.get("last_error") if isinstance(health.get("last_error"), dict) else {}
-                    detail = str(last_err.get("message") or "WorkIQ bridge reports re-authentication is required")[:220]
-                    remedy = str(last_err.get("remedy") or "Run `workiq auth login --account <email>` in your work browser profile, then retry.")
-                    return CheckResult(name=f"mcp:{name}", ok=False, detail=detail, remedy=remedy, optional=optional)
+            health = _probe_bridge_health(url, timeout_s)
+            health_err = _bridge_health_issue(name, health, optional, slug)
+            if health_err is not None:
+                return health_err
             tools = (data.get("result") or {}).get("tools") or []
-            suffix = "; transport/discovery only — pass --live-auth to verify M365 auth" if name == "workiq" else ""
-            return CheckResult(name=f"mcp:{name}", ok=True, detail=f"HTTP {resp.status} ({len(tools)} tools{suffix})", optional=optional)
+            notes: list[str] = []
+            remedy = ""
+            if name == "workiq":
+                notes.append("transport/discovery only — pass --live-auth to verify M365 auth")
+            if health and health.get("node_fallback") is True:
+                fb_path = str(health.get("node_path") or health.get("resolved_node") or "").strip()
+                fb_tag = f"node_fallback active ({fb_path})" if fb_path else "node_fallback active"
+                inst = slug or "<instance>"
+                notes.append(f"{fb_tag} — run `agent-pack apply --instance {inst}` to update service")
+                remedy = f"Run `agent-pack apply --instance {inst}` to persist the resolved Node.js binary in the service definition."
+            suffix = ("; " + "; ".join(notes)) if notes else ""
+            return CheckResult(
+                name=f"mcp:{name}",
+                ok=True,
+                detail=f"HTTP {resp.status} ({len(tools)} tools{suffix})",
+                remedy=remedy,
+                optional=optional,
+            )
+    except urllib.error.HTTPError as exc:
+        health = _probe_bridge_health(url, timeout_s)
+        if health and health.get("node_source") == "missing":
+            return CheckResult(
+                name=f"mcp:{name}",
+                ok=False,
+                detail=f"{url} returned HTTP {exc.code} (bridge node_source=missing)",
+                remedy=_node_remediation(slug),
+                optional=optional,
+            )
+        remedy = (
+            "Install `workiq-mcp-bridge` (`uv tool install git+https://github.com/bkrabach/workiq-mcp-bridge`) "
+            "and start the bridge service."
+            if name == "workiq"
+            else f"Verify the `{name}` sidecar service is running on {url}."
+        )
+        return CheckResult(name=f"mcp:{name}", ok=False, detail=f"{url} unreachable ({exc})", remedy=remedy, optional=optional)
     except Exception as exc:
         remedy = (
             "Install `workiq-mcp-bridge` (`uv tool install git+https://github.com/bkrabach/workiq-mcp-bridge`) "
@@ -790,6 +929,9 @@ def verify_instance(
     report = VerifyReport(slug=local.slug)
 
     report.checks.append(_check_config_files(local))
+    node_bin_res = _check_node_bin(local, rendered)
+    if node_bin_res is not None:
+        report.checks.append(node_bin_res)
     needs_acp = bool(rendered.sidecars) or bool(local.slack_home and local.slack_home.is_dir())
     acp_tok_res = _check_acp_token_scopes(local, needs_acp, timeout_s)
     if acp_tok_res is not None:
@@ -819,6 +961,7 @@ def verify_instance(
                     secrets_dir / auth_name,
                     optional=bool(spec.get("optional", True)),
                     timeout_s=timeout_s,
+                    slug=local.slug,
                 )
             )
             if sid == "workiq" and live_auth:

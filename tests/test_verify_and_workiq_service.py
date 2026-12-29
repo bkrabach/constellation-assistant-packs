@@ -33,6 +33,11 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             (vigil_home / "secrets").mkdir(parents=True)
             (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
 
+            custom_node = root / "custom-node22" / "bin" / "node"
+            custom_node.parent.mkdir(parents=True)
+            custom_node.write_text("#!/bin/sh\n", encoding="utf-8")
+            custom_node.chmod(0o755)
+
             inst_cfg = cfg_root / "nova"
             inst_cfg.mkdir(parents=True)
             (inst_cfg / "local.toml").write_text(
@@ -42,7 +47,7 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                 f'agent_instance_home = "{ai_home}"\n'
                 f'vigil_home = "{vigil_home}"\n\n'
                 f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
-                f'[tools]\nnode_bin = "/custom/node22/bin/node"\n\n'
+                f'[tools]\nnode_bin = "{custom_node}"\n\n'
                 f'[integrations]\nworkiq = true\n\n'
                 f'[integrations.workiq_config]\nmanage_service = true\nport = 47910\n',
                 encoding="utf-8",
@@ -66,7 +71,7 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             parsed = plistlib.loads(wiq_plist.read_bytes())
             self.assertIn("--account", parsed["ProgramArguments"])
             self.assertIn("alex@example.com", parsed["ProgramArguments"])
-            self.assertIn("/custom/node22/bin/node", parsed["ProgramArguments"])
+            self.assertIn(str(custom_node), parsed["ProgramArguments"])
             # Vigil's workiq-bridge-auth secret synced with AgentInstance's secret and free of trailing CR/LF
             auth_bytes = (ai_home / "secrets" / "workiq-bridge-auth").read_bytes()
             self.assertFalse(auth_bytes.endswith((b"\n", b"\r")))
@@ -704,6 +709,203 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertFalse(res_live.ok)
             self.assertIn("530084", res_live.detail)
             self.assertIn("work profile", res_live.remedy)
+
+    def test_verify_detects_missing_global_and_per_sidecar_node_bin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home = root / "ai"
+            vigil_home = root / "vigil"
+            cfg_root = root / "cfg"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = "/deleted/global/node"\n\n'
+                f'[integrations]\nworkiq = false\nado = true\nazure_readonly = true\n\n'
+                f'[integrations.ado_config]\norg = "myorg"\nnode_bin = "/deleted/ado/node"\n\n'
+                f'[integrations.azure_readonly_config]\nnode_bin = "/deleted/az/node"\n',
+                encoding="utf-8",
+            )
+
+            report = verify_instance(
+                "nova",
+                config_root=cfg_root,
+                check_acp=False,
+                check_mcp=False,
+                check_versions=False,
+                timeout_s=1.0,
+            )
+            by_name = {c.name: c for c in report.checks}
+            self.assertIn("node_bin", by_name)
+            nb = by_name["node_bin"]
+            self.assertFalse(nb.ok)
+            self.assertIn("[tools].node_bin=/deleted/global/node", nb.detail)
+            self.assertIn("[integrations.ado_config].node_bin=/deleted/ado/node", nb.detail)
+            self.assertIn("[integrations.azure_readonly_config].node_bin=/deleted/az/node", nb.detail)
+            self.assertIn("Node.js 22+ LTS", nb.remedy)
+            self.assertIn("agent-pack apply --instance nova", nb.remedy)
+
+            # Once configured node_bin paths exist and are executable -> check passes.
+            real_node = root / "node22" / "bin" / "node"
+            real_node.parent.mkdir(parents=True)
+            real_node.write_text("#!/bin/sh\n", encoding="utf-8")
+            real_node.chmod(0o755)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = {json.dumps(str(real_node))}\n\n'
+                f'[integrations]\nworkiq = false\nado = true\n\n'
+                f'[integrations.ado_config]\norg = "myorg"\n',
+                encoding="utf-8",
+            )
+            report_ok = verify_instance(
+                "nova",
+                config_root=cfg_root,
+                check_acp=False,
+                check_mcp=False,
+                check_versions=False,
+                timeout_s=1.0,
+            )
+            by_ok = {c.name: c for c in report_ok.checks}
+            self.assertTrue(by_ok["node_bin"].ok)
+            self.assertIn(str(real_node), by_ok["node_bin"].detail)
+
+    def test_probe_mcp_endpoint_surfaces_bridge_node_fallback_and_node_source_missing(self) -> None:
+        import urllib.error
+
+        class _FakeResp:
+            def __init__(self, payload: dict, status: int = 200) -> None:
+                self.status = status
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            auth_file = Path(td) / "auth"
+            auth_file.write_text("Bearer tok", encoding="utf-8")
+            tools_payload = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "list_repos"}]}}
+
+            # 1. /health reports node_fallback=true -> stays ok=True with clear diagnostic & remedy.
+            fb_health = {
+                "status": "ok",
+                "node_fallback": True,
+                "node_source": "fallback",
+                "node_path": "/opt/homebrew/opt/node@22/bin/node",
+            }
+            with patch("urllib.request.urlopen", side_effect=[_FakeResp(tools_payload), _FakeResp(fb_health)]):
+                res_fb = _probe_mcp_endpoint(
+                    "ado", "http://127.0.0.1:47911/mcp", auth_file, optional=True, timeout_s=5.0, slug="nova"
+                )
+            self.assertTrue(res_fb.ok)
+            self.assertIn("node_fallback active", res_fb.detail)
+            self.assertIn("/opt/homebrew/opt/node@22/bin/node", res_fb.detail)
+            self.assertIn("agent-pack apply --instance nova", res_fb.detail)
+            self.assertIn("agent-pack apply --instance nova", res_fb.remedy)
+
+            # 2. /health reports node_source=="missing" on 200 -> fails with actionable remedy.
+            missing_health = {
+                "status": "degraded",
+                "node_source": "missing",
+                "configured_node": "/deleted/node20/bin/node",
+            }
+            with patch("urllib.request.urlopen", side_effect=[_FakeResp(tools_payload), _FakeResp(missing_health)]):
+                res_miss = _probe_mcp_endpoint(
+                    "ado", "http://127.0.0.1:47911/mcp", auth_file, optional=True, timeout_s=5.0, slug="nova"
+                )
+            self.assertFalse(res_miss.ok)
+            self.assertIn("node_source=missing", res_miss.detail)
+            self.assertIn("/deleted/node20/bin/node", res_miss.detail)
+            self.assertIn("agent-pack apply --instance nova", res_miss.remedy)
+
+            # 3. JSON-RPC error paired with /health node_source=="missing" -> surfaces node_source=missing.
+            rpc_err = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "spawn ENOENT"}}
+            with patch("urllib.request.urlopen", side_effect=[_FakeResp(rpc_err), _FakeResp(missing_health)]):
+                res_rpc = _probe_mcp_endpoint(
+                    "azure-readonly", "http://127.0.0.1:47912/mcp", auth_file, optional=True, timeout_s=5.0, slug="nova"
+                )
+            self.assertFalse(res_rpc.ok)
+            self.assertIn("node_source=missing", res_rpc.detail)
+            self.assertIn("Node.js 22+ LTS", res_rpc.remedy)
+
+            # 4. HTTP 503 paired with /health node_source=="missing" -> surfaces node_source=missing.
+            http_503 = urllib.error.HTTPError("http://127.0.0.1:47912/mcp", 503, "Service Unavailable", {}, None)
+            with patch("urllib.request.urlopen", side_effect=[http_503, _FakeResp(missing_health)]):
+                res_503 = _probe_mcp_endpoint(
+                    "azure-readonly", "http://127.0.0.1:47912/mcp", auth_file, optional=True, timeout_s=5.0, slug="nova"
+                )
+            self.assertFalse(res_503.ok)
+            self.assertIn("node_source=missing", res_503.detail)
+            self.assertIn("agent-pack apply --instance nova", res_503.remedy)
+
+    def test_workiq_native_binary_succeeds_even_without_any_host_node(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home, vigil_home, cfg_root, svc_dir = root / "ai", root / "vigil", root / "cfg", root / "svc"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            (vigil_home / "secrets").mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+            native_bin = ai_home / "tools" / "workiq-mcp" / "node_modules" / "@microsoft" / "workiq" / "bin" / "osx-arm64" / "workiq"
+            native_bin.parent.mkdir(parents=True)
+            native_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[integrations]\nworkiq = true\n\n'
+                f'[integrations.workiq_config]\nmanage_service = true\nnode_bin = "/deleted/node"\n',
+                encoding="utf-8",
+            )
+
+            with patch("agent_pack.apply.py_platform.machine", return_value="arm64"), \
+                 patch("agent_pack.apply.resolve_trusted_node", side_effect=AssertionError("Node must not be probed when native WorkIQ binary is used")):
+                res = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+            self.assertEqual(res.slug, "nova")
+            parsed = plistlib.loads((svc_dir / "io.constellation.nova-workiq-mcp-bridge.plist").read_bytes())
+            self.assertIn(str(native_bin), parsed["ProgramArguments"])
 
 
 if __name__ == "__main__":

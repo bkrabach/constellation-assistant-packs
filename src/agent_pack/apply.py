@@ -19,6 +19,13 @@ import tomllib
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from .node_runtime import (
+    MIN_NODE_MAJOR,
+    ResolvedNode,
+    is_valid_configured_node_bin,
+    resolve_npm_for_node,
+    resolve_trusted_node,
+)
 from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
 from .platform import (
     default_env_path,
@@ -1148,17 +1155,91 @@ def _resolve_pack_asset(pack_dir: Path, rel_path: str, packs_root: Path) -> Path
     return src
 
 
+def _configured_node_for_sidecar(
+    sid: str,
+    ucfg: dict[str, Any],
+    local: LocalConfig,
+) -> tuple[str, str]:
+    raw_override = str(ucfg.get("node_bin") or "").strip()
+    if raw_override:
+        return str(Path(raw_override).expanduser()), f"[integrations.{sid}_config].node_bin"
+    if local.node_bin:
+        tools_raw = local.raw.get("tools") if isinstance(local.raw, dict) else None
+        has_tools_node = isinstance(tools_raw, dict) and bool(str(tools_raw.get("node_bin") or "").strip())
+        key = "[tools].node_bin" if has_tools_node else "[integrations.workiq_config].node_bin"
+        return str(Path(local.node_bin).expanduser()), key
+    return "", ""
+
+
+def _resolve_npm_for_sidecars(
+    local: LocalConfig,
+    ucfgs: list[dict[str, Any]],
+    platform: str,
+    host_node_cache: dict[str, ResolvedNode | None],
+) -> tuple[str | None, str | None]:
+    """Return ``(npm_bin, paired_node_bin)`` preferring ``npm`` beside the resolved Node."""
+    candidate_nodes: list[str] = []
+    for ucfg in ucfgs:
+        raw = str(ucfg.get("node_bin") or "").strip()
+        if raw:
+            expanded = str(Path(raw).expanduser())
+            if expanded not in candidate_nodes:
+                candidate_nodes.append(expanded)
+    if local.node_bin:
+        expanded_local = str(Path(local.node_bin).expanduser())
+        if expanded_local not in candidate_nodes:
+            candidate_nodes.append(expanded_local)
+
+    for node_cand in candidate_nodes:
+        if is_valid_configured_node_bin(node_cand, platform=platform):
+            sibling = resolve_npm_for_node(node_cand, platform=platform, which_fn=lambda _: None)
+            if sibling:
+                return sibling, node_cand
+
+    if "host" not in host_node_cache:
+        host_node_cache["host"] = resolve_trusted_node(platform=platform)
+    host_node = host_node_cache["host"]
+    if host_node is not None:
+        sibling = resolve_npm_for_node(host_node.path, platform=platform, which_fn=lambda _: None)
+        if sibling:
+            return sibling, str(host_node.path)
+
+    return resolve_npm_for_node(None, platform=platform), None
+
+
+def _run_npm_install(
+    npm_bin: str,
+    target_dir: Path,
+    *,
+    paired_node_bin: str | None,
+    platform: str,
+) -> None:
+    env = dict(os.environ)
+    if paired_node_bin:
+        env["PATH"] = _prepend_bin_to_path(paired_node_bin, env.get("PATH", ""), platform)
+    subprocess.run(
+        [npm_bin, "--prefix", str(target_dir), "install", "--no-audit", "--no-fund"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
 def _sync_sidecar_assets(
     local: LocalConfig,
     rendered: RenderedPack,
     result: ApplyResult,
     *,
     run_npm: bool = True,
+    platform: str | None = None,
 ) -> set[str]:
+    plat = detect_platform(platform)
     changed_sidecars: set[str] = set()
     tools_dir = local.agent_instance_home / "tools"
     tools_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     packs_root = local.repo_path / "packs"
+    host_node_cache: dict[str, ResolvedNode | None] = {}
 
     if "google_workspace" in rendered.sidecars:
         spec = rendered.sidecars["google_workspace"]
@@ -1204,17 +1285,14 @@ def _sync_sidecar_assets(
                 result.changed_files.append(str(pkg_dst))
                 changed_sidecars.add("workiq")
             if run_npm and (pkg_changed or not (wiq_dir / "node_modules").is_dir()):
-                npm_bin = shutil.which("npm")
+                npm_bin, paired_node = _resolve_npm_for_sidecars(
+                    local, [spec["user_config"]], plat, host_node_cache
+                )
                 if npm_bin:
-                    subprocess.run(
-                        [npm_bin, "--prefix", str(wiq_dir), "install", "--no-audit", "--no-fund"],
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
+                    _run_npm_install(npm_bin, wiq_dir, paired_node_bin=paired_node, platform=plat)
                     changed_sidecars.add("workiq")
                 else:
-                    result.notes.append("npm not found on PATH; skipped workiq-mcp install")
+                    result.notes.append("npm not found alongside Node.js or on PATH; skipped workiq-mcp install")
 
     node_sids = [sid for sid in ("ado", "azure_readonly") if sid in rendered.sidecars]
     if node_sids:
@@ -1229,17 +1307,17 @@ def _sync_sidecar_assets(
                 result.changed_files.append(str(pkg_dst))
                 changed_sidecars.update(node_sids)
             if run_npm and (pkg_changed or not (node_dir / "node_modules").is_dir()):
-                npm_bin = shutil.which("npm")
+                npm_bin, paired_node = _resolve_npm_for_sidecars(
+                    local,
+                    [rendered.sidecars[sid]["user_config"] for sid in node_sids],
+                    plat,
+                    host_node_cache,
+                )
                 if npm_bin:
-                    subprocess.run(
-                        [npm_bin, "--prefix", str(node_dir), "install", "--no-audit", "--no-fund"],
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
+                    _run_npm_install(npm_bin, node_dir, paired_node_bin=paired_node, platform=plat)
                     changed_sidecars.update(node_sids)
                 else:
-                    result.notes.append("npm not found on PATH; skipped node-mcp install")
+                    result.notes.append("npm not found alongside Node.js or on PATH; skipped node-mcp install")
 
     return changed_sidecars
 
@@ -1271,6 +1349,46 @@ def _resolve_workiq_native_bin(workiq_js: Path, platform: str) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _resolve_sidecar_node_bin(
+    *,
+    sid: str,
+    ucfg: dict[str, Any],
+    local: LocalConfig,
+    platform: str,
+    notes: list[str] | None,
+    host_node_cache: dict[str, ResolvedNode | None],
+) -> str:
+    """Resolve an executable Node.js path for a Node-dependent sidecar.
+
+    Uses the configured per-sidecar or global ``node_bin`` when it is an absolute,
+    existing executable file. Otherwise resolves a trusted host Node.js >= 22 LTS
+    (recording a warning note if replacing a missing/unusable configured path),
+    and raises ``RuntimeError`` if no compliant trusted host Node.js exists.
+    """
+    configured, config_key = _configured_node_for_sidecar(sid, ucfg, local)
+    if configured and is_valid_configured_node_bin(configured, platform=platform):
+        return configured
+
+    if "host" not in host_node_cache:
+        host_node_cache["host"] = resolve_trusted_node(platform=platform)
+    host_node = host_node_cache["host"]
+    if host_node is None:
+        cfg_detail = f" (configured {config_key}={configured!r} is missing or not executable)" if configured else ""
+        raise RuntimeError(
+            f"Cannot configure '{sid}' sidecar: no trusted Node.js >= {MIN_NODE_MAJOR} found on host{cfg_detail}. "
+            f"Install or upgrade Node.js {MIN_NODE_MAJOR}+ LTS (e.g., Homebrew `node@22` or official installer) "
+            f"and re-run `agent-pack apply --instance {local.slug}`."
+        )
+
+    if configured and notes is not None:
+        notes.append(
+            f"Configured {config_key} ({configured}) for '{sid}' sidecar is missing or not executable; "
+            f"using trusted host Node.js {host_node.path} ({host_node.version_str}). "
+            f"Update or remove the stale node_bin in local.toml."
+        )
+    return str(host_node.path)
+
+
 def _build_sidecar_defs(
     local: LocalConfig,
     rendered: RenderedPack,
@@ -1280,12 +1398,47 @@ def _build_sidecar_defs(
     tools_dir = local.agent_instance_home / "tools"
     secrets_dir = local.agent_instance_home / "secrets"
     bridge_bin = default_workiq_bridge_bin(platform)
-    node_bin = local.node_bin or shutil.which("node") or ("node.exe" if platform == "windows" else "node")
     base_path = default_env_path(platform)
     base_env = {"HOME": str(Path.home()), "PATH": base_path}
     defs: dict[str, ServiceDef] = {}
+    host_node_cache: dict[str, ResolvedNode | None] = {}
 
-    if "workiq" in rendered.sidecars and bool(rendered.sidecars["workiq"]["user_config"].get("manage_service")):
+    # Pre-resolve WorkIQ binary choice and Node.js executables for ALL Node-dependent
+    # sidecars before writing any secrets or service definitions so a missing Node
+    # runtime fails cleanly without clobbering existing working configurations.
+    wiq_managed = "workiq" in rendered.sidecars and bool(rendered.sidecars["workiq"]["user_config"].get("manage_service"))
+    wiq_js_path: Path | None = None
+    wiq_native_bin: Path | None = None
+    resolved_nodes: dict[str, str] = {}
+    if wiq_managed:
+        wiq_spec = rendered.sidecars["workiq"]
+        wiq_ucfg = wiq_spec["user_config"]
+        wiq_js_path = Path(
+            str(wiq_ucfg.get("workiq_js") or (tools_dir / "workiq-mcp" / str(wiq_spec.get("entrypoint") or "node_modules/@microsoft/workiq/bin/workiq.js")))
+        )
+        explicit_bin = str(wiq_ucfg.get("workiq_bin") or "").strip()
+        wiq_native_bin = Path(explicit_bin).expanduser() if explicit_bin else _resolve_workiq_native_bin(wiq_js_path, platform)
+        if wiq_native_bin is None:
+            resolved_nodes["workiq"] = _resolve_sidecar_node_bin(
+                sid="workiq",
+                ucfg=wiq_ucfg,
+                local=local,
+                platform=platform,
+                notes=notes,
+                host_node_cache=host_node_cache,
+            )
+    for node_sid in ("ado", "azure_readonly"):
+        if node_sid in rendered.sidecars:
+            resolved_nodes[node_sid] = _resolve_sidecar_node_bin(
+                sid=node_sid,
+                ucfg=rendered.sidecars[node_sid]["user_config"],
+                local=local,
+                platform=platform,
+                notes=notes,
+                host_node_cache=host_node_cache,
+            )
+
+    if wiq_managed:
         spec = rendered.sidecars["workiq"]
         ucfg = spec["user_config"]
         tok_name, auth_name = _sidecar_secret_names("workiq")
@@ -1295,23 +1448,18 @@ def _build_sidecar_defs(
         if vigil_secrets.is_dir():
             auth_bytes = (secrets_dir / auth_name).read_bytes()
             _private_write_bytes(vigil_secrets / auth_name, auth_bytes, 0o600)
-        wiq_node = str(ucfg.get("node_bin") or node_bin)
-        wiq_js_path = Path(
-            str(ucfg.get("workiq_js") or (tools_dir / "workiq-mcp" / str(spec.get("entrypoint") or "node_modules/@microsoft/workiq/bin/workiq.js")))
-        )
-        explicit_bin = str(ucfg.get("workiq_bin") or "").strip()
-        native_bin = Path(explicit_bin).expanduser() if explicit_bin else _resolve_workiq_native_bin(wiq_js_path, platform)
-        if native_bin is not None:
-            wiq_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(str(native_bin), base_path, platform)}
+        if wiq_native_bin is not None:
+            wiq_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(str(wiq_native_bin), base_path, platform)}
             args = [
                 bridge_bin, "serve",
                 "--host", "127.0.0.1",
                 "--port", str(spec["port"]),
                 "--token-file", str(secrets_dir / tok_name),
-                "--command", str(native_bin),
+                "--command", str(wiq_native_bin),
                 "--arg", "mcp",
             ]
         else:
+            wiq_node = resolved_nodes["workiq"]
             wiq_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(wiq_node, base_path, platform)}
             args = [
                 bridge_bin, "serve",
@@ -1556,7 +1704,7 @@ def _build_sidecar_defs(
         spec = rendered.sidecars["ado"]
         ucfg = spec["user_config"]
         tok_name, _ = _sidecar_secret_names("ado")
-        ado_node = str(ucfg.get("node_bin") or node_bin)
+        ado_node = resolved_nodes["ado"]
         ado_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(ado_node, base_path, platform)}
         args = [
             bridge_bin, "serve",
@@ -1589,7 +1737,7 @@ def _build_sidecar_defs(
         spec = rendered.sidecars["azure_readonly"]
         ucfg = spec["user_config"]
         tok_name, _ = _sidecar_secret_names("azure_readonly")
-        az_node = str(ucfg.get("node_bin") or node_bin)
+        az_node = resolved_nodes["azure_readonly"]
         az_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(az_node, base_path, platform)}
         namespaces = list(ucfg.get("namespaces") or ["subscription", "group", "storage", "monitor", "resourcehealth"])
         args = [
@@ -1691,7 +1839,7 @@ def apply_instance(
     _reconcile_vigil_monitors(local, rendered, result)
     _reconcile_vigil_github(local, result)
 
-    changed_sidecars = _sync_sidecar_assets(local, rendered, result, run_npm=run_npm)
+    changed_sidecars = _sync_sidecar_assets(local, rendered, result, run_npm=run_npm, platform=plat)
 
     target_service_dir = service_dir or launch_agents_dir or default_service_dir(plat)
     cli_bin = agent_pack_bin or shutil.which("agent-pack") or str(Path(sys.executable).parent / "agent-pack")

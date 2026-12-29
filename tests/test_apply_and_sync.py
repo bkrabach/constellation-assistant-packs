@@ -715,6 +715,229 @@ class ApplyAndSyncTests(unittest.TestCase):
             self.assertEqual(len(put_bodies), 2)  # no new PUT!
             self.assertTrue(any("could not uniquely identify" in n for n in res_ambig.notes))
 
+    def test_apply_recovers_missing_global_and_per_sidecar_node_bin_without_bare_node(self) -> None:
+        from agent_pack.node_runtime import ResolvedNode
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home = root / "ai"
+            vigil_home = root / "vigil"
+            cfg_root = root / "cfg"
+            svc_dir = root / "services"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            (vigil_home / "secrets").mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+
+            trusted_node = Path("/opt/homebrew/opt/node@22/bin/node")
+            resolved = ResolvedNode(
+                path=trusted_node,
+                exec_path=trusted_node,
+                version=(22, 14, 0),
+                version_str="v22.14.0",
+            )
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = "/deleted/global/node20/bin/node"\n\n'
+                f'[integrations]\nworkiq = true\nado = true\nazure_readonly = true\n\n'
+                f'[integrations.workiq_config]\nmanage_service = true\nnode_bin = "/deleted/wiq/node"\n\n'
+                f'[integrations.ado_config]\norg = "myorg"\nnode_bin = "/deleted/ado/node"\n\n'
+                f'[integrations.azure_readonly_config]\nnode_bin = "/deleted/az/node"\n',
+                encoding="utf-8",
+            )
+
+            with mock.patch("agent_pack.apply.resolve_trusted_node", return_value=resolved) as m_resolve:
+                res = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+            # Host probe cached across all 3 sidecars in one apply run.
+            self.assertEqual(m_resolve.call_count, 1)
+            for label in (
+                "io.constellation.nova-workiq-mcp-bridge.plist",
+                "io.constellation.nova-ado-mcp-bridge.plist",
+                "io.constellation.nova-azure-mcp-bridge.plist",
+            ):
+                plist = plistlib.loads((svc_dir / label).read_bytes())
+                argv = plist["ProgramArguments"]
+                self.assertIn(str(trusted_node), argv)
+                self.assertNotIn("node", argv)
+                self.assertTrue(plist["EnvironmentVariables"]["PATH"].startswith(f"{trusted_node.parent}:"))
+
+            # Warning notes emitted for every missing per-integration override.
+            joined_notes = "\n".join(res.notes)
+            self.assertIn("[integrations.workiq_config].node_bin", joined_notes)
+            self.assertIn("[integrations.ado_config].node_bin", joined_notes)
+            self.assertIn("[integrations.azure_readonly_config].node_bin", joined_notes)
+
+            # Also verify missing global [tools].node_bin recovers cleanly when overrides are omitted.
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = "/deleted/global/node20/bin/node"\n\n'
+                f'[integrations]\nworkiq = false\nado = true\n\n'
+                f'[integrations.ado_config]\norg = "myorg"\n',
+                encoding="utf-8",
+            )
+            with mock.patch("agent_pack.apply.resolve_trusted_node", return_value=resolved):
+                res_global = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="linux",
+                )
+            unit_txt = (svc_dir / "agent-pack-nova-ado-mcp.service").read_text(encoding="utf-8")
+            self.assertIn(str(trusted_node), unit_txt)
+            self.assertNotIn("/deleted/global/node20/bin/node", unit_txt)
+            self.assertTrue(any("[tools].node_bin" in n for n in res_global.notes))
+
+    def test_apply_refuses_without_clobbering_services_when_no_trusted_node_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home = root / "ai"
+            vigil_home = root / "vigil"
+            cfg_root = root / "cfg"
+            svc_dir = root / "services"
+            svc_dir.mkdir(parents=True)
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+
+            # Pre-seed an existing working plist that must NOT be overwritten on failure.
+            existing_ado = svc_dir / "io.constellation.nova-ado-mcp-bridge.plist"
+            sentinel_bytes = b"<plist><dict><key>KeepMe</key><true/></dict></plist>"
+            existing_ado.write_bytes(sentinel_bytes)
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = "/deleted/by-compliance/node"\n\n'
+                f'[integrations]\nworkiq = false\nado = true\n\n'
+                f'[integrations.ado_config]\norg = "myorg"\n',
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch("agent_pack.apply.resolve_trusted_node", return_value=None),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+            self.assertIn("Node.js >= 22", str(ctx.exception))
+            self.assertIn("agent-pack apply --instance nova", str(ctx.exception))
+            # Existing working service file was preserved intact and sync plist was not written.
+            self.assertEqual(existing_ado.read_bytes(), sentinel_bytes)
+            self.assertFalse((svc_dir / "io.constellation.agent-pack-sync.nova.plist").exists())
+
+    def test_sync_sidecar_assets_prefers_npm_alongside_resolved_node_bin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home = root / "ai"
+            vigil_home = root / "vigil"
+            cfg_root = root / "cfg"
+            svc_dir = root / "services"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+
+            node_dir = root / "node22" / "bin"
+            node_dir.mkdir(parents=True)
+            node_exe = node_dir / "node"
+            npm_exe = node_dir / "npm"
+            node_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            npm_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            node_exe.chmod(0o755)
+            npm_exe.chmod(0o755)
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = {json.dumps(str(node_exe))}\n\n'
+                f'[integrations]\nworkiq = false\nado = true\n\n'
+                f'[integrations.ado_config]\norg = "myorg"\n',
+                encoding="utf-8",
+            )
+
+            npm_calls: list[tuple[list[str], dict[str, str]]] = []
+
+            def _fake_npm_run(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                npm_calls.append((list(argv), dict(kw.get("env") or {})))  # type: ignore[arg-type]
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with mock.patch("agent_pack.apply.subprocess.run", side_effect=_fake_npm_run), \
+                 mock.patch("agent_pack.node_runtime.shutil.which", return_value="/unrelated/path/npm"):
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=True,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+
+            self.assertEqual(len(npm_calls), 1)
+            argv, env = npm_calls[0]
+            self.assertEqual(argv[0], str(npm_exe))
+            self.assertTrue(env["PATH"].startswith(f"{node_dir}:"))
+
 
 if __name__ == "__main__":
     unittest.main()

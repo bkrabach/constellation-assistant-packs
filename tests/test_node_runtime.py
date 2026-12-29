@@ -1,0 +1,393 @@
+"""Hermetic unit tests for stdlib-only trusted Node.js runtime resolution."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import unittest
+
+from agent_pack.node_runtime import (
+    MIN_NODE_MAJOR,
+    NODE_PROBE_EXPR,
+    NODE_PROBE_TIMEOUT_SECONDS,
+    WINDOWS_CREATE_NO_WINDOW,
+    is_trusted_node_path,
+    is_valid_configured_node_bin,
+    parse_node_version,
+    probe_node_candidate,
+    resolve_npm_for_node,
+    resolve_trusted_node,
+)
+
+
+def _fake_stat(mode: int, uid: int = 0, gid: int = 0) -> os.stat_result:
+    return os.stat_result((mode, 1, 1, 1, uid, gid, 1024, 0, 0, 0))
+
+
+class NodeRuntimeTests(unittest.TestCase):
+    def test_parse_node_version_is_strict(self) -> None:
+        self.assertEqual(parse_node_version("v22.0.0"), (22, 0, 0))
+        self.assertEqual(parse_node_version("v22.14.3"), (22, 14, 3))
+        self.assertEqual(parse_node_version("v24.1.0"), (24, 1, 0))
+        for bad in (
+            "",
+            "22.14.0",
+            "v22.0",
+            "v22.0.0.1",
+            "v22.0.0-nightly",
+            "v22.0.0-rc.1",
+            "v22.0.0+build1",
+            "v22.0.0\n",
+            " v22.0.0",
+            "node v22.0.0",
+        ):
+            self.assertIsNone(parse_node_version(bad), f"expected rejection for {bad!r}")
+
+    def test_posix_trust_predicate_enforces_ownership_permissions_temp_cwd_and_roots(self) -> None:
+        self_uid = 501
+        admin_gid = 80
+        other_gid = 20
+        trusted_root = Path("/opt/pkg")
+        good_bin = trusted_root / "bin" / "node"
+
+        def _make_stat(overrides: dict[Path, os.stat_result]):
+            def _stat(p: Path) -> os.stat_result:
+                if p in overrides:
+                    return overrides[p]
+                if p == good_bin:
+                    return _fake_stat(stat.S_IFREG | 0o755, uid=self_uid, gid=other_gid)
+                return _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0)
+
+            return _stat
+
+        common = dict(
+            platform="macos",
+            home=Path("/home/dev"),
+            cwd=Path("/workspace/project"),
+            temp_dirs=[Path("/tmp"), Path("/var/tmp")],
+            trusted_roots=[trusted_root],
+            access_fn=lambda _p, _m: True,
+            getuid_fn=lambda: self_uid,
+            trusted_group_gids={0, admin_gid},
+            resolve_fn=lambda p: p,
+        )
+
+        # 1. Valid self-owned binary under root-owned 0755 ancestors -> trusted.
+        self.assertEqual(
+            is_trusted_node_path(good_bin, stat_fn=_make_stat({}), **common),
+            good_bin,
+        )
+
+        # 2. Group-writable ancestor owned by root with trusted admin group (0775) -> trusted.
+        self.assertEqual(
+            is_trusted_node_path(
+                good_bin,
+                stat_fn=_make_stat({trusted_root: _fake_stat(stat.S_IFDIR | 0o775, uid=0, gid=admin_gid)}),
+                **common,
+            ),
+            good_bin,
+        )
+
+        # 3. Group-writable ancestor with untrusted group -> rejected.
+        self.assertIsNone(
+            is_trusted_node_path(
+                good_bin,
+                stat_fn=_make_stat({trusted_root: _fake_stat(stat.S_IFDIR | 0o775, uid=0, gid=other_gid)}),
+                **common,
+            )
+        )
+
+        # 4. World-writable ancestor -> rejected.
+        self.assertIsNone(
+            is_trusted_node_path(
+                good_bin,
+                stat_fn=_make_stat({trusted_root / "bin": _fake_stat(stat.S_IFDIR | 0o777, uid=self_uid, gid=0)}),
+                **common,
+            )
+        )
+
+        # 5. Binary owned by another user -> rejected.
+        self.assertIsNone(
+            is_trusted_node_path(
+                good_bin,
+                stat_fn=_make_stat({good_bin: _fake_stat(stat.S_IFREG | 0o755, uid=9999, gid=0)}),
+                **common,
+            )
+        )
+
+        # 6. Ancestor owned by another user -> rejected.
+        self.assertIsNone(
+            is_trusted_node_path(
+                good_bin,
+                stat_fn=_make_stat({trusted_root: _fake_stat(stat.S_IFDIR | 0o755, uid=9999, gid=0)}),
+                **common,
+            )
+        )
+
+        # 7. Non-executable file or directory -> rejected.
+        self.assertIsNone(
+            is_trusted_node_path(
+                good_bin,
+                stat_fn=_make_stat({good_bin: _fake_stat(stat.S_IFREG | 0o644, uid=self_uid, gid=0)}),
+                **common,
+            )
+        )
+        self.assertIsNone(
+            is_trusted_node_path(
+                good_bin,
+                stat_fn=_make_stat({good_bin: _fake_stat(stat.S_IFDIR | 0o755, uid=self_uid, gid=0)}),
+                **common,
+            )
+        )
+
+        # 8. Bare/relative names, temp dirs, CWD, and outside trusted roots -> rejected.
+        self.assertIsNone(is_trusted_node_path(Path("node"), stat_fn=_make_stat({}), **common))
+        self.assertIsNone(is_trusted_node_path(Path("./node"), stat_fn=_make_stat({}), **common))
+        self.assertIsNone(is_trusted_node_path(Path("/tmp/node"), stat_fn=_make_stat({Path("/tmp/node"): _fake_stat(stat.S_IFREG | 0o755)}), **common))
+        self.assertIsNone(is_trusted_node_path(Path("/workspace/project/node"), stat_fn=_make_stat({Path("/workspace/project/node"): _fake_stat(stat.S_IFREG | 0o755)}), **common))
+        self.assertIsNone(is_trusted_node_path(Path("/untrusted/bin/node"), stat_fn=_make_stat({Path("/untrusted/bin/node"): _fake_stat(stat.S_IFREG | 0o755)}), **common))
+
+        # 9. Symlink in temp dir pointing to trusted binary -> rejected.
+        self.assertIsNone(
+            is_trusted_node_path(
+                Path("/tmp/sneaky-node"),
+                stat_fn=_make_stat({}),
+                **{**common, "resolve_fn": lambda _p: good_bin},
+            )
+        )
+
+        # 10. Symlink in world-writable dir pointing to trusted binary -> rejected.
+        bad_link_dir = Path("/var/badlink")
+        self.assertIsNone(
+            is_trusted_node_path(
+                bad_link_dir / "node",
+                stat_fn=_make_stat({bad_link_dir: _fake_stat(stat.S_IFDIR | 0o777, uid=0, gid=0)}),
+                **{**common, "resolve_fn": lambda _p: good_bin},
+            )
+        )
+
+        # 11. Running from / or $HOME still allows trusted installations, while rejecting ~/node directly.
+        self.assertEqual(
+            is_trusted_node_path(good_bin, stat_fn=_make_stat({}), **{**common, "cwd": Path("/")}),
+            good_bin,
+        )
+        nvm_bin = Path("/home/dev/.nvm/versions/node/v22.14.0/bin/node")
+        self.assertEqual(
+            is_trusted_node_path(
+                nvm_bin,
+                stat_fn=_make_stat({nvm_bin: _fake_stat(stat.S_IFREG | 0o755, uid=self_uid, gid=0)}),
+                **{**common, "cwd": Path("/home/dev"), "trusted_roots": [Path("/home/dev/.nvm")]},
+            ),
+            nvm_bin,
+        )
+        self.assertIsNone(
+            is_trusted_node_path(
+                Path("/home/dev/node"),
+                stat_fn=_make_stat({Path("/home/dev/node"): _fake_stat(stat.S_IFREG | 0o755, uid=self_uid, gid=0)}),
+                **{**common, "cwd": Path("/home/dev"), "trusted_roots": [Path("/home/dev")]},
+            )
+        )
+
+    def test_windows_trust_predicate_and_probe_creationflags(self) -> None:
+        win_env = {
+            "ProgramFiles": r"C:\Program Files",
+            "UserProfile": r"C:\Profiles\dev",
+            "TEMP": r"C:\Profiles\dev\AppData\Local\Temp",
+            "SYSTEMROOT": r"C:\Windows",
+            "COMSPEC": r"C:\Windows\System32\cmd.exe",
+        }
+        pf_node = Path(r"C:\Program Files\nodejs\node.exe")
+        profile_node = Path(r"C:\Profiles\dev\AppData\Local\Programs\nodejs\node.exe")
+        temp_in_profile = Path(r"C:\Profiles\dev\AppData\Local\Temp\node.exe")
+        arbitrary_node = Path(r"D:\Untrusted\node.exe")
+        non_exe = Path(r"C:\Program Files\nodejs\node.cmd")
+
+        def _stat_reg(_p: Path) -> os.stat_result:
+            return _fake_stat(stat.S_IFREG | 0o755)
+
+        common = dict(
+            platform="windows",
+            home=Path(r"C:\Profiles\dev"),
+            env=win_env,
+            cwd=Path(r"C:\Work\repo"),
+            temp_dirs=[Path(r"C:\Profiles\dev\AppData\Local\Temp")],
+            stat_fn=_stat_reg,
+            resolve_fn=lambda p: p,
+        )
+
+        self.assertEqual(is_trusted_node_path(pf_node, **common), pf_node)
+        self.assertEqual(is_trusted_node_path(profile_node, **common), profile_node)
+        self.assertIsNone(is_trusted_node_path(temp_in_profile, **common))
+        self.assertIsNone(is_trusted_node_path(arbitrary_node, **common))
+        self.assertIsNone(is_trusted_node_path(non_exe, **common))
+        self.assertIsNone(is_trusted_node_path(Path("node.exe"), **common))
+
+        calls: list[tuple[list[str], dict[str, object]]] = []
+
+        def _fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append((argv, dict(kwargs)))
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"v": "v22.15.0", "e": str(pf_node)}), stderr=""
+            )
+
+        res = probe_node_candidate(pf_node, run_fn=_fake_run, **common)
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res.version, (22, 15, 0))
+        self.assertEqual(res.path, pf_node)
+        self.assertEqual(len(calls), 1)
+        argv, kw = calls[0]
+        self.assertEqual(argv, [str(pf_node), "-p", NODE_PROBE_EXPR])
+        self.assertEqual(kw["timeout"], NODE_PROBE_TIMEOUT_SECONDS)
+        self.assertEqual(kw["creationflags"], WINDOWS_CREATE_NO_WINDOW)
+        self.assertEqual(kw["cwd"], r"C:\Program Files\nodejs")
+        self.assertEqual(kw["env"]["PATH"], "")
+        self.assertNotIn("NODE_OPTIONS", kw["env"])
+
+    def test_resolve_trusted_node_selects_highest_compliant_and_revalidates_exec_path(self) -> None:
+        self_uid = 501
+        root = Path("/opt/homebrew")
+        link_v22 = root / "bin" / "node"
+        cellar_v22 = root / "Cellar" / "node@22" / "22.14.0" / "bin" / "node"
+        v20 = root / "opt" / "node@20" / "bin" / "node"
+        v24 = root / "opt" / "node@24" / "bin" / "node"
+        prerelease = root / "opt" / "node@25" / "bin" / "node"
+        trampoline = root / "opt" / "trampoline" / "bin" / "node"
+        untrusted = Path("/tmp/attacker/node")
+
+        resolve_map = {link_v22: cellar_v22}
+        versions = {
+            cellar_v22: ("v22.14.0", str(cellar_v22)),
+            v20: ("v20.19.0", str(v20)),
+            v24: ("v24.2.1", str(v24)),
+            prerelease: ("v25.0.0-nightly", str(prerelease)),
+            trampoline: ("v26.0.0", "/tmp/evil/node"),
+        }
+        all_files = {cellar_v22, v20, v24, prerelease, trampoline, untrusted}
+
+        def _stat(p: Path) -> os.stat_result:
+            if p in all_files:
+                return _fake_stat(stat.S_IFREG | 0o755, uid=self_uid, gid=0)
+            return _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0)
+
+        probed_bins: list[str] = []
+
+        def _fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            probed_bins.append(argv[0])
+            self.assertEqual(argv[1:], ["-p", NODE_PROBE_EXPR])
+            self.assertEqual(kwargs["timeout"], 5.0)
+            self.assertEqual(kwargs["env"], {"HOME": "/home/dev", "PATH": "/usr/bin:/bin"})
+            ver, exec_p = versions[Path(argv[0])]
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"v": ver, "e": exec_p}), stderr="")
+
+        common = dict(
+            platform="macos",
+            home=Path("/home/dev"),
+            cwd=Path("/workspace/app"),
+            temp_dirs=[Path("/tmp")],
+            trusted_roots=[root],
+            stat_fn=_stat,
+            access_fn=lambda _p, _m: True,
+            getuid_fn=lambda: self_uid,
+            trusted_group_gids={0},
+            resolve_fn=lambda p: resolve_map.get(p, p),
+            run_fn=_fake_run,
+        )
+
+        # Untrusted candidate must NEVER be executed; trampoline execPath in /tmp rejected;
+        # v20 (< 22) and prerelease rejected; v24 beats v22; symlink deduplicated against cellar_v22.
+        best = resolve_trusted_node(
+            candidates=[untrusted, v20, link_v22, cellar_v22, prerelease, trampoline, v24],
+            min_major=MIN_NODE_MAJOR,
+            **common,
+        )
+        self.assertIsNotNone(best)
+        assert best is not None
+        self.assertEqual(best.path, v24)
+        self.assertEqual(best.version, (24, 2, 1))
+        self.assertNotIn(str(untrusted), probed_bins)
+        self.assertEqual(probed_bins.count(str(cellar_v22)), 1)
+
+        # When only link_v22 + cellar_v22 exist, stable symlink path is preserved.
+        only_v22 = resolve_trusted_node(candidates=[link_v22, cellar_v22], **common)
+        self.assertIsNotNone(only_v22)
+        assert only_v22 is not None
+        self.assertEqual(only_v22.path, link_v22)
+        self.assertEqual(only_v22.exec_path, cellar_v22)
+
+    def test_probe_handles_timeout_bad_json_and_nonzero_exit(self) -> None:
+        self_uid = 501
+        root = Path("/opt/pkg")
+        node_bin = root / "bin" / "node"
+
+        def _stat(p: Path) -> os.stat_result:
+            if p == node_bin:
+                return _fake_stat(stat.S_IFREG | 0o755, uid=self_uid, gid=0)
+            return _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0)
+
+        common = dict(
+            platform="linux",
+            home=Path("/home/dev"),
+            cwd=Path("/workspace"),
+            temp_dirs=[Path("/tmp")],
+            trusted_roots=[root],
+            stat_fn=_stat,
+            access_fn=lambda _p, _m: True,
+            getuid_fn=lambda: self_uid,
+            trusted_group_gids={0},
+            resolve_fn=lambda p: p,
+        )
+
+        self.assertIsNone(
+            probe_node_candidate(
+                node_bin,
+                run_fn=lambda argv, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 5)),
+                **common,
+            )
+        )
+        self.assertIsNone(
+            probe_node_candidate(
+                node_bin,
+                run_fn=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, stdout="", stderr="err"),
+                **common,
+            )
+        )
+        self.assertIsNone(
+            probe_node_candidate(
+                node_bin,
+                run_fn=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout="not-json", stderr=""),
+                **common,
+            )
+        )
+
+    def test_resolve_npm_for_node_and_configured_node_bin_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "node22" / "bin"
+            bin_dir.mkdir(parents=True)
+            node_bin = bin_dir / "node"
+            npm_bin = bin_dir / "npm"
+            node_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            npm_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            node_bin.chmod(0o755)
+            npm_bin.chmod(0o755)
+
+            self.assertTrue(is_valid_configured_node_bin(str(node_bin), platform="macos"))
+            self.assertFalse(is_valid_configured_node_bin("node", platform="macos"))
+            self.assertFalse(is_valid_configured_node_bin(str(root / "missing" / "node"), platform="macos"))
+
+            # Sibling npm preferred over PATH npm.
+            found = resolve_npm_for_node(node_bin, platform="macos", which_fn=lambda _: "/other/path/npm")
+            self.assertEqual(found, str(npm_bin))
+
+            # Remove sibling npm -> falls back to PATH npm.
+            npm_bin.unlink()
+            fallback = resolve_npm_for_node(node_bin, platform="macos", which_fn=lambda _: "/other/path/npm")
+            self.assertEqual(fallback, "/other/path/npm")
+
+
+if __name__ == "__main__":
+    unittest.main()
