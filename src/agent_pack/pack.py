@@ -11,7 +11,8 @@ from typing import Any
 from .platform import default_config_root
 
 DEFAULT_CONFIG_ROOT = default_config_root()
-DEFAULT_SYNC_INTERVAL_S = 1800  # 30 minutes
+DEFAULT_SYNC_INTERVAL_S = 300  # 5 minutes
+DEFAULT_UPGRADE_CHECK_INTERVAL_S = 600  # 10 minutes
 _VAR_RE = re.compile(r"\$\{([a-zA-Z0-9_]+)\}")
 
 
@@ -39,6 +40,8 @@ class LocalConfig:
     owner_email: str
     timezone: str
     sync_interval_seconds: int = DEFAULT_SYNC_INTERVAL_S
+    auto_upgrade: bool = True
+    upgrade_check_interval_seconds: int = DEFAULT_UPGRADE_CHECK_INTERVAL_S
     node_bin: str = ""
     integrations: dict[str, Any] = field(default_factory=dict)
     policy: dict[str, Any] = field(default_factory=dict)
@@ -272,6 +275,10 @@ def load_local_config(path: Path) -> LocalConfig:
         owner_email=str(owner.get("email") or ""),
         timezone=str(owner.get("timezone") or "America/Los_Angeles"),
         sync_interval_seconds=int(sync.get("interval_seconds") or DEFAULT_SYNC_INTERVAL_S),
+        auto_upgrade=bool(sync.get("auto_upgrade", True)),
+        upgrade_check_interval_seconds=int(
+            sync.get("upgrade_check_interval_seconds") or DEFAULT_UPGRADE_CHECK_INTERVAL_S
+        ),
         node_bin=str(_expand(node_bin)) if node_bin else "",
         integrations=integrations,
         policy=policy,

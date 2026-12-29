@@ -313,9 +313,19 @@ def apply(slug: str, config_root: Path, no_services: bool) -> None:
 @click.option("--config-root", type=click.Path(path_type=Path), default=DEFAULT_CONFIG_ROOT, show_default=True)
 @click.option("--force", is_flag=True, help="Apply even if git commit SHA is unchanged.")
 @click.option("--no-services", "--no-launchd", "no_services", is_flag=True, help="Write files/units without reloading OS services.")
-def sync(slug: str, config_root: Path, force: bool, no_services: bool) -> None:
-    """Pull latest pack commits (`git pull --ff-only`) and apply if changed."""
-    res = sync_instance(slug, force=force, config_root=config_root, manage_launchd=not no_services)
+@click.option("--no-upgrade", is_flag=True, help="Skip automatic idle-safe component upgrades during this sync.")
+@click.option("--upgrade-now", is_flag=True, help="Force an immediate upstream version check and idle-safe upgrade.")
+def sync(slug: str, config_root: Path, force: bool, no_services: bool, no_upgrade: bool, upgrade_now: bool) -> None:
+    """Pull latest pack commits (`git pull --ff-only`), apply if changed, and auto-upgrade components when idle."""
+    auto_up = False if no_upgrade else (True if upgrade_now else None)
+    res = sync_instance(
+        slug,
+        force=force,
+        config_root=config_root,
+        manage_launchd=not no_services,
+        auto_upgrade=auto_up,
+        force_upgrade_check=upgrade_now,
+    )
     click.echo(f"[{res.status}] {res.slug}: {res.message}")
     if res.applied:
         for f in res.applied.changed_files:
@@ -324,13 +334,15 @@ def sync(slug: str, config_root: Path, force: bool, no_services: bool) -> None:
             click.echo(f"  reloaded: {svc}")
         for note in res.applied.notes:
             click.echo(f"  note: {note}")
+    if res.upgrade and res.upgrade.status != "skipped":
+        click.echo(f"  upgrade [{res.upgrade.status}]: {res.upgrade.detail}")
 
 
 @main.command()
 @click.option("--instance", "slug", required=True, help="Instance slug under agent-pack config dir.")
 @click.option("--config-root", type=click.Path(path_type=Path), default=DEFAULT_CONFIG_ROOT, show_default=True)
 def status(slug: str, config_root: Path) -> None:
-    """Show installed pack state and 30-minute auto-sync configuration."""
+    """Show installed pack state, auto-sync cadence, and auto-upgrade status."""
     cfg_dir = config_dir_for(slug, config_root)
     local = load_local_config(cfg_dir / "local.toml")
     state_path = cfg_dir / "state.json"
@@ -342,7 +354,11 @@ def status(slug: str, config_root: Path) -> None:
     click.echo(f"Repo:         {local.repo_path}")
     click.echo(f"Synced SHA:   {state.get('synced_sha', 'not synced yet')}")
     click.echo(f"Synced At:    {state.get('synced_at', '-')}")
-    click.echo(f"Auto-sync:    every {local.sync_interval_seconds // 60} min")
+    click.echo(f"Auto-sync:    every {max(1, local.sync_interval_seconds // 60)} min")
+    up_state = f"enabled (check every {max(1, local.upgrade_check_interval_seconds // 60)} min, when idle / auto-heal)" if local.auto_upgrade else "disabled"
+    click.echo(f"Auto-upgrade: {up_state}")
+    if state.get("pending_upgrade"):
+        click.echo(f"Pending upg:  {state.get('pending_upgrade_components') or 'yes'} ({state.get('pending_upgrade_reason') or 'waiting for idle'})")
 
 
 @main.command()

@@ -1,4 +1,4 @@
-"""Automatic git-based sync: `git pull --ff-only` + apply only when HEAD changes."""
+"""Automatic git-based sync + idle-safe automated component upgrades."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,9 +6,11 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
+from typing import Any, Callable
 
 from .apply import ApplyResult, apply_instance
-from .pack import config_dir_for, load_local_config
+from .auto_upgrade import AutoUpgradeResult, IdleCheckResult, run_auto_upgrade
+from .pack import LocalConfig, config_dir_for, load_local_config
 
 
 @dataclass
@@ -19,10 +21,16 @@ class SyncResult:
     current_sha: str | None
     applied: ApplyResult | None = None
     message: str = ""
+    upgrade: AutoUpgradeResult | None = None
 
 
 def _git_head(repo: Path) -> str:
     return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+
+def _save_state(state_path: Path, state: dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
 def sync_instance(
@@ -34,12 +42,35 @@ def sync_instance(
     manage_launchd: bool = True,
     run_npm: bool = True,
     agent_pack_bin: str | None = None,
+    auto_upgrade: bool | None = None,
+    force_upgrade_check: bool = False,
+    fetcher: Callable[[str, float], str] | None = None,
+    bytes_fetcher: Callable[[str, float], bytes] | None = None,
+    idle_checker: Callable[[LocalConfig], IdleCheckResult] | None = None,
 ) -> SyncResult:
     cfg_dir = config_dir_for(slug, config_root)
     local = load_local_config(cfg_dir / "local.toml")
     state_path = cfg_dir / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     last_sha = state.get("synced_sha")
+
+    do_auto_upgrade = (local.auto_upgrade and manage_launchd) if auto_upgrade is None else bool(auto_upgrade)
+
+    def _maybe_upgrade() -> AutoUpgradeResult | None:
+        if not do_auto_upgrade:
+            return None
+        cur_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else dict(state)
+        up = run_auto_upgrade(
+            local,
+            cur_state,
+            config_root=config_root,
+            force_check=force_upgrade_check,
+            fetcher=fetcher,
+            bytes_fetcher=bytes_fetcher,
+            idle_checker=idle_checker,
+        )
+        _save_state(state_path, cur_state)
+        return up
 
     pull = subprocess.run(
         ["git", "-C", str(local.repo_path), "pull", "--ff-only", "--quiet"],
@@ -54,6 +85,7 @@ def sync_instance(
             previous_sha=last_sha,
             current_sha=last_sha,
             message=pull.stderr.strip() or "git pull failed (offline or diverged)",
+            upgrade=_maybe_upgrade(),
         )
 
     head = _git_head(local.repo_path)
@@ -64,6 +96,7 @@ def sync_instance(
             previous_sha=last_sha,
             current_sha=head,
             message="Already at latest commit",
+            upgrade=_maybe_upgrade(),
         )
 
     applied = apply_instance(
@@ -82,12 +115,13 @@ def sync_instance(
             current_sha=last_sha,
             applied=applied,
             message=f"Deferred {head[:8]} (incomplete apply; will retry on next sync)",
+            upgrade=_maybe_upgrade(),
         )
 
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     state["synced_sha"] = head
     state["synced_at"] = datetime.now(timezone.utc).isoformat()
-    state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    _save_state(state_path, state)
 
     return SyncResult(
         slug=slug,
@@ -96,4 +130,5 @@ def sync_instance(
         current_sha=head,
         applied=applied,
         message=f"Updated {last_sha[:8] if last_sha else 'none'} -> {head[:8]}",
+        upgrade=_maybe_upgrade(),
     )
