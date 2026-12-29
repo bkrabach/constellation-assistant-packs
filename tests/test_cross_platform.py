@@ -120,6 +120,11 @@ class CrossPlatformTests(unittest.TestCase):
             vigil_home.mkdir(parents=True)
             (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
 
+            custom_node = root / "custom-nvm" / "v22" / "bin" / "node"
+            custom_node.parent.mkdir(parents=True)
+            custom_node.write_text("#!/bin/sh\necho v26.15.1\n", encoding="utf-8")
+            custom_node.chmod(0o755)
+
             inst_cfg = cfg_root / "helper"
             inst_cfg.mkdir(parents=True)
             (inst_cfg / "local.toml").write_text(
@@ -129,7 +134,7 @@ class CrossPlatformTests(unittest.TestCase):
                 f'agent_instance_home = "{ai_home}"\n'
                 f'vigil_home = "{vigil_home}"\n\n'
                 f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
-                f'[tools]\nnode_bin = "/custom/nvm/v22/bin/node"\n\n'
+                f'[tools]\nnode_bin = "{custom_node}"\n\n'
                 f'[integrations]\nworkiq = false\nreach_browser = true\nteam_pulse = true\nado = true\n\n'
                 f'[integrations.ado_config]\nconnection_name = "ado-custom"\norg = "myorg"\n',
                 encoding="utf-8",
@@ -159,8 +164,8 @@ class CrossPlatformTests(unittest.TestCase):
 
             # 2. Pinned node_bin used + its parent dir prepended to PATH in ADO plist.
             ado_plist = plistlib.loads((svc_dir / "io.constellation.helper-ado-mcp-bridge.plist").read_bytes())
-            self.assertIn("/custom/nvm/v22/bin/node", ado_plist["ProgramArguments"])
-            self.assertTrue(ado_plist["EnvironmentVariables"]["PATH"].startswith("/custom/nvm/v22/bin:"))
+            self.assertIn(str(custom_node), ado_plist["ProgramArguments"])
+            self.assertTrue(ado_plist["EnvironmentVariables"]["PATH"].startswith(f"{custom_node.parent}:"))
 
             # 3. Missing team_pulse_config emits clear warning note.
             self.assertTrue(any("team_pulse_config" in n for n in res.notes))
