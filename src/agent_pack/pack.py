@@ -11,8 +11,8 @@ from typing import Any
 from .platform import default_config_root
 
 DEFAULT_CONFIG_ROOT = default_config_root()
-DEFAULT_SYNC_INTERVAL_S = 300  # 5 minutes
-DEFAULT_UPGRADE_CHECK_INTERVAL_S = 600  # 10 minutes
+DEFAULT_SYNC_INTERVAL_S = 1800  # 30 minutes
+DEFAULT_UPGRADE_CHECK_INTERVAL_S = 1800  # 30 minutes (aligned with sync & host updater)
 _VAR_RE = re.compile(r"\$\{([a-zA-Z0-9_]+)\}")
 
 

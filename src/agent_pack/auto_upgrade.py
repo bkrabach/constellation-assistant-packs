@@ -205,22 +205,6 @@ def _wait_for_vigil_ready(local: LocalConfig, plat: str, timeout_s: float = 12.0
         time.sleep(0.5)
 
 
-def _trigger_instance_updates_check(local: LocalConfig, plat: str) -> None:
-    """Nudge AgentInstance's own host updater (`when_idle`) so it checks on the faster sync cadence."""
-    inst_exe = _instance_bin(local.agent_instance_home, plat)
-    if not inst_exe.is_file():
-        return
-    try:
-        subprocess.run(
-            [str(inst_exe), "--home", str(local.agent_instance_home), "updates", "check"],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-        )
-    except Exception:
-        pass
-
-
 def _upgrade_teams_workiq_adapter(plat: str, timeout_s: float) -> tuple[bool, str]:
     py_bin, _state_dir = _discover_teams_workiq_python(plat)
     if py_bin is None or not py_bin.is_file():
@@ -394,7 +378,6 @@ def run_auto_upgrade(
         bytes_fetch = bytes_fetcher or _http_get_bytes
         plat = detect_platform()
 
-        _trigger_instance_updates_check(local, plat)
         state["last_upgrade_check_at"] = datetime.now(timezone.utc).isoformat()
 
         outdated_core, teams_outdated, ap_non_editable_outdated = _collect_outdated(

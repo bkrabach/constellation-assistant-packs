@@ -125,7 +125,6 @@ class AutoUpgradeTests(unittest.TestCase):
             with patch("agent_pack.auto_upgrade.check_component_versions", return_value=outdated_cv), \
                  patch("agent_pack.auto_upgrade.check_teams_workiq_adapter", return_value=None), \
                  patch("agent_pack.auto_upgrade.check_agent_pack_install", return_value={"name": "version:agent-pack", "ok": True, "detail": "ok"}), \
-                 patch("agent_pack.auto_upgrade._trigger_instance_updates_check"), \
                  patch("agent_pack.auto_upgrade._wait_for_workiq_health"), \
                  patch("agent_pack.auto_upgrade.upgrade_instance", side_effect=fake_upgrade):
                 # 1. Busy -> deferred without calling upgrade_instance.
@@ -161,7 +160,6 @@ class AutoUpgradeTests(unittest.TestCase):
             with patch("agent_pack.auto_upgrade.check_component_versions", return_value=outdated_cv), \
                  patch("agent_pack.auto_upgrade.check_teams_workiq_adapter", return_value=None), \
                  patch("agent_pack.auto_upgrade.check_agent_pack_install", return_value={"name": "version:agent-pack", "ok": True, "detail": "ok"}), \
-                 patch("agent_pack.auto_upgrade._trigger_instance_updates_check"), \
                  patch("agent_pack.auto_upgrade._wait_for_vigil_ready"), \
                  patch(
                      "agent_pack.auto_upgrade.upgrade_instance",

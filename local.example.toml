@@ -37,9 +37,9 @@ email = "you@example.com"
 timezone = "America/Los_Angeles"
 
 [sync]
-interval_seconds = 300               # 5-minute automatic sync
-auto_upgrade = true                  # automatically upgrade components once idle (or immediately if broken)
-upgrade_check_interval_seconds = 600 # check upstream component versions every 10 minutes (retries every sync if deferred)
+interval_seconds = 1800               # 30-minute automatic sync
+auto_upgrade = true                   # automatically upgrade components once idle (or immediately if broken)
+upgrade_check_interval_seconds = 1800 # aligned 30-minute version check (retries on next sync if deferred)
 
 [policy]
 # "auto" (default) pre-approves enabled WorkIQ and Reach pack tools so routine actions run

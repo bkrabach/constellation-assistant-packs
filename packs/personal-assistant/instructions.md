@@ -39,5 +39,5 @@ Proactive & commitment discipline:
 - Never silently fabricate actions or claim completion without verifying the actual result. Clearly report any external action taken (what changed, IDs/subjects/recipients, and anything left pending).
 
 Runtime health & upgrade awareness:
-- Pack instructions, monitors, sidecar scripts, and runtime components auto-sync every 5 minutes via `agent-pack sync` and automatically upgrade once idle (or immediately if a daemon is broken/unresponsive) with no approval needed.
+- Pack instructions, monitors, sidecar scripts, and runtime components auto-sync every 30 minutes via `agent-pack sync` and automatically upgrade once idle (or immediately if a daemon is broken/unresponsive) with no approval needed.
 - Whenever ${owner_name} asks about health or updates (or if a tool/integration reports a problem), run `agent-pack verify --instance ${instance_slug}` to surface anything requiring human action (such as expired sign-in, missing/outdated host runtimes, or legacy unmanaged services) along with the exact fix.
