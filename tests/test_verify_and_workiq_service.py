@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -727,6 +728,8 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
 
             inst_cfg = cfg_root / "nova"
             inst_cfg.mkdir(parents=True)
+            # 1. ado uses dead per-sidecar override, azure_readonly inherits dead [tools].node_bin:
+            #    verify emits ONE unified `node_runtime` check (no duplicate `node_bin` check).
             (inst_cfg / "local.toml").write_text(
                 f'pack = "packs/microsoft"\n'
                 f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
@@ -736,8 +739,7 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                 f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
                 f'[tools]\nnode_bin = "/deleted/global/node"\n\n'
                 f'[integrations]\nworkiq = false\nado = true\nazure_readonly = true\n\n'
-                f'[integrations.ado_config]\norg = "myorg"\nnode_bin = "/deleted/ado/node"\n\n'
-                f'[integrations.azure_readonly_config]\nnode_bin = "/deleted/az/node"\n',
+                f'[integrations.ado_config]\norg = "myorg"\nnode_bin = "/deleted/ado/node"\n',
                 encoding="utf-8",
             )
 
@@ -748,22 +750,54 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                 check_mcp=False,
                 check_versions=False,
                 timeout_s=1.0,
+                platform_override="linux",
             )
+            names = [c.name for c in report.checks]
+            self.assertNotIn("node_bin", names)
+            self.assertEqual(names.count("node_runtime"), 1)
             by_name = {c.name: c for c in report.checks}
-            self.assertIn("node_bin", by_name)
-            nb = by_name["node_bin"]
-            self.assertFalse(nb.ok)
-            self.assertIn("[tools].node_bin=/deleted/global/node", nb.detail)
-            self.assertIn("[integrations.ado_config].node_bin=/deleted/ado/node", nb.detail)
-            self.assertIn("[integrations.azure_readonly_config].node_bin=/deleted/az/node", nb.detail)
-            self.assertIn("Node.js 22+ LTS", nb.remedy)
-            self.assertIn("agent-pack apply --instance nova", nb.remedy)
+            nr = by_name["node_runtime"]
+            self.assertFalse(nr.ok)
+            self.assertIn("[tools].node_bin", nr.detail)
+            self.assertIn("/deleted/global/node", nr.detail)
+            self.assertIn("[integrations.ado_config].node_bin", nr.detail)
+            self.assertIn("/deleted/ado/node", nr.detail)
+            self.assertIn("22.23.4+", nr.remedy)
+            self.assertIn("agent-pack apply --instance nova", nr.remedy)
 
-            # Once configured node_bin paths exist and are executable -> check passes.
+            # 2. When ado uses a valid compliant per-sidecar override and is the only Node sidecar,
+            #    an unused dead [tools].node_bin must NOT fail verify.
             real_node = root / "node22" / "bin" / "node"
             real_node.parent.mkdir(parents=True)
-            real_node.write_text("#!/bin/sh\n", encoding="utf-8")
+            real_node.write_text("#!/bin/sh\necho v22.23.4\n", encoding="utf-8")
             real_node.chmod(0o755)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = "/deleted/unused/global/node"\n\n'
+                f'[integrations]\nworkiq = false\nado = true\n\n'
+                f'[integrations.ado_config]\norg = "myorg"\nnode_bin = {json.dumps(str(real_node))}\n',
+                encoding="utf-8",
+            )
+            report_override_ok = verify_instance(
+                "nova",
+                config_root=cfg_root,
+                check_acp=False,
+                check_mcp=False,
+                check_versions=False,
+                timeout_s=1.0,
+                platform_override="linux",
+            )
+            by_override = {c.name: c for c in report_override_ok.checks}
+            self.assertTrue(by_override["node_runtime"].ok)
+            self.assertIn(str(real_node), by_override["node_runtime"].detail)
+            self.assertNotIn("/deleted/unused/global/node", by_override["node_runtime"].detail)
+
+            # 3. Valid compliant global [tools].node_bin passes cleanly.
             (inst_cfg / "local.toml").write_text(
                 f'pack = "packs/microsoft"\n'
                 f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
@@ -783,10 +817,12 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                 check_mcp=False,
                 check_versions=False,
                 timeout_s=1.0,
+                platform_override="linux",
             )
             by_ok = {c.name: c for c in report_ok.checks}
-            self.assertTrue(by_ok["node_bin"].ok)
-            self.assertIn(str(real_node), by_ok["node_bin"].detail)
+            self.assertTrue(by_ok["node_runtime"].ok)
+            self.assertIn(str(real_node), by_ok["node_runtime"].detail)
+            self.assertIn("v22.23.4", by_ok["node_runtime"].detail)
 
     def test_probe_mcp_endpoint_surfaces_bridge_node_fallback_and_node_source_missing(self) -> None:
         import urllib.error
@@ -810,12 +846,13 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             auth_file.write_text("Bearer tok", encoding="utf-8")
             tools_payload = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "list_repos"}]}}
 
-            # 1. /health reports node_fallback=true -> stays ok=True with clear diagnostic & remedy.
+            # 1. /health reports node_fallback=true + node_version -> stays ok=True with clear diagnostic & remedy.
             fb_health = {
                 "status": "ok",
                 "node_fallback": True,
                 "node_source": "fallback",
                 "node_path": "/opt/homebrew/opt/node@22/bin/node",
+                "node_version": "v22.23.4",
             }
             with patch("urllib.request.urlopen", side_effect=[_FakeResp(tools_payload), _FakeResp(fb_health)]):
                 res_fb = _probe_mcp_endpoint(
@@ -824,6 +861,7 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertTrue(res_fb.ok)
             self.assertIn("node_fallback active", res_fb.detail)
             self.assertIn("/opt/homebrew/opt/node@22/bin/node", res_fb.detail)
+            self.assertIn("v22.23.4", res_fb.detail)
             self.assertIn("agent-pack apply --instance nova", res_fb.detail)
             self.assertIn("agent-pack apply --instance nova", res_fb.remedy)
 
@@ -842,7 +880,24 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertIn("/deleted/node20/bin/node", res_miss.detail)
             self.assertIn("agent-pack apply --instance nova", res_miss.remedy)
 
-            # 3. JSON-RPC error paired with /health node_source=="missing" -> surfaces node_source=missing.
+            # 3. /health reports node_source=="broken" + node_version on 200 -> fails with clear Node remedy.
+            broken_health = {
+                "status": "degraded",
+                "node_source": "broken",
+                "node_version": "v20.11.0",
+                "configured_node": "/old/node20/bin/node",
+            }
+            with patch("urllib.request.urlopen", side_effect=[_FakeResp(tools_payload), _FakeResp(broken_health)]):
+                res_broken = _probe_mcp_endpoint(
+                    "ado", "http://127.0.0.1:47911/mcp", auth_file, optional=True, timeout_s=5.0, slug="nova"
+                )
+            self.assertFalse(res_broken.ok)
+            self.assertIn("node_source=broken", res_broken.detail)
+            self.assertIn("v20.11.0", res_broken.detail)
+            self.assertIn("22.23.4+", res_broken.remedy)
+            self.assertIn("agent-pack apply --instance nova", res_broken.remedy)
+
+            # 4. JSON-RPC error paired with /health node_source=="missing" or "broken" -> surfaces both.
             rpc_err = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "spawn ENOENT"}}
             with patch("urllib.request.urlopen", side_effect=[_FakeResp(rpc_err), _FakeResp(missing_health)]):
                 res_rpc = _probe_mcp_endpoint(
@@ -852,7 +907,16 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertIn("node_source=missing", res_rpc.detail)
             self.assertIn("Node.js 22+ LTS", res_rpc.remedy)
 
-            # 4. HTTP 503 paired with /health node_source=="missing" -> surfaces node_source=missing.
+            with patch("urllib.request.urlopen", side_effect=[_FakeResp(rpc_err), _FakeResp(broken_health)]):
+                res_rpc_broken = _probe_mcp_endpoint(
+                    "azure-readonly", "http://127.0.0.1:47912/mcp", auth_file, optional=True, timeout_s=5.0, slug="nova"
+                )
+            self.assertFalse(res_rpc_broken.ok)
+            self.assertIn("node_source=broken", res_rpc_broken.detail)
+            self.assertIn("v20.11.0", res_rpc_broken.detail)
+            self.assertIn("Node.js 22+ LTS", res_rpc_broken.remedy)
+
+            # 5. HTTP 503 paired with /health node_source=="missing" or "broken" -> surfaces cleanly.
             http_503 = urllib.error.HTTPError("http://127.0.0.1:47912/mcp", 503, "Service Unavailable", {}, None)
             with patch("urllib.request.urlopen", side_effect=[http_503, _FakeResp(missing_health)]):
                 res_503 = _probe_mcp_endpoint(
@@ -861,6 +925,15 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertFalse(res_503.ok)
             self.assertIn("node_source=missing", res_503.detail)
             self.assertIn("agent-pack apply --instance nova", res_503.remedy)
+
+            with patch("urllib.request.urlopen", side_effect=[http_503, _FakeResp(broken_health)]):
+                res_503_broken = _probe_mcp_endpoint(
+                    "azure-readonly", "http://127.0.0.1:47912/mcp", auth_file, optional=True, timeout_s=5.0, slug="nova"
+                )
+            self.assertFalse(res_503_broken.ok)
+            self.assertIn("node_source=broken", res_503_broken.detail)
+            self.assertIn("v20.11.0", res_503_broken.detail)
+            self.assertIn("agent-pack apply --instance nova", res_503_broken.remedy)
 
     def test_workiq_native_binary_succeeds_even_without_any_host_node(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -894,10 +967,12 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Default run_npm=True must NEVER probe Node or invoke npm when native WorkIQ binary is used.
+            # 1. With zero host Node and zero npm, apply succeeds cleanly using native WorkIQ binary,
+            #    still syncs package.json, and notes that npm update was skipped.
             with patch("agent_pack.apply.py_platform.machine", return_value="arm64"), \
-                 patch("agent_pack.apply.resolve_trusted_node", side_effect=AssertionError("Node must not be probed when native WorkIQ binary is used")), \
-                 patch("agent_pack.apply.subprocess.run", side_effect=AssertionError("npm must not be invoked when native WorkIQ binary is used")):
+                 patch("agent_pack.apply.resolve_trusted_node", return_value=None), \
+                 patch("agent_pack.node_runtime.shutil.which", return_value=None), \
+                 patch("agent_pack.apply.subprocess.run", side_effect=AssertionError("npm must not run when unavailable")):
                 res = apply_instance(
                     "nova",
                     config_root=cfg_root,
@@ -910,8 +985,51 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertEqual(res.slug, "nova")
             parsed = plistlib.loads((svc_dir / "io.constellation.nova-workiq-mcp-bridge.plist").read_bytes())
             self.assertIn(str(native_bin), parsed["ProgramArguments"])
+            self.assertTrue((ai_home / "tools" / "workiq-mcp" / "package.json").is_file())
+            self.assertTrue(any("skipped workiq-mcp update" in n for n in res.notes))
 
-            # Verify also skips unused node_bin when only native WorkIQ is enabled.
+            # 2. When package.json changes and npm IS available, updates are NOT frozen: npm runs!
+            (ai_home / "tools" / "workiq-mcp" / "package.json").write_text('{"name":"stale"}\n', encoding="utf-8")
+            npm_calls: list[list[str]] = []
+
+            def _fake_npm(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                npm_calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with patch("agent_pack.apply.py_platform.machine", return_value="arm64"), \
+                 patch("agent_pack.apply.resolve_trusted_node", return_value=None), \
+                 patch("agent_pack.node_runtime.shutil.which", return_value="/usr/local/bin/npm"), \
+                 patch("agent_pack.apply.subprocess.run", side_effect=_fake_npm):
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+            self.assertEqual(len(npm_calls), 1)
+            self.assertEqual(npm_calls[0][0], "/usr/local/bin/npm")
+
+            # 2b. If npm refresh fails while the native binary already exists, apply still succeeds with a note.
+            (ai_home / "tools" / "workiq-mcp" / "package.json").write_text('{"name":"stale2"}\n', encoding="utf-8")
+            with patch("agent_pack.apply.py_platform.machine", return_value="arm64"), \
+                 patch("agent_pack.apply.resolve_trusted_node", return_value=None), \
+                 patch("agent_pack.node_runtime.shutil.which", return_value="/usr/local/bin/npm"), \
+                 patch("agent_pack.apply.subprocess.run", side_effect=subprocess.CalledProcessError(1, ["npm"])):
+                res_npm_err = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+            self.assertTrue(any("continuing with existing native WorkIQ binary" in n for n in res_npm_err.notes))
+
+            # 3. Verify skips unused dead node_bin/node_runtime identically on macOS AND Linux!
             with patch("agent_pack.apply.py_platform.machine", return_value="arm64"):
                 report = verify_instance(
                     "nova",
@@ -920,15 +1038,37 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                     check_mcp=False,
                     check_versions=False,
                     timeout_s=1.0,
+                    platform_override="macos",
                 )
-            self.assertNotIn("node_bin", {c.name for c in report.checks})
+            check_names = {c.name for c in report.checks}
+            self.assertNotIn("node_bin", check_names)
+            self.assertNotIn("node_runtime", check_names)
 
-            # Explicit executable workiq_bin also bypasses Node + npm completely.
+            linux_native_bin = ai_home / "tools" / "workiq-mcp" / "node_modules" / "@microsoft" / "workiq" / "bin" / "linux-x64" / "workiq"
+            linux_native_bin.parent.mkdir(parents=True)
+            linux_native_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            linux_native_bin.chmod(0o755)
+            with patch("agent_pack.apply.py_platform.machine", return_value="x86_64"):
+                report_linux = verify_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    check_acp=False,
+                    check_mcp=False,
+                    check_versions=False,
+                    timeout_s=1.0,
+                    platform_override="linux",
+                )
+            linux_names = {c.name for c in report_linux.checks}
+            self.assertNotIn("node_bin", linux_names)
+            self.assertNotIn("node_runtime", linux_names)
+
+            # 4. Explicit executable workiq_bin bypasses Node + npm completely.
             explicit_bin = root / "bin" / "workiq"
             explicit_bin.parent.mkdir(parents=True)
             explicit_bin.write_text("#!/bin/sh\n", encoding="utf-8")
             explicit_bin.chmod(0o755)
             native_bin.unlink()
+            linux_native_bin.unlink()
             (inst_cfg / "local.toml").write_text(
                 f'pack = "packs/microsoft"\n'
                 f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
@@ -961,8 +1101,11 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
                 check_mcp=False,
                 check_versions=False,
                 timeout_s=1.0,
+                platform_override="macos",
             )
-            self.assertNotIn("node_bin", {c.name for c in report_exp.checks})
+            exp_names = {c.name for c in report_exp.checks}
+            self.assertNotIn("node_bin", exp_names)
+            self.assertNotIn("node_runtime", exp_names)
 
     def test_workiq_non_executable_or_missing_native_bin_does_not_bypass_node(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1063,27 +1206,56 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
 
             # 1. No Node sidecars enabled -> unused [tools].node_bin must not fail verify.
             (inst_cfg / "local.toml").write_text(base + '[integrations]\nworkiq = false\n', encoding="utf-8")
-            r_none = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            r_none = verify_instance(
+                "nova",
+                config_root=cfg_root,
+                check_acp=False,
+                check_mcp=False,
+                check_versions=False,
+                timeout_s=1.0,
+                platform_override="linux",
+            )
             self.assertNotIn("node_bin", {c.name for c in r_none.checks})
+            self.assertNotIn("node_runtime", {c.name for c in r_none.checks})
 
             # 2. Unmanaged WorkIQ -> unused node_bin must not fail verify.
             (inst_cfg / "local.toml").write_text(
                 base + '[integrations]\nworkiq = true\n\n[integrations.workiq_config]\nmanage_service = false\nnode_bin = "/deleted/wiq/node"\n',
                 encoding="utf-8",
             )
-            r_unmanaged = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            r_unmanaged = verify_instance(
+                "nova",
+                config_root=cfg_root,
+                check_acp=False,
+                check_mcp=False,
+                check_versions=False,
+                timeout_s=1.0,
+                platform_override="linux",
+            )
             self.assertNotIn("node_bin", {c.name for c in r_unmanaged.checks})
+            self.assertNotIn("node_runtime", {c.name for c in r_unmanaged.checks})
 
-            # 3. Managed WorkIQ WITHOUT native binary (uses workiq.js) -> missing node_bin MUST fail verify.
+            # 3. Managed WorkIQ WITHOUT native binary (uses workiq.js) -> missing node_bin MUST fail unified node_runtime.
             (inst_cfg / "local.toml").write_text(
                 base + '[integrations]\nworkiq = true\n\n[integrations.workiq_config]\nmanage_service = true\nnode_bin = "/deleted/wiq/node"\n',
                 encoding="utf-8",
             )
-            r_js = verify_instance("nova", config_root=cfg_root, check_acp=False, check_mcp=False, check_versions=False, timeout_s=1.0)
+            r_js = verify_instance(
+                "nova",
+                config_root=cfg_root,
+                check_acp=False,
+                check_mcp=False,
+                check_versions=False,
+                timeout_s=1.0,
+                platform_override="linux",
+            )
+            names_js = [c.name for c in r_js.checks]
+            self.assertNotIn("node_bin", names_js)
+            self.assertEqual(names_js.count("node_runtime"), 1)
             by_js = {c.name: c for c in r_js.checks}
-            self.assertIn("node_bin", by_js)
-            self.assertFalse(by_js["node_bin"].ok)
-            self.assertIn("[integrations.workiq_config].node_bin=/deleted/wiq/node", by_js["node_bin"].detail)
+            self.assertFalse(by_js["node_runtime"].ok)
+            self.assertIn("[integrations.workiq_config].node_bin", by_js["node_runtime"].detail)
+            self.assertIn("/deleted/wiq/node", by_js["node_runtime"].detail)
 
 
 if __name__ == "__main__":

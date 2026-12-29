@@ -1157,20 +1157,13 @@ def _resolve_pack_asset(pack_dir: Path, rel_path: str, packs_root: Path) -> Path
     return src
 
 
-def _configured_node_for_sidecar(
-    sid: str,
-    ucfg: dict[str, Any],
-    local: LocalConfig,
-) -> tuple[str, str]:
-    raw_override = str(ucfg.get("node_bin") or "").strip()
-    if raw_override:
-        return str(Path(raw_override).expanduser()), f"[integrations.{sid}_config].node_bin"
-    if local.node_bin:
-        tools_raw = local.raw.get("tools") if isinstance(local.raw, dict) else None
-        has_tools_node = isinstance(tools_raw, dict) and bool(str(tools_raw.get("node_bin") or "").strip())
-        key = "[tools].node_bin" if has_tools_node else "[integrations.workiq_config].node_bin"
-        return str(Path(local.node_bin).expanduser()), key
-    return "", ""
+def _global_node_config(local: LocalConfig) -> tuple[str, str]:
+    if not local.node_bin:
+        return "", ""
+    tools_raw = local.raw.get("tools") if isinstance(local.raw, dict) else None
+    has_tools_node = isinstance(tools_raw, dict) and bool(str(tools_raw.get("node_bin") or "").strip())
+    key = "[tools].node_bin" if has_tools_node else "[integrations.workiq_config].node_bin"
+    return str(Path(local.node_bin).expanduser()), key
 
 
 def _resolve_npm_for_sidecars(
@@ -1280,14 +1273,16 @@ def _sync_sidecar_assets(
 
     if "workiq" in rendered.sidecars and bool(rendered.sidecars["workiq"]["user_config"].get("manage_service")):
         spec = rendered.sidecars["workiq"]
-        wiq_native_bin = (
-            preflight.wiq_native_bin
-            if preflight is not None
-            else _resolve_effective_workiq_native_bin(local, spec, plat)[1]
-        )
-        # Complete native WorkIQ bypass: when WorkIQ uses an executable native binary,
-        # never probe Node.js or invoke npm for workiq-mcp.
-        if wiq_native_bin is None:
+        if preflight is not None:
+            wiq_native_bin = preflight.wiq_native_bin
+            wiq_explicit_bin = preflight.wiq_explicit_bin
+        else:
+            _, wiq_native_bin, wiq_explicit_bin = _resolve_effective_workiq_native_bin(local, spec, plat)
+        # Explicit user-managed workiq_bin never touches workiq-mcp/package.json or npm.
+        # For pack-managed WorkIQ (even when a sibling native binary already exists), keep
+        # syncing package.json and running npm when available so @microsoft/workiq updates
+        # are not frozen; if no npm/Node exists while native binary is present, skip cleanly.
+        if not wiq_explicit_bin:
             pkg_src = Path(spec["_pack_dir"]) / "sidecars" / "workiq" / "package.json"
             if pkg_src.is_file():
                 wiq_dir = tools_dir / "workiq-mcp"
@@ -1296,14 +1291,30 @@ def _sync_sidecar_assets(
                 pkg_changed = _private_write_bytes(pkg_dst, pkg_src.read_bytes(), 0o600)
                 if pkg_changed:
                     result.changed_files.append(str(pkg_dst))
-                    changed_sidecars.add("workiq")
+                    if wiq_native_bin is None:
+                        changed_sidecars.add("workiq")
                 if run_npm and (pkg_changed or not (wiq_dir / "node_modules").is_dir()):
                     npm_bin, paired_node = _resolve_npm_for_sidecars(
                         local, [spec["user_config"]], plat, host_node_cache
                     )
                     if npm_bin:
-                        _run_npm_install(npm_bin, wiq_dir, paired_node_bin=paired_node, platform=plat)
-                        changed_sidecars.add("workiq")
+                        if wiq_native_bin is not None:
+                            try:
+                                _run_npm_install(npm_bin, wiq_dir, paired_node_bin=paired_node, platform=plat)
+                                changed_sidecars.add("workiq")
+                            except (OSError, subprocess.SubprocessError) as exc:
+                                result.notes.append(
+                                    f"Could not update workiq-mcp via npm ({exc}); "
+                                    "continuing with existing native WorkIQ binary."
+                                )
+                        else:
+                            _run_npm_install(npm_bin, wiq_dir, paired_node_bin=paired_node, platform=plat)
+                            changed_sidecars.add("workiq")
+                    elif wiq_native_bin is not None:
+                        result.notes.append(
+                            "npm not found alongside Node.js or on PATH; skipped workiq-mcp update "
+                            "(continuing with existing native WorkIQ binary)"
+                        )
                     else:
                         result.notes.append("npm not found alongside Node.js or on PATH; skipped workiq-mcp install")
 
@@ -1383,8 +1394,8 @@ def _resolve_effective_workiq_native_bin(
     platform: str,
     *,
     notes: list[str] | None = None,
-) -> tuple[Path, Path | None]:
-    """Return ``(workiq_js_path, native_bin_or_None)`` for managed WorkIQ.
+) -> tuple[Path, Path | None, bool]:
+    """Return ``(workiq_js_path, native_bin_or_None, is_explicit_bin)`` for managed WorkIQ.
 
     Explicit ``workiq_bin`` is accepted only when it is an absolute, existing,
     executable regular file; auto-discovered sibling binaries must also be executable.
@@ -1395,13 +1406,13 @@ def _resolve_effective_workiq_native_bin(
     if explicit_bin:
         cand = Path(explicit_bin).expanduser()
         if is_valid_executable_path(explicit_bin, platform=platform):
-            return wiq_js_path, cand
+            return wiq_js_path, cand, True
         if notes is not None:
             notes.append(
                 f"Configured [integrations.workiq_config].workiq_bin ({explicit_bin}) is missing or not executable; "
                 "falling back to installed native binary or Node.js entrypoint."
             )
-    return wiq_js_path, _resolve_workiq_native_bin(wiq_js_path, platform)
+    return wiq_js_path, _resolve_workiq_native_bin(wiq_js_path, platform), False
 
 
 def enabled_node_dependent_sidecars(
@@ -1415,7 +1426,7 @@ def enabled_node_dependent_sidecars(
     if "workiq" in rendered.sidecars and bool(
         (rendered.sidecars["workiq"].get("user_config") or {}).get("manage_service")
     ):
-        _, wiq_native_bin = _resolve_effective_workiq_native_bin(local, rendered.sidecars["workiq"], plat)
+        _, wiq_native_bin, _ = _resolve_effective_workiq_native_bin(local, rendered.sidecars["workiq"], plat)
         if wiq_native_bin is None:
             required.append("workiq")
     for sid in ("ado", "azure_readonly"):
@@ -1429,6 +1440,7 @@ class _SidecarRuntimePreflight:
     wiq_managed: bool
     wiq_js_path: Path | None
     wiq_native_bin: Path | None
+    wiq_explicit_bin: bool
     resolved_nodes: dict[str, str]
     host_node_cache: dict[str, ResolvedNode | None]
     notes: list[str]
@@ -1445,14 +1457,38 @@ def _resolve_sidecar_node_bin(
 ) -> str:
     """Resolve an executable Node.js path for a Node-dependent sidecar.
 
-    Uses the configured per-sidecar or global ``node_bin`` when it is an absolute,
-    existing executable file. Otherwise resolves a trusted host Node.js >= 22 LTS
-    (recording a warning note if replacing a missing/unusable configured path),
-    and raises ``RuntimeError`` if no compliant trusted host Node.js exists.
+    Precedence:
+    1. Valid per-integration ``[integrations.<sid>_config].node_bin`` override.
+    2. Valid global ``[tools].node_bin`` / ``local.node_bin`` (with a warning note when
+       replacing a missing/unusable per-integration override).
+    3. Trusted compliant host Node.js (22.23.4+, 24.24.0+, 26.15.1+, or even >= 28),
+       recording a warning note if replacing a missing/unusable configured path, or
+       raising ``RuntimeError`` when no compliant trusted host Node.js exists.
     """
-    configured, config_key = _configured_node_for_sidecar(sid, ucfg, local)
-    if configured and is_valid_configured_node_bin(configured, platform=platform):
-        return configured
+    raw_override = str(ucfg.get("node_bin") or "").strip()
+    global_path, global_key = _global_node_config(local)
+    if raw_override:
+        override_path = str(Path(raw_override).expanduser())
+        override_key = f"[integrations.{sid}_config].node_bin"
+        if is_valid_configured_node_bin(override_path, platform=platform):
+            return override_path
+        if (
+            global_path
+            and global_path != override_path
+            and is_valid_configured_node_bin(global_path, platform=platform)
+        ):
+            if notes is not None:
+                notes.append(
+                    f"Configured {override_key} ({override_path}) for '{sid}' sidecar is missing or not executable; "
+                    f"using {global_key} ({global_path}). "
+                    "Update or remove the stale node_bin in local.toml."
+                )
+            return global_path
+        configured, config_key = override_path, override_key
+    else:
+        if global_path and is_valid_configured_node_bin(global_path, platform=platform):
+            return global_path
+        configured, config_key = global_path, global_key
 
     if "host" not in host_node_cache:
         host_node_cache["host"] = resolve_trusted_node(platform=platform)
@@ -1460,8 +1496,10 @@ def _resolve_sidecar_node_bin(
     if host_node is None:
         cfg_detail = f" (configured {config_key}={configured!r} is missing or not executable)" if configured else ""
         raise RuntimeError(
-            f"Cannot configure '{sid}' sidecar: no trusted Node.js >= {MIN_NODE_MAJOR} found on host{cfg_detail}. "
-            f"Install or upgrade Node.js {MIN_NODE_MAJOR}+ LTS (e.g., Homebrew `node@22` or official installer) "
+            f"Cannot configure '{sid}' sidecar: no trusted compliant Node.js >= {MIN_NODE_MAJOR} "
+            f"(22.23.4+, 24.24.0+, or 26.15.1+) found on host{cfg_detail}. "
+            f"Install or upgrade Node.js {MIN_NODE_MAJOR}+ LTS (22.23.4+, 24.24.0+, or 26.15.1+, "
+            "e.g., Homebrew `node@22` or official installer) "
             f"and re-run `agent-pack apply --instance {local.slug}`."
         )
 
@@ -1489,10 +1527,11 @@ def _preflight_sidecar_runtimes(
     )
     wiq_js_path: Path | None = None
     wiq_native_bin: Path | None = None
+    wiq_explicit_bin = False
     if wiq_managed:
         wiq_spec = rendered.sidecars["workiq"]
         wiq_ucfg = wiq_spec["user_config"]
-        wiq_js_path, wiq_native_bin = _resolve_effective_workiq_native_bin(
+        wiq_js_path, wiq_native_bin, wiq_explicit_bin = _resolve_effective_workiq_native_bin(
             local, wiq_spec, platform, notes=notes
         )
         if wiq_native_bin is None:
@@ -1518,6 +1557,7 @@ def _preflight_sidecar_runtimes(
         wiq_managed=wiq_managed,
         wiq_js_path=wiq_js_path,
         wiq_native_bin=wiq_native_bin,
+        wiq_explicit_bin=wiq_explicit_bin,
         resolved_nodes=resolved_nodes,
         host_node_cache=host_node_cache,
         notes=notes,
@@ -1547,9 +1587,9 @@ def _build_sidecar_defs(
     wiq_managed = preflight.wiq_managed
     wiq_js_path = preflight.wiq_js_path
     wiq_native_bin = preflight.wiq_native_bin
-    if wiq_managed and wiq_native_bin is None and wiq_js_path is not None:
-        # Re-check after _sync_sidecar_assets in case npm install just staged the native binary.
-        wiq_native_bin = _resolve_workiq_native_bin(wiq_js_path, platform)
+    if wiq_managed and not preflight.wiq_explicit_bin and wiq_js_path is not None:
+        # Re-check after _sync_sidecar_assets in case npm install just staged or updated the native binary.
+        wiq_native_bin = _resolve_workiq_native_bin(wiq_js_path, platform) or wiq_native_bin
     resolved_nodes = preflight.resolved_nodes
 
     if wiq_managed:

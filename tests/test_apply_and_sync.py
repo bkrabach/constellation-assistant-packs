@@ -737,8 +737,8 @@ class ApplyAndSyncTests(unittest.TestCase):
             resolved = ResolvedNode(
                 path=trusted_node,
                 exec_path=trusted_node,
-                version=(22, 14, 0),
-                version_str="v22.14.0",
+                version=(22, 23, 4),
+                version_str="v22.23.4",
             )
 
             inst_cfg = cfg_root / "nova"
@@ -960,6 +960,58 @@ class ApplyAndSyncTests(unittest.TestCase):
             argv, env = npm_calls[0]
             self.assertEqual(argv[0], str(npm_exe))
             self.assertTrue(env["PATH"].startswith(f"{node_dir}:"))
+
+    def test_dead_per_integration_node_bin_falls_back_to_valid_global_before_host_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home, vigil_home, cfg_root, svc_dir = root / "ai", root / "vigil", root / "cfg", root / "services"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+
+            global_node = root / "global-node" / "bin" / "node"
+            global_node.parent.mkdir(parents=True)
+            global_node.write_text("#!/bin/sh\necho v22.23.4\n", encoding="utf-8")
+            global_node.chmod(0o755)
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = {json.dumps(str(global_node))}\n\n'
+                f'[integrations]\nworkiq = false\nado = true\n\n'
+                f'[integrations.ado_config]\norg = "myorg"\nnode_bin = "/deleted/ado/node"\n',
+                encoding="utf-8",
+            )
+
+            with mock.patch(
+                "agent_pack.apply.resolve_trusted_node",
+                side_effect=AssertionError("Host discovery must not run when global [tools].node_bin is valid"),
+            ):
+                res = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="linux",
+                )
+            unit_txt = (svc_dir / "agent-pack-nova-ado-mcp.service").read_text(encoding="utf-8")
+            self.assertIn(str(global_node), unit_txt)
+            self.assertNotIn("/deleted/ado/node", unit_txt)
+            self.assertTrue(any("[integrations.ado_config].node_bin" in n and "[tools].node_bin" in n for n in res.notes))
 
 
 if __name__ == "__main__":

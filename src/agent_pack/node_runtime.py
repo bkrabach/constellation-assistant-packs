@@ -1,7 +1,7 @@
 """Stdlib-only trusted Node.js runtime discovery and validation.
 
-Resolves a compliant (>= Node 22 LTS) Node.js executable from trusted fixed OS
-and package-manager roots without trusting PATH, CWD, or temporary directories.
+Resolves a compliant Node.js LTS executable (22.23.4+, 24.24.0+, 26.15.1+, or even >= 28)
+from trusted fixed OS and package-manager roots without trusting PATH, CWD, or temp dirs.
 """
 from __future__ import annotations
 
@@ -22,6 +22,12 @@ import tempfile
 from .platform import detect_platform
 
 MIN_NODE_MAJOR = 22
+# Minimum compliant Node.js patch versions by supported even major line.
+COMPLIANT_NODE_FLOORS: dict[int, tuple[int, int, int]] = {
+    22: (22, 23, 4),
+    24: (24, 24, 0),
+    26: (26, 15, 1),
+}
 NODE_VERSION_RE = re.compile(
     r"\Av(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z",
     re.ASCII,
@@ -29,6 +35,17 @@ NODE_VERSION_RE = re.compile(
 NODE_PROBE_TIMEOUT_SECONDS = 5.0
 NODE_PROBE_EXPR = "JSON.stringify({v:process.version,e:process.execPath})"
 WINDOWS_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+_PATH_ERRORS = (OSError, RuntimeError, RecursionError, ValueError, UnicodeError)
+_CANDIDATE_ERRORS = (
+    OSError,
+    ValueError,
+    UnicodeError,
+    RuntimeError,
+    RecursionError,
+    TypeError,
+    subprocess.SubprocessError,
+)
 
 StatFn = Callable[[Path], os.stat_result]
 AccessFn = Callable[[Path, int], bool]
@@ -57,6 +74,23 @@ def parse_node_version(raw: str) -> tuple[int, int, int] | None:
     if not match:
         return None
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def is_compliant_node_version(ver: tuple[int, ...]) -> tuple[bool, str]:
+    """Return ``(ok, reason)`` for Node.js compliance floors shared by apply and verify."""
+    if len(ver) < 3:
+        return False, "unrecognized version format"
+    major, minor, patch = ver[0], ver[1], ver[2]
+    if major in COMPLIANT_NODE_FLOORS:
+        floor = COMPLIANT_NODE_FLOORS[major]
+        if (major, minor, patch) >= floor:
+            return True, ""
+        return False, f"below v{floor[0]}.{floor[1]}.{floor[2]} floor for Node {major}.x"
+    if major >= 28 and major % 2 == 0:
+        return True, ""
+    if major < MIN_NODE_MAJOR:
+        return False, f"EOL major (< {MIN_NODE_MAJOR})"
+    return False, f"non-LTS odd major ({major}.x)"
 
 
 def _dedupe_paths(paths: Sequence[Path], *, windows: bool) -> list[Path]:
@@ -167,7 +201,7 @@ def _default_temp_dirs(platform: str, env: Mapping[str, str]) -> list[Path]:
         if platform != "windows":
             try:
                 paths.append(p.resolve(strict=False))
-            except (OSError, ValueError, UnicodeError):
+            except _PATH_ERRORS:
                 pass
     return _dedupe_paths(paths, windows=(platform == "windows"))
 
@@ -294,15 +328,44 @@ def _matches_trusted_roots(
         if not windows:
             try:
                 resolved_root = resolve_fn(root) if resolve_fn is not None else root.resolve(strict=False)
-            except (OSError, ValueError, UnicodeError):
+            except _PATH_ERRORS:
                 resolved_root = root
             if resolved_root != root and _path_is_within(path, resolved_root, windows=windows):
                 return True
     return False
 
 
+def _is_user_private_group(euid: int, egid: int, *, platform: str) -> bool:
+    """Return True when ``egid`` is a Linux/WSL ``pam_umask`` private usergroup for non-root ``euid``."""
+    if platform != "linux" or euid == 0 or egid == 0:
+        return False
+    try:
+        import grp  # POSIX only
+        import pwd  # POSIX only
+    except ImportError:
+        return False
+    try:
+        gr = grp.getgrgid(egid)
+    except KeyError:
+        # Synthetic/container UID/GID absent from /etc/group: allow only matching uid == gid.
+        return euid == egid
+    try:
+        pw = pwd.getpwuid(euid)
+    except KeyError:
+        return euid == egid and not gr.gr_mem
+    other_members = [m for m in gr.gr_mem if m and m != pw.pw_name]
+    if other_members:
+        return False
+    return gr.gr_name == pw.pw_name
+
+
 def _check_posix_ancestry(
-    paths_to_check: Sequence[Path], *, stat_fn: StatFn, self_uid: int, trusted_gids: Collection[int]
+    paths_to_check: Sequence[Path],
+    *,
+    stat_fn: StatFn,
+    self_uid: int,
+    trusted_gids: Collection[int],
+    self_private_gid: int | None = None,
 ) -> bool:
     checked: set[Path] = set()
     for p in paths_to_check:
@@ -311,11 +374,20 @@ def _check_posix_ancestry(
         checked.add(p)
         try:
             st = stat_fn(p)
-        except (OSError, ValueError, UnicodeError):
+        except (OSError, ValueError, UnicodeError, RuntimeError, RecursionError, TypeError):
             return False
         if st.st_uid not in (0, self_uid) or (st.st_mode & stat.S_IWOTH) != 0:
             return False
-        if (st.st_mode & stat.S_IWGRP) != 0 and st.st_gid not in trusted_gids:
+        if (st.st_mode & stat.S_IWGRP) != 0:
+            if st.st_gid in trusted_gids:
+                continue
+            if (
+                self_private_gid is not None
+                and self_uid != 0
+                and st.st_uid == self_uid
+                and st.st_gid == self_private_gid
+            ):
+                continue
             return False
     return True
 
@@ -324,15 +396,17 @@ def _check_trusted_file_mode(
     path: Path,
     resolved: Path,
     *,
+    platform: str,
     windows: bool,
     stat_fn: StatFn,
     access_fn: AccessFn,
     getuid_fn: UidFn | None,
+    getgid_fn: UidFn | None,
     trusted_group_gids: Collection[int] | None,
 ) -> bool:
     try:
         st = stat_fn(resolved)
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, UnicodeError, RuntimeError, RecursionError, TypeError):
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
@@ -342,16 +416,26 @@ def _check_trusted_file_mode(
         is_exec = (st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)) != 0 and bool(
             access_fn(resolved, os.X_OK)
         )
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, UnicodeError, RuntimeError, RecursionError, TypeError):
         return False
     if not is_exec:
         return False
-    uid_callable = getuid_fn if getuid_fn is not None else getattr(os, "getuid", lambda: 0)
+    uid_callable = getuid_fn if getuid_fn is not None else getattr(os, "geteuid", getattr(os, "getuid", lambda: 0))
+    gid_callable = getgid_fn if getgid_fn is not None else getattr(os, "getegid", getattr(os, "getgid", lambda: 0))
+    euid = int(uid_callable())
+    egid = int(gid_callable())
     gids = trusted_group_gids if trusted_group_gids is not None else _default_trusted_group_gids()
+    private_gid = egid if _is_user_private_group(euid, egid, platform=platform) else None
     ancestors: list[Path] = [resolved, *resolved.parents]
     if path != resolved:
         ancestors.extend(path.parents)
-    return _check_posix_ancestry(ancestors, stat_fn=stat_fn, self_uid=int(uid_callable()), trusted_gids=gids)
+    return _check_posix_ancestry(
+        ancestors,
+        stat_fn=stat_fn,
+        self_uid=euid,
+        trusted_gids=gids,
+        self_private_gid=private_gid,
+    )
 
 
 def is_trusted_node_path(
@@ -366,6 +450,7 @@ def is_trusted_node_path(
     stat_fn: StatFn = os.stat,
     access_fn: AccessFn = os.access,
     getuid_fn: UidFn | None = None,
+    getgid_fn: UidFn | None = None,
     trusted_group_gids: Collection[int] | None = None,
     resolve_fn: ResolveFn | None = None,
     require_trusted_root: bool = True,
@@ -384,7 +469,7 @@ def is_trusted_node_path(
     if eff_cwd is None:
         try:
             eff_cwd = Path.cwd() if windows else Path.cwd().resolve()
-        except (OSError, ValueError, UnicodeError):
+        except _PATH_ERRORS:
             eff_cwd = None
     eff_roots = list(trusted_roots) if trusted_roots is not None else default_trusted_roots(plat, home=h, env=e)
 
@@ -392,7 +477,7 @@ def is_trusted_node_path(
         return None
     try:
         resolved = resolve_fn(path) if resolve_fn is not None else path.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError, UnicodeError):
+    except (*_PATH_ERRORS, TypeError):
         return None
     if _has_invalid_path_chars(resolved) or not _is_absolute_path(resolved, windows=windows):
         return None
@@ -401,8 +486,15 @@ def is_trusted_node_path(
     if require_trusted_root and not _matches_trusted_roots(resolved, eff_roots, windows=windows, resolve_fn=resolve_fn):
         return None
     if not _check_trusted_file_mode(
-        path, resolved, windows=windows, stat_fn=stat_fn, access_fn=access_fn,
-        getuid_fn=getuid_fn, trusted_group_gids=trusted_group_gids,
+        path,
+        resolved,
+        platform=plat,
+        windows=windows,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        getuid_fn=getuid_fn,
+        getgid_fn=getgid_fn,
+        trusted_group_gids=trusted_group_gids,
     ):
         return None
     return resolved
@@ -411,7 +503,7 @@ def is_trusted_node_path(
 def _safe_glob(base: Path, pattern: str) -> list[Path]:
     try:
         return sorted(base.glob(pattern)) if base.is_dir() else []
-    except OSError:
+    except _PATH_ERRORS:
         return []
 
 
@@ -420,7 +512,7 @@ def discover_node_candidates(
     *,
     home: Path | None = None,
     env: Mapping[str, str] | None = None,
-    which_fn: WhichFn = shutil.which,
+    which_fn: WhichFn | None = None,
     extra_candidates: Sequence[Path] | None = None,
 ) -> list[Path]:
     """Return ordered candidate Node.js paths from trusted OS/package-manager roots."""
@@ -486,7 +578,8 @@ def discover_node_candidates(
             h / "scoop" / "apps" / "nodejs-lts" / "current" / "node.exe",
         ])
 
-    if which_node := which_fn("node"):
+    eff_which = which_fn if which_fn is not None else shutil.which
+    if which_node := eff_which("node"):
         raw.append(Path(which_node))
     return _dedupe_paths(raw, windows=(plat == "windows"))
 
@@ -504,7 +597,7 @@ def _minimal_probe_env(platform: str, home: Path, env: Mapping[str, str]) -> dic
 def _parse_probe_payload(stdout: str, *, min_major: int) -> tuple[tuple[int, int, int], str, Path] | None:
     try:
         payload = json.loads(stdout.strip())
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -512,7 +605,7 @@ def _parse_probe_payload(stdout: str, *, min_major: int) -> tuple[tuple[int, int
     if not isinstance(raw_ver, str) or not isinstance(raw_exec, str) or not raw_exec.strip():
         return None
     parsed = parse_node_version(raw_ver)
-    if parsed is None or parsed[0] < min_major:
+    if parsed is None or parsed[0] < min_major or not is_compliant_node_version(parsed)[0]:
         return None
     exec_path = Path(raw_exec.strip())
     if _has_invalid_path_chars(exec_path):
@@ -534,6 +627,7 @@ def probe_node_candidate(
     stat_fn: StatFn = os.stat,
     access_fn: AccessFn = os.access,
     getuid_fn: UidFn | None = None,
+    getgid_fn: UidFn | None = None,
     trusted_group_gids: Collection[int] | None = None,
     resolve_fn: ResolveFn | None = None,
     run_fn: RunFn = subprocess.run,
@@ -547,7 +641,8 @@ def probe_node_candidate(
         trust_kw: dict[str, object] = {
             "platform": plat, "home": h, "env": e, "cwd": cwd, "temp_dirs": temp_dirs,
             "trusted_roots": eff_roots, "stat_fn": stat_fn, "access_fn": access_fn,
-            "getuid_fn": getuid_fn, "trusted_group_gids": trusted_group_gids,
+            "getuid_fn": getuid_fn, "getgid_fn": getgid_fn,
+            "trusted_group_gids": trusted_group_gids,
             "resolve_fn": resolve_fn, "require_trusted_root": True,
         }
         resolved = is_trusted_node_path(path, **trust_kw)  # type: ignore[arg-type]
@@ -592,7 +687,7 @@ def probe_node_candidate(
             else trusted_exec
         )
         return ResolvedNode(path=emit_path, exec_path=trusted_exec, version=parsed_ver, version_str=raw_ver)
-    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+    except _CANDIDATE_ERRORS:
         return None
 
 
@@ -607,10 +702,11 @@ def resolve_trusted_node(
     temp_dirs: Sequence[Path] | None = None,
     trusted_roots: Sequence[Path] | None = None,
     candidates: Sequence[Path] | None = None,
-    which_fn: WhichFn = shutil.which,
+    which_fn: WhichFn | None = None,
     stat_fn: StatFn = os.stat,
     access_fn: AccessFn = os.access,
     getuid_fn: UidFn | None = None,
+    getgid_fn: UidFn | None = None,
     trusted_group_gids: Collection[int] | None = None,
     resolve_fn: ResolveFn | None = None,
     run_fn: RunFn = subprocess.run,
@@ -628,7 +724,8 @@ def resolve_trusted_node(
     common_kw: dict[str, object] = {
         "platform": plat, "home": h, "env": e, "cwd": cwd, "temp_dirs": temp_dirs,
         "trusted_roots": eff_roots, "stat_fn": stat_fn, "access_fn": access_fn,
-        "getuid_fn": getuid_fn, "trusted_group_gids": trusted_group_gids, "resolve_fn": resolve_fn,
+        "getuid_fn": getuid_fn, "getgid_fn": getgid_fn,
+        "trusted_group_gids": trusted_group_gids, "resolve_fn": resolve_fn,
     }
     best: ResolvedNode | None = None
     seen_resolved: set[str] = set()
@@ -644,7 +741,7 @@ def resolve_trusted_node(
             probed = probe_node_candidate(
                 cand, min_major=min_major, timeout_s=timeout_s, run_fn=run_fn, **common_kw
             )  # type: ignore[arg-type]
-        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        except _CANDIDATE_ERRORS:
             continue
         if probed is not None and (best is None or probed.version > best.version):
             best = probed
@@ -655,7 +752,7 @@ def resolve_npm_for_node(
     node_bin: str | Path | None,
     *,
     platform: str | None = None,
-    which_fn: WhichFn = shutil.which,
+    which_fn: WhichFn | None = None,
     stat_fn: StatFn = os.stat,
     access_fn: AccessFn = os.access,
 ) -> str | None:
@@ -672,4 +769,5 @@ def resolve_npm_for_node(
             cand = parent / name
             if is_executable_file(cand, platform=plat, stat_fn=stat_fn, access_fn=access_fn):
                 return str(cand)
-    return which_fn("npm")
+    eff_which = which_fn if which_fn is not None else shutil.which
+    return eff_which("npm")

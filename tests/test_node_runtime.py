@@ -9,11 +9,15 @@ import subprocess
 import tempfile
 import unittest
 
+from unittest.mock import patch
+
 from agent_pack.node_runtime import (
+    COMPLIANT_NODE_FLOORS,
     MIN_NODE_MAJOR,
     NODE_PROBE_EXPR,
     NODE_PROBE_TIMEOUT_SECONDS,
     WINDOWS_CREATE_NO_WINDOW,
+    is_compliant_node_version,
     is_trusted_node_path,
     is_valid_configured_node_bin,
     parse_node_version,
@@ -239,13 +243,13 @@ class NodeRuntimeTests(unittest.TestCase):
         def _fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             calls.append((argv, dict(kwargs)))
             return subprocess.CompletedProcess(
-                argv, 0, stdout=json.dumps({"v": "v22.15.0", "e": str(pf_node)}), stderr=""
+                argv, 0, stdout=json.dumps({"v": "v22.23.4", "e": str(pf_node)}), stderr=""
             )
 
         res = probe_node_candidate(pf_node, run_fn=_fake_run, **common)
         self.assertIsNotNone(res)
         assert res is not None
-        self.assertEqual(res.version, (22, 15, 0))
+        self.assertEqual(res.version, (22, 23, 4))
         self.assertEqual(res.path, pf_node)
         self.assertEqual(len(calls), 1)
         argv, kw = calls[0]
@@ -260,22 +264,28 @@ class NodeRuntimeTests(unittest.TestCase):
         self_uid = 501
         root = Path("/opt/homebrew")
         link_v22 = root / "bin" / "node"
-        cellar_v22 = root / "Cellar" / "node@22" / "22.14.0" / "bin" / "node"
+        cellar_v22 = root / "Cellar" / "node@22" / "22.23.4" / "bin" / "node"
         v20 = root / "opt" / "node@20" / "bin" / "node"
+        v22_old = root / "opt" / "node@22-old" / "bin" / "node"
+        v24_old = root / "opt" / "node@24-old" / "bin" / "node"
         v24 = root / "opt" / "node@24" / "bin" / "node"
+        v25_odd = root / "opt" / "node@25-odd" / "bin" / "node"
         prerelease = root / "opt" / "node@25" / "bin" / "node"
         trampoline = root / "opt" / "trampoline" / "bin" / "node"
         untrusted = Path("/tmp/attacker/node")
 
         resolve_map = {link_v22: cellar_v22}
         versions = {
-            cellar_v22: ("v22.14.0", str(cellar_v22)),
+            cellar_v22: ("v22.23.4", str(cellar_v22)),
             v20: ("v20.19.0", str(v20)),
-            v24: ("v24.2.1", str(v24)),
+            v22_old: ("v22.23.3", str(v22_old)),
+            v24_old: ("v24.23.9", str(v24_old)),
+            v24: ("v24.24.0", str(v24)),
+            v25_odd: ("v25.2.1", str(v25_odd)),
             prerelease: ("v25.0.0-nightly", str(prerelease)),
-            trampoline: ("v26.0.0", "/tmp/evil/node"),
+            trampoline: ("v26.15.1", "/tmp/evil/node"),
         }
-        all_files = {cellar_v22, v20, v24, prerelease, trampoline, untrusted}
+        all_files = {cellar_v22, v20, v22_old, v24_old, v24, v25_odd, prerelease, trampoline, untrusted}
 
         def _stat(p: Path) -> os.stat_result:
             if p in all_files:
@@ -307,25 +317,117 @@ class NodeRuntimeTests(unittest.TestCase):
         )
 
         # Untrusted candidate must NEVER be executed; trampoline execPath in /tmp rejected;
-        # v20 (< 22) and prerelease rejected; v24 beats v22; symlink deduplicated against cellar_v22.
+        # v20 (< 22), below-floor v22.23.3/v24.23.9, odd v25.2.1, and prerelease rejected;
+        # compliant v24.24.0 beats v22.23.4; symlink deduplicated against cellar_v22.
         best = resolve_trusted_node(
-            candidates=[untrusted, v20, link_v22, cellar_v22, prerelease, trampoline, v24],
+            candidates=[untrusted, v20, v22_old, v24_old, link_v22, cellar_v22, v25_odd, prerelease, trampoline, v24],
             min_major=MIN_NODE_MAJOR,
             **common,
         )
         self.assertIsNotNone(best)
         assert best is not None
         self.assertEqual(best.path, v24)
-        self.assertEqual(best.version, (24, 2, 1))
+        self.assertEqual(best.version, (24, 24, 0))
         self.assertNotIn(str(untrusted), probed_bins)
         self.assertEqual(probed_bins.count(str(cellar_v22)), 1)
 
-        # When only link_v22 + cellar_v22 exist, stable symlink path is preserved.
-        only_v22 = resolve_trusted_node(candidates=[link_v22, cellar_v22], **common)
-        self.assertIsNotNone(only_v22)
-        assert only_v22 is not None
-        self.assertEqual(only_v22.path, link_v22)
-        self.assertEqual(only_v22.exec_path, cellar_v22)
+        # Odd v25.2.1 must never beat compliant v22.23.4, and stable symlink path is preserved.
+        only_v22_and_odd = resolve_trusted_node(candidates=[link_v22, cellar_v22, v25_odd], **common)
+        self.assertIsNotNone(only_v22_and_odd)
+        assert only_v22_and_odd is not None
+        self.assertEqual(only_v22_and_odd.path, link_v22)
+        self.assertEqual(only_v22_and_odd.exec_path, cellar_v22)
+        self.assertEqual(only_v22_and_odd.version, (22, 23, 4))
+
+    def test_compliance_floors_match_lts_policy(self) -> None:
+        self.assertEqual(COMPLIANT_NODE_FLOORS, {22: (22, 23, 4), 24: (24, 24, 0), 26: (26, 15, 1)})
+        for good in ((22, 23, 4), (22, 24, 0), (24, 24, 0), (26, 15, 1), (28, 0, 0)):
+            ok, reason = is_compliant_node_version(good)
+            self.assertTrue(ok, f"expected {good} compliant, got {reason}")
+        for bad in ((20, 19, 0), (22, 23, 3), (23, 11, 0), (24, 23, 9), (25, 2, 1), (26, 15, 0), (27, 0, 0)):
+            ok, _reason = is_compliant_node_version(bad)
+            self.assertFalse(ok, f"expected {bad} non-compliant")
+
+    def test_linux_pam_umask_usergroups_allows_private_egid_and_rejects_shared_or_root(self) -> None:
+        euid = 54321
+        private_egid = 54321
+        shared_gid = 100
+        nvm_root = Path("/home/alice/.nvm")
+        nvm_bin = nvm_root / "versions" / "node" / "v22.23.4" / "bin" / "node"
+
+        def _stat_usergroup(p: Path) -> os.stat_result:
+            if p == nvm_bin:
+                return _fake_stat(stat.S_IFREG | 0o775, uid=euid, gid=private_egid)
+            if str(p).startswith("/home/alice"):
+                return _fake_stat(stat.S_IFDIR | 0o775, uid=euid, gid=private_egid)
+            return _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0)
+
+        common = dict(
+            platform="linux",
+            home=Path("/home/alice"),
+            cwd=Path("/workspace"),
+            temp_dirs=[Path("/tmp")],
+            trusted_roots=[nvm_root],
+            access_fn=lambda _p, _m: True,
+            getuid_fn=lambda: euid,
+            getgid_fn=lambda: private_egid,
+            trusted_group_gids={0},
+            resolve_fn=lambda p: p,
+        )
+
+        class _FakeGrp:
+            def __init__(self, name: str, mem: list[str]) -> None:
+                self.gr_name = name
+                self.gr_mem = mem
+
+        class _FakePwd:
+            def __init__(self, name: str) -> None:
+                self.pw_name = name
+
+        # 1. Linux UPG (alice:alice, gr_mem=[]) with 0775 -> trusted.
+        with patch("grp.getgrgid", return_value=_FakeGrp("alice", [])), \
+             patch("pwd.getpwuid", return_value=_FakePwd("alice")):
+            self.assertEqual(is_trusted_node_path(nvm_bin, stat_fn=_stat_usergroup, **common), nvm_bin)
+
+        # 2. Group has another member (gr_mem=["bob"]) -> rejected.
+        with patch("grp.getgrgid", return_value=_FakeGrp("alice", ["bob"])), \
+             patch("pwd.getpwuid", return_value=_FakePwd("alice")):
+            self.assertIsNone(is_trusted_node_path(nvm_bin, stat_fn=_stat_usergroup, **common))
+
+        # 3. Shared primary group (gr_name="users" != "alice") -> rejected.
+        with patch("grp.getgrgid", return_value=_FakeGrp("users", [])), \
+             patch("pwd.getpwuid", return_value=_FakePwd("alice")):
+            self.assertIsNone(is_trusted_node_path(nvm_bin, stat_fn=_stat_usergroup, **common))
+
+        # 4. Root-owned 0775 dir with user's private egid -> rejected (only st_uid == euid allowed).
+        def _stat_root_owned_dir(p: Path) -> os.stat_result:
+            if p == nvm_root:
+                return _fake_stat(stat.S_IFDIR | 0o775, uid=0, gid=private_egid)
+            return _stat_usergroup(p)
+
+        with patch("grp.getgrgid", return_value=_FakeGrp("alice", [])), \
+             patch("pwd.getpwuid", return_value=_FakePwd("alice")):
+            self.assertIsNone(is_trusted_node_path(nvm_bin, stat_fn=_stat_root_owned_dir, **common))
+
+        # 5. euid == 0 must NOT bypass group-writable check via egid.
+        self.assertIsNone(
+            is_trusted_node_path(
+                nvm_bin,
+                stat_fn=lambda p: _fake_stat(
+                    (stat.S_IFREG if p == nvm_bin else stat.S_IFDIR) | 0o775, uid=0, gid=shared_gid
+                ),
+                **{**common, "getuid_fn": lambda: 0, "getgid_fn": lambda: shared_gid},
+            )
+        )
+
+        # 6. macOS must NOT allow 0775 owned by euid:egid (shared staff group).
+        self.assertIsNone(
+            is_trusted_node_path(
+                nvm_bin,
+                stat_fn=_stat_usergroup,
+                **{**common, "platform": "macos"},
+            )
+        )
 
     def test_probe_handles_timeout_bad_json_and_nonzero_exit(self) -> None:
         self_uid = 501
@@ -464,8 +566,11 @@ class NodeRuntimeTests(unittest.TestCase):
         root = Path("/opt/pkg")
         bad_pre_os = root / "bad-pre-os" / "node"
         bad_pre_val = root / "bad-pre-val" / "node"
+        bad_pre_type = root / "bad-pre-type" / "node"
+        bad_symlink_loop = root / "bad-loop" / "node"
         bad_probe_uni = root / "bad-probe-uni" / "node"
         bad_probe_sub = root / "bad-probe-sub" / "node"
+        bad_deep_json = root / "bad-deep-json" / "node"
         bad_surrogate_exec = root / "bad-surrogate" / "node"
         bad_post_val = root / "bad-post-val" / "node"
         bad_bytes_out = root / "bad-bytes" / "node"
@@ -474,8 +579,11 @@ class NodeRuntimeTests(unittest.TestCase):
         all_nodes = {
             bad_pre_os,
             bad_pre_val,
+            bad_pre_type,
+            bad_symlink_loop,
             bad_probe_uni,
             bad_probe_sub,
+            bad_deep_json,
             bad_surrogate_exec,
             bad_post_val,
             bad_bytes_out,
@@ -487,11 +595,18 @@ class NodeRuntimeTests(unittest.TestCase):
                 raise OSError("EIO on broken mount")
             if p == bad_pre_val:
                 raise ValueError("bad path value")
+            if p == bad_pre_type:
+                raise TypeError("unexpected stat type")
             if p == root / "post-crash" / "node":
                 raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
             if p in all_nodes:
                 return _fake_stat(stat.S_IFREG | 0o755, uid=self_uid, gid=0)
             return _fake_stat(stat.S_IFDIR | 0o755, uid=0, gid=0)
+
+        def _resolve(p: Path) -> Path:
+            if p == bad_symlink_loop:
+                raise RuntimeError(f"Symlink loop from {p}")
+            return p
 
         seen_encoding: list[tuple[object, object]] = []
 
@@ -502,20 +617,23 @@ class NodeRuntimeTests(unittest.TestCase):
                 raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
             if exe == bad_probe_sub:
                 raise subprocess.SubprocessError("boom")
+            if exe == bad_deep_json:
+                # Deeply nested JSON triggers RecursionError in json.loads.
+                return subprocess.CompletedProcess(argv, 0, stdout=("[" * 5000) + ("]" * 5000), stderr="")
             if exe == bad_surrogate_exec:
                 # Valid JSON containing an unpaired UTF-16 surrogate in execPath.
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout='{"v":"v24.0.0","e":"/opt/pkg/good/bin/node\\ud800"}', stderr=""
+                    argv, 0, stdout='{"v":"v24.24.0","e":"/opt/pkg/good/bin/node\\ud800"}', stderr=""
                 )
             if exe == bad_post_val:
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout=json.dumps({"v": "v24.0.0", "e": "/opt/pkg/post-crash/node"}), stderr=""
+                    argv, 0, stdout=json.dumps({"v": "v24.24.0", "e": "/opt/pkg/post-crash/node"}), stderr=""
                 )
             if exe == bad_bytes_out:
                 return subprocess.CompletedProcess(argv, 0, stdout=b"\xff\xfenot-utf8", stderr=b"")
             if exe == good_node:
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout=json.dumps({"v": "v22.14.0", "e": str(good_node)}), stderr=""
+                    argv, 0, stdout=json.dumps({"v": "v22.23.4", "e": str(good_node)}), stderr=""
                 )
             raise AssertionError(f"Unexpected candidate: {exe}")
 
@@ -523,9 +641,12 @@ class NodeRuntimeTests(unittest.TestCase):
             candidates=[
                 bad_pre_os,
                 bad_pre_val,
+                bad_pre_type,
+                bad_symlink_loop,
                 Path("/opt/pkg/\ud800/node"),
                 bad_probe_uni,
                 bad_probe_sub,
+                bad_deep_json,
                 bad_surrogate_exec,
                 bad_post_val,
                 bad_bytes_out,
@@ -540,15 +661,33 @@ class NodeRuntimeTests(unittest.TestCase):
             access_fn=lambda _p, _m: True,
             getuid_fn=lambda: self_uid,
             trusted_group_gids={0},
-            resolve_fn=lambda p: p,
+            resolve_fn=_resolve,
             run_fn=_fake_run,  # type: ignore[arg-type]
         )
         self.assertIsNotNone(best)
         assert best is not None
         self.assertEqual(best.path, good_node)
-        self.assertEqual(best.version, (22, 14, 0))
+        self.assertEqual(best.version, (22, 23, 4))
         self.assertTrue(seen_encoding)
         self.assertTrue(all(enc == "utf-8" and err == "replace" for enc, err in seen_encoding))
+
+        # Real filesystem symlink loop on Path.resolve(strict=True) is safely contained (Py 3.11-3.13+).
+        with tempfile.TemporaryDirectory() as td:
+            loop_dir = Path(td)
+            link_a = loop_dir / "node_a"
+            link_b = loop_dir / "node_b"
+            link_a.symlink_to(link_b)
+            link_b.symlink_to(link_a)
+            self.assertIsNone(
+                is_trusted_node_path(
+                    link_a,
+                    platform="linux",
+                    home=Path("/home/dev"),
+                    cwd=Path("/workspace"),
+                    temp_dirs=[],
+                    trusted_roots=[loop_dir],
+                )
+            )
 
 
 if __name__ == "__main__":

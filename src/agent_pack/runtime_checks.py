@@ -18,24 +18,27 @@ import sys
 from typing import Any, Callable
 
 from . import upgrade as upgrade_mod
+from .apply import _global_node_config, enabled_node_dependent_sidecars
+from .node_runtime import (
+    COMPLIANT_NODE_FLOORS as COMPLIANT_NODE_FLOORS,
+    _is_absolute_path,
+    is_compliant_node_version,
+    parse_node_version,
+    resolve_trusted_node,
+)
 from .pack import LocalConfig, RenderedPack
 from .platform import default_service_dir, detect_platform
 from .upgrade import (
     _dist_version_and_sha,
     _fetch_repo_version_and_sha,
     is_outdated,
-    parse_semver,
 )
 
 AGENT_PACK_REPO = "bkrabach/constellation-assistant-packs"
 TEAMS_WORKIQ_REPO = "bkrabach/amplifier-acp-teams-workiq"
 
-# Minimum compliant Node.js patch versions by supported even major line.
-COMPLIANT_NODE_FLOORS: dict[int, tuple[int, int, int]] = {
-    22: (22, 23, 4),
-    24: (24, 24, 0),
-    26: (26, 15, 1),
-}
+# Re-export unified Node.js compliance predicate for backwards compatibility.
+_is_compliant_node_version = is_compliant_node_version
 
 
 def _extract_command_and_args(argv: list[str]) -> tuple[str | None, list[str]]:
@@ -174,55 +177,51 @@ def check_workiq_service(
     }
 
 
-def _is_compliant_node_version(ver: tuple[int, ...]) -> tuple[bool, str]:
-    if len(ver) < 3:
-        return False, "unrecognized version format"
-    major, minor, patch = ver[0], ver[1], ver[2]
-    if major in COMPLIANT_NODE_FLOORS:
-        floor = COMPLIANT_NODE_FLOORS[major]
-        if (major, minor, patch) >= floor:
-            return True, ""
-        return False, f"below v{floor[0]}.{floor[1]}.{floor[2]} floor for Node {major}.x"
-    if major >= 28 and major % 2 == 0:
-        return True, ""
-    if major < 22:
-        return False, "EOL major (< 22)"
-    return False, f"non-LTS odd major ({major}.x)"
-
-
-def check_node_runtime(
+def _effective_node_bins_for_sidecars(
     local: LocalConfig,
     rendered: RenderedPack,
-    *,
-    timeout_s: float = 5.0,
-) -> dict[str, Any] | None:
-    """Verify configured `node_bin` (or PATH `node` when Node sidecars are enabled) exists and meets floor."""
-    uses_node_sidecar = any(sid in rendered.sidecars for sid in ("ado", "azure_readonly"))
-    if not local.node_bin and not uses_node_sidecar:
-        return None
+    node_sids: list[str],
+) -> tuple[list[tuple[str, str]], bool]:
+    """Return ``(configured_entries, needs_host_node)`` scoped strictly to effective sidecars.
 
-    node_bin = local.node_bin or shutil.which("node")
-    remedy = (
-        "Install/upgrade a compliant Node runtime (22.23.4+, 24.24.0+, or 26.15.1+, e.g. `brew upgrade node`), "
-        f"set `[tools] node_bin` in local.toml, and run `agent-pack apply --instance {local.slug}`."
-    )
-    if not node_bin:
-        return {
-            "name": "node_runtime",
-            "ok": False,
-            "optional": True,
-            "detail": "No `node` executable found on PATH for enabled Node MCP sidecars",
-            "remedy": remedy,
-        }
-    node_path = Path(node_bin).expanduser()
+    An unused global ``[tools].node_bin`` is excluded when every enabled Node-dependent
+    sidecar supplies its own per-integration ``node_bin`` override.
+    """
+    entries: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    needs_host = False
+    global_path, global_key = _global_node_config(local)
+
+    def _add(label: str, path_str: str) -> None:
+        key = (label, path_str)
+        if key not in seen:
+            seen.add(key)
+            entries.append(key)
+
+    for sid in node_sids:
+        ucfg = rendered.sidecars[sid].get("user_config") or {}
+        raw_override = str(ucfg.get("node_bin") or "").strip()
+        if raw_override:
+            _add(f"[integrations.{sid}_config].node_bin", str(Path(raw_override).expanduser()))
+        elif global_path:
+            _add(global_key, global_path)
+        else:
+            needs_host = True
+    return entries, needs_host
+
+
+def _probe_configured_node(
+    label: str,
+    path_str: str,
+    *,
+    windows: bool,
+    timeout_s: float,
+) -> tuple[bool, str]:
+    node_path = Path(path_str).expanduser()
+    if not _is_absolute_path(node_path, windows=windows):
+        return False, f"Configured {label} ({path_str}) must be an absolute path"
     if not node_path.is_file():
-        return {
-            "name": "node_runtime",
-            "ok": False,
-            "optional": True,
-            "detail": f"Configured [tools] node_bin does not exist: {node_bin}",
-            "remedy": remedy,
-        }
+        return False, f"Configured {label} does not exist: {path_str}"
     try:
         proc = subprocess.run(
             [str(node_path), "--version"],
@@ -231,38 +230,73 @@ def check_node_runtime(
             timeout=min(timeout_s, 5.0),
         )
     except Exception as exc:
-        return {
-            "name": "node_runtime",
-            "ok": False,
-            "optional": True,
-            "detail": f"Failed running {node_bin} --version ({exc})",
-            "remedy": remedy,
-        }
+        return False, f"Failed running {label}={path_str} --version ({exc})"
     raw_ver = (proc.stdout or proc.stderr).strip()
-    parsed = parse_semver(raw_ver)
+    parsed = parse_node_version(raw_ver)
     if proc.returncode != 0 or parsed is None:
-        return {
-            "name": "node_runtime",
-            "ok": False,
-            "optional": True,
-            "detail": f"Could not determine Node version from {node_bin} ({raw_ver[:80] or 'exit ' + str(proc.returncode)})",
-            "remedy": remedy,
-        }
-    ok, reason = _is_compliant_node_version(parsed)
+        return (
+            False,
+            f"Could not determine Node version from {label}={path_str} ({raw_ver[:80] or 'exit ' + str(proc.returncode)})",
+        )
+    ok, reason = is_compliant_node_version(parsed)
     ver_str = ".".join(str(p) for p in parsed[:3])
     if not ok:
+        return False, f"Node v{ver_str} ({label}={path_str}) is {reason}"
+    return True, f"Node v{ver_str} ({label}={path_str})"
+
+
+def check_node_runtime(
+    local: LocalConfig,
+    rendered: RenderedPack,
+    *,
+    timeout_s: float = 5.0,
+    platform_override: str | None = None,
+) -> dict[str, Any] | None:
+    """Verify effective Node.js runtime(s) for enabled Node-dependent sidecars exist and meet floors."""
+    plat = detect_platform(platform_override)
+    node_sids = enabled_node_dependent_sidecars(local, rendered, platform=plat)
+    if not node_sids:
+        return None
+
+    entries, needs_host = _effective_node_bins_for_sidecars(local, rendered, node_sids)
+    remedy = (
+        "Install/upgrade a compliant Node.js 22+ LTS runtime (22.23.4+, 24.24.0+, or 26.15.1+, "
+        "e.g. `brew upgrade node`), update or remove any stale node_bin in local.toml, "
+        f"and run `agent-pack apply --instance {local.slug}`."
+    )
+
+    failures: list[str] = []
+    successes: list[str] = []
+    windows = plat == "windows"
+    for label, path_str in entries:
+        ok, detail = _probe_configured_node(label, path_str, windows=windows, timeout_s=timeout_s)
+        (successes if ok else failures).append(detail)
+
+    if needs_host:
+        host_node = resolve_trusted_node(platform=plat, timeout_s=min(timeout_s, 5.0))
+        if host_node is not None:
+            successes.append(f"Node {host_node.version_str} ({host_node.path})")
+        else:
+            which_node = shutil.which("node")
+            if which_node:
+                ok, detail = _probe_configured_node("PATH node", which_node, windows=windows, timeout_s=timeout_s)
+                (successes if ok else failures).append(detail)
+            else:
+                failures.append("No compliant `node` executable found on host for enabled Node MCP sidecars")
+
+    if failures:
         return {
             "name": "node_runtime",
             "ok": False,
             "optional": True,
-            "detail": f"Node v{ver_str} ({node_bin}) is {reason}",
+            "detail": "; ".join(failures),
             "remedy": remedy,
         }
     return {
         "name": "node_runtime",
         "ok": True,
         "optional": True,
-        "detail": f"Node v{ver_str} ({node_bin})",
+        "detail": "; ".join(successes),
     }
 
 

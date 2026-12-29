@@ -145,6 +145,10 @@ class RuntimeChecksTests(unittest.TestCase):
             self.assertTrue(res_ok["ok"])
             self.assertIn("v26.15.1", res_ok["detail"])
 
+            # 5. Unused dead [tools].node_bin when no managed Node sidecar needs it -> skipped (None).
+            local_unused, _ = _make_local(root, '[tools]\nnode_bin = "/nonexistent/node"\n\n[integrations]\nworkiq = false\n')
+            self.assertIsNone(check_node_runtime(local_unused, render_pack(pack, local_unused)))
+
     def test_agent_pack_install_flags_non_editable_outdated_and_editable_behind(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
