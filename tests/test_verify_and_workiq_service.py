@@ -602,6 +602,109 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             # 5. Loopback server.public_url defaulted automatically
             self.assertEqual(ai_cfg["config"]["server"]["public_url"], "https://127.0.0.1:45567")
 
+    def test_managed_workiq_service_prefers_native_binary_and_account_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home, vigil_home, cfg_root, svc_dir = root / "ai", root / "vigil", root / "cfg", root / "svc"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            (vigil_home / "secrets").mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text('[daemon]\ninterval = 3600\n', encoding="utf-8")
+            native_bin = ai_home / "tools" / "workiq-mcp" / "node_modules" / "@microsoft" / "workiq" / "bin" / "osx-arm64" / "workiq"
+            native_bin.parent.mkdir(parents=True)
+            native_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\n'
+                f'repo_path = "{REPO_ROOT}"\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = "{ai_home}"\n'
+                f'vigil_home = "{vigil_home}"\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = "/custom/node/bin/node"\n\n'
+                f'[integrations]\nworkiq = true\n\n'
+                f'[integrations.workiq_config]\nmanage_service = true\nport = 47910\naccount = "upn@example.com"\n',
+                encoding="utf-8",
+            )
+
+            with patch("agent_pack.apply.py_platform.machine", return_value="arm64"):
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+            parsed = plistlib.loads((svc_dir / "io.constellation.nova-workiq-mcp-bridge.plist").read_bytes())
+            argv = parsed["ProgramArguments"]
+            self.assertIn(str(native_bin), argv)
+            self.assertNotIn("/custom/node/bin/node", argv)
+            self.assertIn("upn@example.com", argv)
+
+    def test_probe_mcp_endpoint_fails_on_jsonrpc_error_and_workiq_health_auth_required(self) -> None:
+        class _FakeResp:
+            def __init__(self, payload: dict, status: int = 200) -> None:
+                self.status = status
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            auth_file = Path(td) / "auth"
+            auth_file.write_text("Bearer tok", encoding="utf-8")
+
+            # 1. JSON-RPC error (e.g. missing node binary) must fail, never pass as 0 tools.
+            err_payload = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "Failed to spawn: ENOENT"}}
+            with patch("urllib.request.urlopen", return_value=_FakeResp(err_payload)):
+                res = _probe_mcp_endpoint("workiq", "http://127.0.0.1:47910/mcp", auth_file, optional=False, timeout_s=5.0)
+            self.assertFalse(res.ok)
+            self.assertIn("ENOENT", res.detail)
+
+            # 2. Bridge /health auth_required surfaces clearly on mcp:workiq probe.
+            tools_payload = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "fetch"}]}}
+            health_payload = {
+                "status": "ok",
+                "upstream_ready": True,
+                "auth_required": True,
+                "last_error": {"message": "WorkIQ re-authentication required", "remedy": "Run workiq auth login"},
+            }
+            with patch("urllib.request.urlopen", side_effect=[_FakeResp(tools_payload), _FakeResp(health_payload)]):
+                res_auth = _probe_mcp_endpoint("workiq", "http://127.0.0.1:47910/mcp", auth_file, optional=False, timeout_s=5.0)
+            self.assertFalse(res_auth.ok)
+            self.assertIn("re-authentication required", res_auth.detail)
+            self.assertIn("workiq auth login", res_auth.remedy)
+
+            # 3. _probe_workiq_live_auth surfaces JSON-RPC auth error cleanly.
+            live_err = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "error": {
+                    "code": -32002,
+                    "message": "WorkIQ re-authentication required: AADSTS530084",
+                    "data": {"auth_required": True, "remedy": "Run workiq auth login in work profile"},
+                },
+            }
+            with patch("urllib.request.urlopen", return_value=_FakeResp(live_err)):
+                res_live = _probe_workiq_live_auth("http://127.0.0.1:47910/mcp", auth_file, timeout_s=5.0)
+            self.assertFalse(res_live.ok)
+            self.assertIn("530084", res_live.detail)
+            self.assertIn("work profile", res_live.remedy)
+
 
 if __name__ == "__main__":
     unittest.main()

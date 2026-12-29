@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform as py_platform
 import re
 import secrets
 import shutil
@@ -1254,6 +1255,22 @@ def _prepend_bin_to_path(bin_path: str, path_env: str, platform: str) -> str:
     return sep.join(parts)
 
 
+def _resolve_workiq_native_bin(workiq_js: Path, platform: str) -> Path | None:
+    """Return the sibling native WorkIQ executable next to ``workiq.js`` when installed."""
+    machine = py_platform.machine().lower()
+    is_arm = machine in ("arm64", "aarch64")
+    if platform == "macos":
+        subdir, exe = ("osx-arm64" if is_arm else "osx-x64"), "workiq"
+    elif platform == "windows":
+        subdir, exe = ("win-arm64" if is_arm else "win-x64"), "workiq.exe"
+    elif platform == "linux":
+        subdir, exe = ("linux-arm64" if is_arm else "linux-x64"), "workiq"
+    else:
+        return None
+    candidate = workiq_js.parent / subdir / exe
+    return candidate if candidate.is_file() else None
+
+
 def _build_sidecar_defs(
     local: LocalConfig,
     rendered: RenderedPack,
@@ -1279,19 +1296,35 @@ def _build_sidecar_defs(
             auth_bytes = (secrets_dir / auth_name).read_bytes()
             _private_write_bytes(vigil_secrets / auth_name, auth_bytes, 0o600)
         wiq_node = str(ucfg.get("node_bin") or node_bin)
-        wiq_js = str(ucfg.get("workiq_js") or (tools_dir / "workiq-mcp" / str(spec.get("entrypoint") or "node_modules/@microsoft/workiq/bin/workiq.js")))
-        wiq_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(wiq_node, base_path, platform)}
-        args = [
-            bridge_bin, "serve",
-            "--host", "127.0.0.1",
-            "--port", str(spec["port"]),
-            "--token-file", str(secrets_dir / tok_name),
-            "--command", wiq_node,
-            "--arg", wiq_js,
-            "--arg", "mcp",
-        ]
-        if local.owner_email:
-            args.extend(["--arg", "--account", "--arg", local.owner_email])
+        wiq_js_path = Path(
+            str(ucfg.get("workiq_js") or (tools_dir / "workiq-mcp" / str(spec.get("entrypoint") or "node_modules/@microsoft/workiq/bin/workiq.js")))
+        )
+        explicit_bin = str(ucfg.get("workiq_bin") or "").strip()
+        native_bin = Path(explicit_bin).expanduser() if explicit_bin else _resolve_workiq_native_bin(wiq_js_path, platform)
+        if native_bin is not None:
+            wiq_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(str(native_bin), base_path, platform)}
+            args = [
+                bridge_bin, "serve",
+                "--host", "127.0.0.1",
+                "--port", str(spec["port"]),
+                "--token-file", str(secrets_dir / tok_name),
+                "--command", str(native_bin),
+                "--arg", "mcp",
+            ]
+        else:
+            wiq_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(wiq_node, base_path, platform)}
+            args = [
+                bridge_bin, "serve",
+                "--host", "127.0.0.1",
+                "--port", str(spec["port"]),
+                "--token-file", str(secrets_dir / tok_name),
+                "--command", wiq_node,
+                "--arg", str(wiq_js_path),
+                "--arg", "mcp",
+            ]
+        wiq_account = str(ucfg.get("account") or local.owner_email or "").strip()
+        if wiq_account:
+            args.extend(["--arg", "--account", "--arg", wiq_account])
         args.extend(["--arg", "--log-level", "--arg", "None"])
         defs["workiq"] = ServiceDef(
             name=f"agent-pack-{local.slug}-workiq-mcp",

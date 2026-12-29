@@ -215,6 +215,20 @@ def _check_vigil_acp(local: LocalConfig, vigil_bin: Path, timeout_s: float) -> C
         return CheckResult(name="vigil_acp", ok=False, detail=f"ACP handshake failed: {exc}")
 
 
+def _probe_bridge_health(url: str, timeout_s: float) -> dict[str, Any] | None:
+    """Query sibling ``/health`` endpoint on a local MCP bridge when available."""
+    if not url.endswith("/mcp"):
+        return None
+    health_url = url[:-4] + "/health"
+    req = urllib.request.Request(health_url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=min(timeout_s, 3.0)) as resp:
+            doc = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
 def _probe_mcp_endpoint(name: str, url: str, auth_file: Path, optional: bool, timeout_s: float) -> CheckResult:
     headers = {
         "Content-Type": "application/json",
@@ -234,6 +248,23 @@ def _probe_mcp_endpoint(name: str, url: str, auth_file: Path, optional: bool, ti
                     body = line[5:].strip()
                     break
             data = json.loads(body)
+            if isinstance(data.get("error"), dict):
+                err = data["error"]
+                err_data = err.get("data") if isinstance(err.get("data"), dict) else {}
+                err_msg = str(err.get("message") or err)[:220]
+                remedy = str(err_data.get("remedy") or "") or (
+                    "Check `workiq-mcp-bridge` logs and upstream command/auth."
+                    if name == "workiq"
+                    else f"Check `{name}` sidecar logs on {url}."
+                )
+                return CheckResult(name=f"mcp:{name}", ok=False, detail=f"MCP error: {err_msg}", remedy=remedy, optional=optional)
+            if name == "workiq":
+                health = _probe_bridge_health(url, timeout_s)
+                if health and health.get("auth_required"):
+                    last_err = health.get("last_error") if isinstance(health.get("last_error"), dict) else {}
+                    detail = str(last_err.get("message") or "WorkIQ bridge reports re-authentication is required")[:220]
+                    remedy = str(last_err.get("remedy") or "Run `workiq auth login --account <email>` in your work browser profile, then retry.")
+                    return CheckResult(name=f"mcp:{name}", ok=False, detail=detail, remedy=remedy, optional=optional)
             tools = (data.get("result") or {}).get("tools") or []
             suffix = "; transport/discovery only — pass --live-auth to verify M365 auth" if name == "workiq" else ""
             return CheckResult(name=f"mcp:{name}", ok=True, detail=f"HTTP {resp.status} ({len(tools)} tools{suffix})", optional=optional)
@@ -280,6 +311,12 @@ def _probe_workiq_live_auth(url: str, auth_file: Path, timeout_s: float) -> Chec
                     body = line[5:].strip()
                     break
             doc = json.loads(body)
+            if isinstance(doc.get("error"), dict):
+                err = doc["error"]
+                err_data = err.get("data") if isinstance(err.get("data"), dict) else {}
+                err_msg = str(err.get("message") or err)[:220]
+                err_remedy = str(err_data.get("remedy") or "") or remedy
+                return CheckResult(name="workiq_live_auth", ok=False, detail=f"WorkIQ MCP error: {err_msg}", remedy=err_remedy)
             res = doc.get("result") or {}
             if res.get("isError"):
                 return CheckResult(name="workiq_live_auth", ok=False, detail=f"WorkIQ tool error: {str(res.get('content'))[:180]}", remedy=remedy)
