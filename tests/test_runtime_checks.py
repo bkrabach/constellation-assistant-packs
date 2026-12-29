@@ -138,12 +138,17 @@ class RuntimeChecksTests(unittest.TestCase):
             self.assertFalse(res_odd["ok"])
             self.assertIn("non-LTS", res_odd["detail"])
 
-            # 4. Compliant Node 26.15.1 -> passes.
-            with patch("agent_pack.runtime_checks.subprocess.run", return_value=_Proc("v26.15.1\n")):
+            # 4. Compliant Node 26.15.1 -> passes (and verifies explicit UTF-8 replacement decoding).
+            with patch("agent_pack.runtime_checks.subprocess.run", return_value=_Proc("v26.15.1\n")) as m_run:
                 res_ok = check_node_runtime(local_node, rendered)
             assert res_ok is not None
             self.assertTrue(res_ok["ok"])
             self.assertIn("v26.15.1", res_ok["detail"])
+            self.assertEqual(m_run.call_count, 1)
+            _, run_kwargs = m_run.call_args
+            self.assertEqual(run_kwargs.get("encoding"), "utf-8")
+            self.assertEqual(run_kwargs.get("errors"), "replace")
+            self.assertNotIn("text", run_kwargs)
 
             # 5. Unused dead [tools].node_bin when no managed Node sidecar needs it -> skipped (None).
             local_unused, _ = _make_local(root, '[tools]\nnode_bin = "/nonexistent/node"\n\n[integrations]\nworkiq = false\n')

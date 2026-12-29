@@ -36,7 +36,7 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
 
             custom_node = root / "custom-node22" / "bin" / "node"
             custom_node.parent.mkdir(parents=True)
-            custom_node.write_text("#!/bin/sh\n", encoding="utf-8")
+            custom_node.write_text("#!/bin/sh\necho v26.15.1\n", encoding="utf-8")
             custom_node.chmod(0o755)
 
             inst_cfg = cfg_root / "nova"

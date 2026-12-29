@@ -21,6 +21,7 @@ from agent_pack.node_runtime import (
     is_trusted_node_path,
     is_valid_configured_node_bin,
     parse_node_version,
+    probe_configured_node_version,
     probe_node_candidate,
     resolve_npm_for_node,
     resolve_trusted_node,
@@ -481,7 +482,7 @@ class NodeRuntimeTests(unittest.TestCase):
             bin_dir.mkdir(parents=True)
             node_bin = bin_dir / "node"
             npm_bin = bin_dir / "npm"
-            node_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            node_bin.write_text("#!/bin/sh\necho v26.15.1\n", encoding="utf-8")
             npm_bin.write_text("#!/bin/sh\n", encoding="utf-8")
             node_bin.chmod(0o755)
             npm_bin.chmod(0o755)
@@ -489,6 +490,22 @@ class NodeRuntimeTests(unittest.TestCase):
             self.assertTrue(is_valid_configured_node_bin(str(node_bin), platform="macos"))
             self.assertFalse(is_valid_configured_node_bin("node", platform="macos"))
             self.assertFalse(is_valid_configured_node_bin(str(root / "missing" / "node"), platform="macos"))
+
+            # Noncompliant or failing executable configured node_bin is rejected.
+            bad_odd = bin_dir / "node-v25"
+            bad_odd.write_text("#!/bin/sh\necho v25.0.0\n", encoding="utf-8")
+            bad_odd.chmod(0o755)
+            self.assertFalse(is_valid_configured_node_bin(str(bad_odd), platform="macos"))
+
+            bad_floor = bin_dir / "node-v22-old"
+            bad_floor.write_text("#!/bin/sh\necho v22.23.2\n", encoding="utf-8")
+            bad_floor.chmod(0o755)
+            self.assertFalse(is_valid_configured_node_bin(str(bad_floor), platform="macos"))
+
+            bad_empty = bin_dir / "node-empty"
+            bad_empty.write_text("#!/bin/sh\n", encoding="utf-8")
+            bad_empty.chmod(0o755)
+            self.assertFalse(is_valid_configured_node_bin(str(bad_empty), platform="macos"))
 
             # Sibling npm preferred over PATH npm.
             found = resolve_npm_for_node(node_bin, platform="macos", which_fn=lambda _: "/other/path/npm")
@@ -498,6 +515,102 @@ class NodeRuntimeTests(unittest.TestCase):
             npm_bin.unlink()
             fallback = resolve_npm_for_node(node_bin, platform="macos", which_fn=lambda _: "/other/path/npm")
             self.assertEqual(fallback, "/other/path/npm")
+
+    def test_probe_configured_node_version_enforces_compliance_and_hardened_probe_options(self) -> None:
+        win_env = {
+            "SYSTEMROOT": r"C:\Windows",
+            "COMSPEC": r"C:\Windows\System32\cmd.exe",
+            "NODE_OPTIONS": "--require /evil.js",
+        }
+        win_node = r"C:\Program Files\nodejs\node.exe"
+        calls: list[tuple[list[str], dict[str, object]]] = []
+
+        def _stat_reg(_p: Path) -> os.stat_result:
+            return _fake_stat(stat.S_IFREG | 0o755)
+
+        def _make_run(rc: int, out: object, err: object = ""):
+            def _run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[object]:
+                calls.append((list(argv), dict(kwargs)))
+                return subprocess.CompletedProcess(argv, rc, stdout=out, stderr=err)
+
+            return _run
+
+        ok_res = probe_configured_node_version(
+            win_node,
+            platform="windows",
+            home=Path(r"C:\Profiles\dev"),
+            env=win_env,
+            stat_fn=_stat_reg,
+            run_fn=_make_run(0, "v24.24.0\n"),  # type: ignore[arg-type]
+        )
+        self.assertTrue(ok_res.ok)
+        self.assertEqual(ok_res.version, (24, 24, 0))
+        self.assertEqual(ok_res.version_str, "v24.24.0")
+        self.assertEqual(len(calls), 1)
+        argv, kw = calls[0]
+        self.assertEqual(argv, [win_node, "--version"])
+        self.assertEqual(kw["encoding"], "utf-8")
+        self.assertEqual(kw["errors"], "replace")
+        self.assertEqual(kw["timeout"], NODE_PROBE_TIMEOUT_SECONDS)
+        self.assertEqual(kw["cwd"], r"C:\Program Files\nodejs")
+        self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kw["creationflags"], WINDOWS_CREATE_NO_WINDOW)
+        self.assertEqual(kw["env"]["PATH"], "")  # type: ignore[index]
+        self.assertNotIn("NODE_OPTIONS", kw["env"])  # type: ignore[operator]
+
+        odd_res = probe_configured_node_version(
+            win_node,
+            platform="windows",
+            env=win_env,
+            stat_fn=_stat_reg,
+            run_fn=_make_run(0, "v25.0.0\n"),  # type: ignore[arg-type]
+        )
+        self.assertFalse(odd_res.ok)
+        self.assertEqual(odd_res.version_str, "v25.0.0")
+        self.assertIn("v25.0.0", odd_res.reason)
+        self.assertIn("non-LTS", odd_res.reason)
+
+        floor_res = probe_configured_node_version(
+            win_node,
+            platform="windows",
+            env=win_env,
+            stat_fn=_stat_reg,
+            run_fn=_make_run(0, "v22.23.2\n"),  # type: ignore[arg-type]
+        )
+        self.assertFalse(floor_res.ok)
+        self.assertIn("v22.23.2", floor_res.reason)
+        self.assertIn("22.23.4", floor_res.reason)
+
+        bad_bytes_res = probe_configured_node_version(
+            win_node,
+            platform="windows",
+            env=win_env,
+            stat_fn=_stat_reg,
+            run_fn=_make_run(0, b"\xff\xfegarbage"),  # type: ignore[arg-type]
+        )
+        self.assertFalse(bad_bytes_res.ok)
+        self.assertIn("unrecognized", bad_bytes_res.reason)
+
+        exit_res = probe_configured_node_version(
+            win_node,
+            platform="windows",
+            env=win_env,
+            stat_fn=_stat_reg,
+            run_fn=_make_run(127, "", "dyld: library not loaded"),  # type: ignore[arg-type]
+        )
+        self.assertFalse(exit_res.ok)
+        self.assertIn("failed `--version`", exit_res.reason)
+        self.assertIn("library not loaded", exit_res.reason)
+
+        timeout_res = probe_configured_node_version(
+            win_node,
+            platform="windows",
+            env=win_env,
+            stat_fn=_stat_reg,
+            run_fn=lambda argv, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 5)),
+        )
+        self.assertFalse(timeout_res.ok)
+        self.assertIn("failed `--version`", timeout_res.reason)
 
     def test_posix_normpath_and_windows_systemroot_temp_tasks_exclusions(self) -> None:
         self_uid = 501

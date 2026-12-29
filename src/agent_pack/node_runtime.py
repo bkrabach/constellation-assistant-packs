@@ -66,6 +66,17 @@ class ResolvedNode:
     source: str = "trusted_host"
 
 
+@dataclass(frozen=True)
+class ConfiguredNodeProbe:
+    """Validation and compliance probe result for a user-configured ``node_bin``."""
+
+    ok: bool
+    path: Path | None = None
+    version: tuple[int, int, int] | None = None
+    version_str: str | None = None
+    reason: str = ""
+
+
 def parse_node_version(raw: str) -> tuple[int, int, int] | None:
     """Parse strict ``vMAJOR.MINOR.PATCH`` version strings; reject anything else."""
     if not isinstance(raw, str):
@@ -287,15 +298,106 @@ def is_valid_executable_path(
     return is_executable_file(candidate, platform=plat, stat_fn=stat_fn, access_fn=access_fn)
 
 
+def _decode_subprocess_stream(raw: object) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace").strip()
+    if isinstance(raw, str):
+        return raw.strip()
+    return ""
+
+
+def probe_configured_node_version(
+    path_str: str | Path | None,
+    *,
+    min_major: int = MIN_NODE_MAJOR,
+    timeout_s: float = NODE_PROBE_TIMEOUT_SECONDS,
+    platform: str | None = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    stat_fn: StatFn = os.stat,
+    access_fn: AccessFn = os.access,
+    run_fn: RunFn = subprocess.run,
+) -> ConfiguredNodeProbe:
+    """Validate that a configured ``node_bin`` is executable and meets Node.js compliance floors."""
+    raw = str(path_str or "").strip()
+    plat = detect_platform(platform)
+    if not raw or not is_valid_executable_path(raw, platform=plat, stat_fn=stat_fn, access_fn=access_fn):
+        return ConfiguredNodeProbe(ok=False, reason="is missing or not executable")
+
+    candidate = Path(raw).expanduser()
+    h = home if home is not None else Path.home()
+    e = env if env is not None else os.environ
+    probe_cwd = str(PureWindowsPath(str(candidate)).parent) if plat == "windows" else str(candidate.parent)
+    probe_kwargs: dict[str, object] = {
+        "capture_output": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_s,
+        "cwd": probe_cwd,
+        "env": _minimal_probe_env(plat, h, e),
+        "stdin": subprocess.DEVNULL,
+    }
+    if plat == "windows" and (sys.platform == "win32" or run_fn is not subprocess.run):
+        probe_kwargs["creationflags"] = WINDOWS_CREATE_NO_WINDOW
+
+    try:
+        proc = run_fn([str(candidate), "--version"], **probe_kwargs)
+    except _CANDIDATE_ERRORS as exc:
+        return ConfiguredNodeProbe(ok=False, path=candidate, reason=f"failed `--version` ({exc})")
+
+    stdout_text = _decode_subprocess_stream(proc.stdout)
+    stderr_text = _decode_subprocess_stream(proc.stderr)
+    if proc.returncode != 0:
+        detail = (stdout_text or stderr_text)[:80] or f"exit {proc.returncode}"
+        return ConfiguredNodeProbe(ok=False, path=candidate, reason=f"failed `--version` ({detail})")
+
+    parsed = parse_node_version(stdout_text)
+    if parsed is None:
+        detail = (stdout_text or stderr_text)[:80] or "empty output"
+        return ConfiguredNodeProbe(
+            ok=False,
+            path=candidate,
+            version_str=stdout_text or None,
+            reason=f"reported unrecognized Node version ({detail})",
+        )
+
+    compliant, comp_reason = is_compliant_node_version(parsed)
+    if parsed[0] < min_major or not compliant:
+        reason_detail = comp_reason or f"below minimum major {min_major}"
+        return ConfiguredNodeProbe(
+            ok=False,
+            path=candidate,
+            version=parsed,
+            version_str=stdout_text,
+            reason=f"reported noncompliant {stdout_text} ({reason_detail})",
+        )
+    return ConfiguredNodeProbe(ok=True, path=candidate, version=parsed, version_str=stdout_text, reason="")
+
+
 def is_valid_configured_node_bin(
     path_str: str | Path | None,
     *,
+    min_major: int = MIN_NODE_MAJOR,
+    timeout_s: float = NODE_PROBE_TIMEOUT_SECONDS,
     platform: str | None = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
     stat_fn: StatFn = os.stat,
     access_fn: AccessFn = os.access,
+    run_fn: RunFn = subprocess.run,
 ) -> bool:
-    """Return True if a configured ``node_bin`` is an absolute, existing, executable file."""
-    return is_valid_executable_path(path_str, platform=platform, stat_fn=stat_fn, access_fn=access_fn)
+    """Return True if a configured ``node_bin`` is an absolute, executable, compliant Node.js binary."""
+    return probe_configured_node_version(
+        path_str,
+        min_major=min_major,
+        timeout_s=timeout_s,
+        platform=platform,
+        home=home,
+        env=env,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        run_fn=run_fn,
+    ).ok
 
 
 def _is_in_disallowed_location(

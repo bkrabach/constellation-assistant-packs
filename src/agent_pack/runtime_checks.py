@@ -226,12 +226,26 @@ def _probe_configured_node(
         proc = subprocess.run(
             [str(node_path), "--version"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
             timeout=min(timeout_s, 5.0),
         )
     except Exception as exc:
         return False, f"Failed running {label}={path_str} --version ({exc})"
-    raw_ver = (proc.stdout or proc.stderr).strip()
+    raw_stdout = proc.stdout
+    raw_stderr = proc.stderr
+    stdout_text = (
+        raw_stdout.decode("utf-8", errors="replace")
+        if isinstance(raw_stdout, bytes)
+        else str(raw_stdout or "")
+    )
+    stderr_text = (
+        raw_stderr.decode("utf-8", errors="replace")
+        if isinstance(raw_stderr, bytes)
+        else str(raw_stderr or "")
+    )
+    raw_ver = (stdout_text or stderr_text).strip()
     parsed = parse_node_version(raw_ver)
     if proc.returncode != 0 or parsed is None:
         return (

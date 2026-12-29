@@ -21,10 +21,11 @@ from urllib.parse import urlparse
 
 from .node_runtime import (
     MIN_NODE_MAJOR,
+    ConfiguredNodeProbe,
     ResolvedNode,
     is_executable_file,
-    is_valid_configured_node_bin,
     is_valid_executable_path,
+    probe_configured_node_version,
     resolve_npm_for_node,
     resolve_trusted_node,
 )
@@ -1166,13 +1167,26 @@ def _global_node_config(local: LocalConfig) -> tuple[str, str]:
     return str(Path(local.node_bin).expanduser()), key
 
 
+def _probe_configured_node_cached(
+    path_str: str,
+    platform: str,
+    configured_node_cache: dict[str, ConfiguredNodeProbe],
+) -> ConfiguredNodeProbe:
+    key = path_str.lower() if platform == "windows" else path_str
+    if key not in configured_node_cache:
+        configured_node_cache[key] = probe_configured_node_version(path_str, platform=platform)
+    return configured_node_cache[key]
+
+
 def _resolve_npm_for_sidecars(
     local: LocalConfig,
     ucfgs: list[dict[str, Any]],
     platform: str,
     host_node_cache: dict[str, ResolvedNode | None],
+    configured_node_cache: dict[str, ConfiguredNodeProbe] | None = None,
 ) -> tuple[str | None, str | None]:
     """Return ``(npm_bin, paired_node_bin)`` preferring ``npm`` beside the resolved Node."""
+    cache = configured_node_cache if configured_node_cache is not None else {}
     candidate_nodes: list[str] = []
     for ucfg in ucfgs:
         raw = str(ucfg.get("node_bin") or "").strip()
@@ -1186,7 +1200,7 @@ def _resolve_npm_for_sidecars(
             candidate_nodes.append(expanded_local)
 
     for node_cand in candidate_nodes:
-        if is_valid_configured_node_bin(node_cand, platform=platform):
+        if _probe_configured_node_cached(node_cand, platform, cache).ok:
             sibling = resolve_npm_for_node(node_cand, platform=platform, which_fn=lambda _: None)
             if sibling:
                 return sibling, node_cand
@@ -1237,6 +1251,9 @@ def _sync_sidecar_assets(
     packs_root = local.repo_path / "packs"
     host_node_cache: dict[str, ResolvedNode | None] = (
         preflight.host_node_cache if preflight is not None else {}
+    )
+    configured_node_cache: dict[str, ConfiguredNodeProbe] = (
+        preflight.configured_node_cache if preflight is not None else {}
     )
 
     if "google_workspace" in rendered.sidecars:
@@ -1295,7 +1312,7 @@ def _sync_sidecar_assets(
                         changed_sidecars.add("workiq")
                 if run_npm and (pkg_changed or not (wiq_dir / "node_modules").is_dir()):
                     npm_bin, paired_node = _resolve_npm_for_sidecars(
-                        local, [spec["user_config"]], plat, host_node_cache
+                        local, [spec["user_config"]], plat, host_node_cache, configured_node_cache
                     )
                     if npm_bin:
                         if wiq_native_bin is not None:
@@ -1336,6 +1353,7 @@ def _sync_sidecar_assets(
                     [rendered.sidecars[sid]["user_config"] for sid in node_sids],
                     plat,
                     host_node_cache,
+                    configured_node_cache,
                 )
                 if npm_bin:
                     _run_npm_install(npm_bin, node_dir, paired_node_bin=paired_node, platform=plat)
@@ -1443,6 +1461,7 @@ class _SidecarRuntimePreflight:
     wiq_explicit_bin: bool
     resolved_nodes: dict[str, str]
     host_node_cache: dict[str, ResolvedNode | None]
+    configured_node_cache: dict[str, ConfiguredNodeProbe]
     notes: list[str]
 
 
@@ -1454,47 +1473,60 @@ def _resolve_sidecar_node_bin(
     platform: str,
     notes: list[str] | None,
     host_node_cache: dict[str, ResolvedNode | None],
+    configured_node_cache: dict[str, ConfiguredNodeProbe] | None = None,
 ) -> str:
-    """Resolve an executable Node.js path for a Node-dependent sidecar.
+    """Resolve an executable, compliant Node.js path for a Node-dependent sidecar.
 
     Precedence:
-    1. Valid per-integration ``[integrations.<sid>_config].node_bin`` override.
-    2. Valid global ``[tools].node_bin`` / ``local.node_bin`` (with a warning note when
-       replacing a missing/unusable per-integration override).
+    1. Valid compliant per-integration ``[integrations.<sid>_config].node_bin`` override.
+    2. Valid compliant global ``[tools].node_bin`` / ``local.node_bin`` (with a warning note
+       when replacing a missing, non-executable, or noncompliant per-integration override).
     3. Trusted compliant host Node.js (22.23.4+, 24.24.0+, 26.15.1+, or even >= 28),
-       recording a warning note if replacing a missing/unusable configured path, or
-       raising ``RuntimeError`` when no compliant trusted host Node.js exists.
+       recording a warning note if replacing a missing, non-executable, or noncompliant
+       configured path, or raising ``RuntimeError`` when no compliant trusted host Node.js exists.
     """
+    cache = configured_node_cache if configured_node_cache is not None else {}
     raw_override = str(ucfg.get("node_bin") or "").strip()
     global_path, global_key = _global_node_config(local)
+    configured = ""
+    config_key = ""
+    configured_reason = ""
+    secondary_note = ""
+
     if raw_override:
         override_path = str(Path(raw_override).expanduser())
         override_key = f"[integrations.{sid}_config].node_bin"
-        if is_valid_configured_node_bin(override_path, platform=platform):
+        override_probe = _probe_configured_node_cached(override_path, platform, cache)
+        if override_probe.ok:
             return override_path
-        if (
-            global_path
-            and global_path != override_path
-            and is_valid_configured_node_bin(global_path, platform=platform)
-        ):
-            if notes is not None:
-                notes.append(
-                    f"Configured {override_key} ({override_path}) for '{sid}' sidecar is missing or not executable; "
-                    f"using {global_key} ({global_path}). "
-                    "Update or remove the stale node_bin in local.toml."
-                )
+        if global_path and global_path != override_path:
+            global_probe = _probe_configured_node_cached(global_path, platform, cache)
+            if global_probe.ok:
+                ver_suffix = f" ({global_probe.version_str})" if global_probe.version_str else ""
+                if notes is not None:
+                    notes.append(
+                        f"Configured {override_key} ({override_path}) for '{sid}' sidecar {override_probe.reason}; "
+                        f"using {global_key} ({global_path}){ver_suffix}. "
+                        "Update or remove the stale node_bin in local.toml."
+                    )
+                return global_path
+            secondary_note = f"; {global_key} ({global_path}) also {global_probe.reason}"
+        configured, config_key, configured_reason = override_path, override_key, override_probe.reason
+    elif global_path:
+        global_probe = _probe_configured_node_cached(global_path, platform, cache)
+        if global_probe.ok:
             return global_path
-        configured, config_key = override_path, override_key
-    else:
-        if global_path and is_valid_configured_node_bin(global_path, platform=platform):
-            return global_path
-        configured, config_key = global_path, global_key
+        configured, config_key, configured_reason = global_path, global_key, global_probe.reason
 
     if "host" not in host_node_cache:
         host_node_cache["host"] = resolve_trusted_node(platform=platform)
     host_node = host_node_cache["host"]
     if host_node is None:
-        cfg_detail = f" (configured {config_key}={configured!r} is missing or not executable)" if configured else ""
+        cfg_detail = (
+            f" (configured {config_key}={configured!r} {configured_reason}{secondary_note})"
+            if configured
+            else ""
+        )
         raise RuntimeError(
             f"Cannot configure '{sid}' sidecar: no trusted compliant Node.js >= {MIN_NODE_MAJOR} "
             f"(22.23.4+, 24.24.0+, or 26.15.1+) found on host{cfg_detail}. "
@@ -1505,9 +1537,9 @@ def _resolve_sidecar_node_bin(
 
     if configured and notes is not None:
         notes.append(
-            f"Configured {config_key} ({configured}) for '{sid}' sidecar is missing or not executable; "
+            f"Configured {config_key} ({configured}) for '{sid}' sidecar {configured_reason}{secondary_note}; "
             f"using trusted host Node.js {host_node.path} ({host_node.version_str}). "
-            f"Update or remove the stale node_bin in local.toml."
+            "Update or remove the stale node_bin in local.toml."
         )
     return str(host_node.path)
 
@@ -1520,6 +1552,7 @@ def _preflight_sidecar_runtimes(
     """Resolve WorkIQ native binary and required Node.js runtimes before any file/secret mutations."""
     notes: list[str] = []
     host_node_cache: dict[str, ResolvedNode | None] = {}
+    configured_node_cache: dict[str, ConfiguredNodeProbe] = {}
     resolved_nodes: dict[str, str] = {}
 
     wiq_managed = "workiq" in rendered.sidecars and bool(
@@ -1542,6 +1575,7 @@ def _preflight_sidecar_runtimes(
                 platform=platform,
                 notes=notes,
                 host_node_cache=host_node_cache,
+                configured_node_cache=configured_node_cache,
             )
     for node_sid in ("ado", "azure_readonly"):
         if node_sid in rendered.sidecars:
@@ -1552,6 +1586,7 @@ def _preflight_sidecar_runtimes(
                 platform=platform,
                 notes=notes,
                 host_node_cache=host_node_cache,
+                configured_node_cache=configured_node_cache,
             )
     return _SidecarRuntimePreflight(
         wiq_managed=wiq_managed,
@@ -1560,6 +1595,7 @@ def _preflight_sidecar_runtimes(
         wiq_explicit_bin=wiq_explicit_bin,
         resolved_nodes=resolved_nodes,
         host_node_cache=host_node_cache,
+        configured_node_cache=configured_node_cache,
         notes=notes,
     )
 
