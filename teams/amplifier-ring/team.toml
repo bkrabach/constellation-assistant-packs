@@ -1,0 +1,132 @@
+schema = 1
+id = "amplifier-ring"
+name = "Amplifier Product Ring Constellation"
+version = "0.1.0"
+charter = "charter"
+
+repos = [
+  "microsoft/amplifier-unified",
+  "microsoft/amplifier-client-web",
+  "microsoft/amplifier-client-macos",
+  "microsoft/amplifier-client-windows",
+  "microsoft/amplifier-client-linux",
+  "microsoft/amplifier-smart-tool-reach",
+  "microsoft/amplifier-constellation",
+]
+
+roles = [
+  "field-support",
+  "platform-parity",
+  "simplifier-craft",
+  "release-conductor",
+  "user-sentinel",
+  "intent-steward",
+  "evolution-lab",
+]
+
+[work_plane]
+backend = "beads"
+project = "amplifier_ring"
+model = "packet-switched"
+default_intake_role = "field-support"
+routing_labels = ["area:*", "platform:*", "risk:*", "route:*"]
+allow_free_reassignment = true
+fallback_to_json = true
+
+[execution_tiers.local]
+description = "Interactive, urgent, OS/Reach/Sandbox-dependent, deep concurrency, or cross-repo lockstep work."
+dispatch_via = "routing_role"
+default_routing_role = "coding"
+require_cross_family_peer_review = true
+
+[execution_tiers.resolve_handback]
+description = "Elastic horizontal batch tier for disjoint single-repo spec-backed work and periodic hygiene sweeps."
+mode = "handback"
+min_parallel_batch = 3
+require_local_peer_review_before_pr = true
+eligible_work = [
+  "disjoint-spec-backed-backlog",
+  "dependency-and-dependabot-bumps",
+  "docs-and-contract-drift-sweeps",
+  "bounded-simplification-and-test-pruning",
+]
+ineligible_work = [
+  "urgent-field-support",
+  "deep-concurrency-or-security-rewrites",
+  "cross-repo-lockstep",
+  "live-os-reach-or-sandbox-verification",
+]
+
+[release_channels]
+channels = ["experimental", "preview", "recommended"]
+auto_delivery_channel = "experimental"
+composition_sources = [
+  "release-channels/channels.json",
+  "release-channels/shells.json",
+  "components/web-client.source.json",
+]
+
+[release_channels.experimental]
+cadence = "continuous-on-green-merges"
+owner = "release-conductor"
+gates = ["ci-green", "cross-family-peer-review"]
+
+[release_channels.preview]
+cadence = "daily"
+owner = "release-conductor"
+gates = ["post-release-smoke", "platform-parity-matrix", "no-user-sentinel-hold"]
+
+[release_channels.recommended]
+cadence = "gated-after-preview-soak"
+owner = "release-conductor"
+gates = ["preview-soak-clean", "platform-parity-tier1-green", "user-sentinel-signoff"]
+
+[governance]
+policy_source = "git"
+structured_verdicts_only = true
+disallow_prose_heuristics = true
+disallow_provider_uuids = true
+require_cross_family_peer_review = true
+policy_change_reviewers = ["cross-family-peer", "user-sentinel"]
+escalation_funnel_role = "intent-steward"
+delegated_human_identity_attribution = "[Agent · AI]"
+
+[surfaces]
+slack = { transport = "acp-slack-adapter", intake_role = "field-support" }
+teams = { transport = "remote-acp-wss", bridge = "workiq-mcp-bridge", intake_role = "field-support", require_attribution = true }
+github = { intake_role = "field-support", release_owner = "release-conductor" }
+reach = { structured_diagnostics = true, primary_roles = ["field-support", "platform-parity"] }
+
+[[sweeps]]
+id = "docs-and-contract-drift"
+owner = "intent-steward"
+cadence = "weekly"
+resolve_eligible = true
+output_format = "converge-reviewer-guide"
+description = "Compare code against VISION.md, contracts, and docs; surface concrete drift with smallest repair."
+
+[[sweeps]]
+id = "simplification-and-craft"
+owner = "simplifier-craft"
+cadence = "weekly"
+resolve_eligible = true
+output_format = "converge-reviewer-guide"
+description = "Identify duplicated code, dead/slow tests, storage/perf bloat, and unretired workarounds."
+
+[[sweeps]]
+id = "dependencies-and-appsec"
+owner = "simplifier-craft"
+tracked_by = "release-conductor"
+sla_watched_by = "user-sentinel"
+cadence = "daily"
+resolve_eligible = true
+output_format = "converge-reviewer-guide"
+description = "Triage Dependabot alerts, CVEs, dependency updates, and compliant runtime version floors."
+
+[[sweeps]]
+id = "github-issue-and-pr-triage"
+owner = "field-support"
+cadence = "daily"
+resolve_eligible = false
+output_format = "beads-packet"
+description = "Triage incoming GitHub issues and stale PRs into packet-switched work-tracker items."

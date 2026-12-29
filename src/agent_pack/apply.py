@@ -1783,6 +1783,12 @@ def _build_sidecar_defs(
             env["DEV_RELAY_POLICY_FILE"] = str(Path(str(ucfg["policy_file"])).expanduser())
         if ucfg.get("relay_dir"):
             env["DEV_RELAY_DIR"] = str(Path(str(ucfg["relay_dir"])).expanduser())
+        if ucfg.get("backend"):
+            env["DEV_RELAY_BACKEND"] = str(ucfg["backend"]).strip().lower()
+        if ucfg.get("beads_project"):
+            env["DEV_RELAY_BEADS_PROJECT"] = str(ucfg["beads_project"]).strip()
+        if ucfg.get("bd_bin"):
+            env["DEV_RELAY_BD_BIN"] = str(ucfg["bd_bin"]).strip()
         defs["dev_relay"] = ServiceDef(
             name=f"agent-pack-{local.slug}-dev-relay",
             macos_label=f"io.constellation.{local.slug}-dev-relay",

@@ -1,7 +1,7 @@
 schema = 1
 id = "dev-relay"
 name = "Bot-to-Dev Worker Relay Sidecar"
-version = "0.1.0"
+version = "0.2.0"
 extends = "../personal-assistant"
 
 [sidecars.dev_relay]
