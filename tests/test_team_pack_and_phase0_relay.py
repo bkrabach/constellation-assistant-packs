@@ -351,9 +351,18 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
                     ["amplifier-work-tracker", "list", "--project", "amplifier_ring", "--limit", "5", "--status", "open", "--json"],
                 )
 
-                # Invalid status 'dispatched' on work-tracker backend returns an error cleanly.
-                bad_status = await mcp.call_tool(None, "dev_relay_list", {"limit": 5, "status": "dispatched"})
+                # Unsupported status returns an error cleanly; JSON-only status 'dispatched' skips Beads cleanly when fallback_to_json=true.
+                bad_status = await mcp.call_tool(None, "dev_relay_list", {"limit": 5, "status": "bogus"})
                 self.assertTrue(bad_status["isError"])
+                disp_res = await mcp.call_tool(None, "dev_relay_list", {"limit": 5, "status": "dispatched"})
+                self.assertFalse(disp_res["isError"], disp_res)
+                disp_doc = json.loads(disp_res["content"][0]["text"])
+                self.assertEqual(disp_doc["backend"], "beads")
+                self.assertEqual(disp_doc["count"], 0)
+                self.assertEqual(disp_doc["items"], [])
+                self.assertEqual(disp_doc["json_fallback_count"], 0)
+                self.assertEqual(disp_doc["json_fallback_items"], [])
+                self.assertEqual(len(recorded_argvs), 2, "JSON-only status should skip work-tracker CLI")
 
                 got = json.loads((await mcp.call_tool(None, "dev_relay_get", {"ticket_id": "ar-101"}))["content"][0]["text"])
                 self.assertEqual(got["id"], "ar-101")
@@ -497,7 +506,51 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
                 self.assertEqual(fb_doc["work_plane"], "json_fallback")
                 self.assertTrue((inbox / f"{fb_id}.json").is_file())
 
-                # Seed a duplicate JSON file matching a Beads ID to verify deduplication (Beads wins).
+                # Seed >= limit (4 total open) pre-submit fallback tickets, a dispatched fallback ticket,
+                # a duplicate Beads-ID fallback file, AND legacy work_plane_backend="json" tickets.
+                for idx in range(1, 4):
+                    (inbox / f"2026040{idx}-000000-fb-extra-{idx}.json").write_text(
+                        json.dumps({
+                            "id": f"2026040{idx}-000000-fb-extra-{idx}",
+                            "created_at": f"2026-04-0{idx}T00:00:00+00:00",
+                            "status": "open",
+                            "title": f"Extra outage fallback {idx}",
+                            "work_plane_backend": "json_fallback",
+                        }),
+                        encoding="utf-8",
+                    )
+                (inbox / "20260409-000000-fb-dispatched.json").write_text(
+                    json.dumps({
+                        "id": "20260409-000000-fb-dispatched",
+                        "created_at": "2026-04-09T00:00:00+00:00",
+                        "status": "dispatched",
+                        "title": "Dispatched outage fallback bug",
+                        "work_plane_backend": "json_fallback",
+                        "dispatch": {"amplifier_session_id": "sess-fb-1"},
+                    }),
+                    encoding="utf-8",
+                )
+                (inbox / "20260301-000000-legacy-open.json").write_text(
+                    json.dumps({
+                        "id": "20260301-000000-legacy-open",
+                        "created_at": "2026-03-01T00:00:00+00:00",
+                        "status": "open",
+                        "title": "Legacy JSON ticket (not fallback)",
+                        "work_plane_backend": "json",
+                    }),
+                    encoding="utf-8",
+                )
+                (inbox / "20260302-000000-legacy-dispatched.json").write_text(
+                    json.dumps({
+                        "id": "20260302-000000-legacy-dispatched",
+                        "created_at": "2026-03-02T00:00:00+00:00",
+                        "status": "dispatched",
+                        "title": "Legacy dispatched JSON ticket",
+                        "work_plane_backend": "json",
+                    }),
+                    encoding="utf-8",
+                )
+                # Duplicate JSON file matching a Beads ID to verify deduplication (Beads wins).
                 (inbox / "ar-201.json").write_text(
                     json.dumps({
                         "id": "ar-201",
@@ -509,64 +562,107 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                # Phase 2: amplifier-work-tracker recovers and serves Beads items.
+                # While CLI is still down, legacy backend="json" tickets are NOT relabeled as json_fallback.
+                down_lst = json.loads(
+                    (await mcp_down.call_tool(None, "dev_relay_list", {"limit": 20}))["content"][0]["text"]
+                )
+                down_by_id = {it["id"]: it for it in down_lst["items"]}
+                self.assertEqual(down_by_id["20260301-000000-legacy-open"]["work_plane_backend"], "json")
+                self.assertNotIn("work_plane", down_by_id["20260301-000000-legacy-open"])
+                self.assertEqual(down_by_id[fb_id]["work_plane_backend"], "json_fallback")
+                self.assertEqual(down_by_id[fb_id]["work_plane"], "json_fallback")
+
+                # Phase 2: amplifier-work-tracker recovers and emits REAL lean rows (NO created_at!)
+                # in a specific tracker order (non-lexicographic: ar-201, ar-199, ar-250).
+                beads_calls: list[list[str]] = []
+                lean_beads_rows = [
+                    {
+                        "id": "ar-201",
+                        "title": "Recovered Beads item 1",
+                        "status": "open",
+                        "holder": None,
+                        "resolution": None,
+                        "corrected": False,
+                    },
+                    {
+                        "id": "ar-199",
+                        "title": "Recovered Beads item 2",
+                        "status": "open",
+                        "holder": "worker-a",
+                        "resolution": None,
+                        "corrected": False,
+                    },
+                    {
+                        "id": "ar-250",
+                        "title": "Recovered Beads item 3",
+                        "status": "open",
+                        "holder": None,
+                        "resolution": None,
+                        "corrected": False,
+                    },
+                ]
+
                 def recovered_wt(argv: list[str]) -> tuple[int, str, str]:
+                    beads_calls.append(list(argv))
                     if len(argv) >= 2 and argv[1] == "list" and "--id" in argv:
-                        idx = argv.index("--id") + 1
-                        wanted = argv[idx]
-                        if wanted == "ar-201":
-                            return 0, json.dumps({
-                                "project": "amplifier_ring",
-                                "items": [{
-                                    "id": "ar-201",
-                                    "status": "open",
-                                    "title": "Recovered Beads item",
-                                    "holder": None,
-                                    "created_at": "2026-01-02T00:00:00+00:00",
-                                }],
-                            }), ""
-                        return 0, json.dumps({"project": "amplifier_ring", "items": []}), ""
+                        wanted = argv[argv.index("--id") + 1]
+                        matched = [r for r in lean_beads_rows if r["id"] == wanted]
+                        return 0, json.dumps({"project": "amplifier_ring", "items": matched}), ""
                     if len(argv) >= 2 and argv[1] == "list":
                         status_arg = argv[argv.index("--status") + 1] if "--status" in argv else None
-                        items = [{
-                            "id": "ar-201",
-                            "status": "open",
-                            "title": "Recovered Beads item",
-                            "holder": None,
-                            "resolution": None,
-                            "corrected": False,
-                            "created_at": "2026-01-02T00:00:00+00:00",
-                        }]
-                        if status_arg and status_arg != "open":
-                            items = []
-                        return 0, json.dumps({"project": "amplifier_ring", "items": items}), ""
+                        limit_arg = int(argv[argv.index("--limit") + 1]) if "--limit" in argv else 15
+                        rows = [r for r in lean_beads_rows if not status_arg or r["status"] == status_arg]
+                        return 0, json.dumps({"project": "amplifier_ring", "items": rows[:limit_arg]}), ""
                     return 1, "", "unexpected subcommand"
 
                 mcp_up = mod.DevRelayMCP(tok, policy_file=pol, relay_dir=inbox, bd_runner=recovered_wt)
 
-                # dev_relay_list unions Beads + local JSON fallback, deduplicated by id, sorted cleanly.
-                lst_res = await mcp_up.call_tool(None, "dev_relay_list", {"limit": 10})
+                # With limit=3 and >= limit (5 matching) fallback JSON files on disk:
+                # 1. ALL 3 Beads items remain visible in exact tracker order (no re-sorting or eviction).
+                # 2. Pre-submit fallback tickets are reported separately in json_fallback_items (sliced to limit=3),
+                #    while json_fallback_count reports the TOTAL matching fallback tickets on disk (5, not 3!).
+                # 3. Duplicate ar-201 JSON file is deduplicated (Beads wins), and legacy backend="json" tickets
+                #    are NOT relabeled or counted as json_fallback.
+                lst_res = await mcp_up.call_tool(None, "dev_relay_list", {"limit": 3})
                 self.assertFalse(lst_res["isError"], lst_res)
                 lst = json.loads(lst_res["content"][0]["text"])
                 self.assertEqual(lst["backend"], "beads")
-                self.assertEqual(lst["count"], 2)
-                self.assertEqual(lst["json_fallback_count"], 1)
-                ids = [it["id"] for it in lst["items"]]
-                self.assertEqual(ids, [fb_id, "ar-201"])
-                by_id = {it["id"]: it for it in lst["items"]}
-                self.assertEqual(by_id[fb_id]["work_plane"], "json_fallback")
-                self.assertEqual(by_id[fb_id]["work_plane_backend"], "json_fallback")
-                self.assertEqual(by_id["ar-201"]["work_plane_backend"], "beads")
-                self.assertEqual(by_id["ar-201"]["title"], "Recovered Beads item")
+                self.assertEqual(lst["count"], 3)
+                self.assertEqual([it["id"] for it in lst["items"]], ["ar-201", "ar-199", "ar-250"])
+                self.assertTrue(all("created_at" not in it for it in lst["items"]))
+                self.assertEqual(lst["items"][0]["work_plane_backend"], "beads")
+                self.assertEqual(lst["items"][0]["title"], "Recovered Beads item 1")
+                self.assertEqual(lst["json_fallback_count"], 5)
+                self.assertEqual(len(lst["json_fallback_items"]), 3)
+                for fb_item in lst["json_fallback_items"]:
+                    self.assertEqual(fb_item["work_plane_backend"], "json_fallback")
+                    self.assertEqual(fb_item["work_plane"], "json_fallback")
+                    self.assertNotIn(fb_item["id"], {"ar-201", "20260301-000000-legacy-open", "20260302-000000-legacy-dispatched"})
 
-                # Status filtering applies cleanly across both Beads and JSON fallback items.
+                # Querying status="dispatched" after Beads recovers skips Beads cleanly (no error!)
+                # and returns the matching dispatched JSON fallback ticket (without relabeling legacy json).
+                calls_before_dispatched = len(beads_calls)
+                disp_res = await mcp_up.call_tool(None, "dev_relay_list", {"limit": 10, "status": "dispatched"})
+                self.assertFalse(disp_res["isError"], disp_res)
+                self.assertEqual(len(beads_calls), calls_before_dispatched, "JSON-only status must skip Beads CLI")
+                disp_doc = json.loads(disp_res["content"][0]["text"])
+                self.assertEqual(disp_doc["backend"], "beads")
+                self.assertEqual(disp_doc["count"], 0)
+                self.assertEqual(disp_doc["items"], [])
+                self.assertEqual(disp_doc["json_fallback_count"], 1)
+                self.assertEqual([it["id"] for it in disp_doc["json_fallback_items"]], ["20260409-000000-fb-dispatched"])
+                self.assertEqual(disp_doc["json_fallback_items"][0]["work_plane_backend"], "json_fallback")
+                self.assertEqual(disp_doc["json_fallback_items"][0]["work_plane"], "json_fallback")
+
+                # Status filtering for Beads status applies cleanly across both Beads and JSON fallback items.
                 res_closed = json.loads(
                     (await mcp_up.call_tool(None, "dev_relay_list", {"limit": 10, "status": "resolved"}))["content"][0]["text"]
                 )
                 self.assertEqual(res_closed["count"], 0)
                 self.assertNotIn("json_fallback_count", res_closed)
+                self.assertNotIn("json_fallback_items", res_closed)
 
-                # dev_relay_get still retrieves the pre-recovery JSON fallback ticket when not in Beads.
+                # dev_relay_get still retrieves the pre-recovery JSON fallback ticket AND preserves legacy json backend.
                 got_fb_res = await mcp_up.call_tool(None, "dev_relay_get", {"ticket_id": fb_id})
                 self.assertFalse(got_fb_res["isError"], got_fb_res)
                 got_fb = json.loads(got_fb_res["content"][0]["text"])
@@ -574,6 +670,12 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
                 self.assertEqual(got_fb["title"], "Outage fallback bug")
                 self.assertEqual(got_fb["work_plane"], "json_fallback")
                 self.assertEqual(got_fb["work_plane_backend"], "json_fallback")
+
+                got_legacy = json.loads(
+                    (await mcp_up.call_tool(None, "dev_relay_get", {"ticket_id": "20260301-000000-legacy-open"}))["content"][0]["text"]
+                )
+                self.assertEqual(got_legacy["work_plane_backend"], "json")
+                self.assertNotIn("work_plane", got_legacy)
 
                 # Beads item still resolves directly from Beads, and unknown IDs still error.
                 got_beads = json.loads(
@@ -583,7 +685,7 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
                 missing = await mcp_up.call_tool(None, "dev_relay_get", {"ticket_id": "does-not-exist"})
                 self.assertTrue(missing["isError"])
 
-                # When fallback_to_json is disabled, local JSON fallback files are not merged or consulted.
+                # When fallback_to_json is disabled, local JSON fallback files are not consulted and JSON-only statuses fail.
                 pol.write_text(
                     '[work_plane]\nbackend = "beads"\nproject = "amplifier_ring"\nfallback_to_json = false\n',
                     encoding="utf-8",
@@ -591,7 +693,10 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
                 strict_lst = json.loads(
                     (await mcp_up.call_tool(None, "dev_relay_list", {"limit": 10}))["content"][0]["text"]
                 )
-                self.assertEqual([it["id"] for it in strict_lst["items"]], ["ar-201"])
+                self.assertEqual([it["id"] for it in strict_lst["items"]], ["ar-201", "ar-199", "ar-250"])
+                self.assertNotIn("json_fallback_items", strict_lst)
+                strict_disp = await mcp_up.call_tool(None, "dev_relay_list", {"limit": 10, "status": "dispatched"})
+                self.assertTrue(strict_disp["isError"])
                 strict_get = await mcp_up.call_tool(None, "dev_relay_get", {"ticket_id": fb_id})
                 self.assertTrue(strict_get["isError"])
 
@@ -1020,7 +1125,12 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
         self.assertFalse(stripped_res["approved"])
 
         # Recomputing against current_toml catches forged requires_human_owner=False even with re-signed verdicts.
-        forged_sha = mod._compute_proposal_digest(prop["base_sha256"], prop["diff"], requires_human_owner=False)
+        forged_sha = mod._compute_proposal_digest(
+            prop["base_sha256"],
+            prop["diff"],
+            proposed_toml=prop["proposed_toml"],
+            requires_human_owner=False,
+        )
         forged = {**flipped, "diff_sha256": forged_sha}
         forged_verdicts = [
             {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": forged_sha},
@@ -1035,6 +1145,66 @@ class Phase0BeadsAndGovernanceRelayTests(unittest.TestCase):
         self.assertFalse(recomputed_res["approved"])
         self.assertTrue(recomputed_res["requires_human_owner"])
         self.assertTrue(any("recomputed constitutional change check" in r for r in recomputed_res["blocking_reasons"]))
+
+        # Regression: forged proposed_toml mismatching diff MUST fail both WITHOUT and WITH current_toml!
+        benign_prop = mod.create_policy_proposal(
+            alias_base,
+            title="Benign reasoning effort update",
+            proposer="evolution-lab",
+            proposer_family="google",
+            hypothesis="Adjusting reasoning effort without touching governance.",
+            proposed_toml=alias_base + '\n[dispatch]\nreasoning_effort = "high"\n',
+            rollback_trigger="Revert if cycle time regresses.",
+        )
+        benign_sha = benign_prop["diff_sha256"]
+        benign_verdicts = [
+            {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": benign_sha},
+            {"reviewer": "user-sentinel", "model_family": "anthropic", "decision": "approve", "subject_sha": benign_sha},
+        ]
+        self.assertTrue(
+            mod.evaluate_policy_proposal(benign_prop, benign_verdicts, current_toml=alias_base)["approved"]
+        )
+
+        # (a) Without current_toml: swapping proposed_toml while keeping benign diff & verdicts fails digest check
+        #     (and stripping diff_sha256 still fails because verdicts become stale!).
+        swapped_no_cur = {**benign_prop, "proposed_toml": prop["proposed_toml"]}
+        swapped_res = mod.evaluate_policy_proposal(swapped_no_cur, benign_verdicts)
+        self.assertFalse(swapped_res["approved"])
+        self.assertTrue(any("does not match recomputed digest" in r for r in swapped_res["blocking_reasons"]))
+        swapped_stripped = mod.evaluate_policy_proposal({**swapped_no_cur, "diff_sha256": ""}, benign_verdicts)
+        self.assertFalse(swapped_stripped["approved"])
+
+        # (b) With current_toml: even if attacker recomputes diff_sha256 and re-signs verdicts over a benign
+        #     proposed_toml paired with the constitutional diff (so constitutional check on proposed_toml alone
+        #     would look clean!), regenerating the canonical diff rejects the mismatch!
+        mismatch_sha = mod._compute_proposal_digest(
+            prop["base_sha256"],
+            prop["diff"],
+            proposed_toml=benign_prop["proposed_toml"],
+            requires_human_owner=False,
+        )
+        mismatch_prop = {
+            **benign_prop,
+            "diff": prop["diff"],
+            "diff_sha256": mismatch_sha,
+            "requires_human_owner": False,
+            "constitutional_reasons": [],
+        }
+        mismatch_verdicts = [
+            {"reviewer": "peer-a", "model_family": "openai", "decision": "approve", "subject_sha": mismatch_sha},
+            {"reviewer": "user-sentinel", "model_family": "anthropic", "decision": "approve", "subject_sha": mismatch_sha},
+        ]
+        mismatch_res = mod.evaluate_policy_proposal(
+            mismatch_prop,
+            mismatch_verdicts,
+            human_owner_approved=False,
+            current_toml=alias_base,
+        )
+        self.assertFalse(mismatch_res["approved"])
+        self.assertTrue(
+            any("does not match regenerated canonical diff" in r for r in mismatch_res["blocking_reasons"]),
+            mismatch_res,
+        )
 
     def test_dev_relay_has_no_slack_secrets_polling_or_regex_approval_code(self) -> None:
         src = DEV_RELAY_PATH.read_text(encoding="utf-8")

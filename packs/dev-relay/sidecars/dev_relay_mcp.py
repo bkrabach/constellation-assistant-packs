@@ -112,6 +112,7 @@ _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 VALID_VERDICT_DECISIONS = ("approve", "request_changes", "abstain", "veto")
 VALID_VERDICT_SOURCES = ("structured_verdict", "typed_decision")
 VALID_WORK_TRACKER_STATUSES = ("open", "held", "blocked", "deferred", "resolved")
+VALID_JSON_ONLY_STATUSES = ("dispatched", "merged", "awaiting_release", "released", "archived")
 
 BdRunner = Callable[[list[str]], tuple[int, str, str]]
 
@@ -132,7 +133,21 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 15},
-                "status": {"type": "string", "enum": ["open", "held", "blocked", "deferred", "resolved", "dispatched"]},
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "open",
+                        "held",
+                        "blocked",
+                        "deferred",
+                        "resolved",
+                        "dispatched",
+                        "merged",
+                        "awaiting_release",
+                        "released",
+                        "archived",
+                    ],
+                },
             },
             "additionalProperties": False,
         },
@@ -948,14 +963,40 @@ def _detect_constitutional_changes(current_doc: dict[str, Any], proposed_doc: di
     return reasons
 
 
+def _build_canonical_policy_diff(
+    current_doc: dict[str, Any],
+    proposed_doc: dict[str, Any],
+    *,
+    policy_path_label: str = "relay-policy.toml",
+) -> tuple[str, str, str]:
+    """Return (safe_current_toml, safe_proposed_toml, unified_diff) from parsed policy docs."""
+    safe_current = _sanitize_policy_doc(current_doc, reject_secrets=False)
+    safe_proposed = _sanitize_policy_doc(proposed_doc, reject_secrets=True)
+    safe_current_toml = _render_canonical_toml(safe_current)
+    safe_proposed_toml = _render_canonical_toml(safe_proposed)
+    diff_lines = list(
+        difflib.unified_diff(
+            safe_current_toml.splitlines(keepends=True),
+            safe_proposed_toml.splitlines(keepends=True),
+            fromfile=f"a/{policy_path_label}",
+            tofile=f"b/{policy_path_label}",
+        )
+    )
+    return safe_current_toml, safe_proposed_toml, "".join(diff_lines)
+
+
 def _compute_proposal_digest(
     base_sha256: str,
     diff_text: str,
     *,
+    proposed_toml: str,
     requires_human_owner: bool = False,
 ) -> str:
     owner_flag = "1" if requires_human_owner else "0"
-    return hashlib.sha256(f"{base_sha256}\n{owner_flag}\n{diff_text}".encode("utf-8")).hexdigest()
+    proposed_sha256 = hashlib.sha256(proposed_toml.encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        f"{base_sha256}\n{proposed_sha256}\n{owner_flag}\n{diff_text}".encode("utf-8")
+    ).hexdigest()
 
 
 def create_policy_proposal(
@@ -999,26 +1040,18 @@ def create_policy_proposal(
 
     constitutional_reasons = _detect_constitutional_changes(current_doc, proposed_doc)
     requires_human_owner = len(constitutional_reasons) > 0
-    safe_current = _sanitize_policy_doc(current_doc, reject_secrets=False)
-    safe_proposed = _sanitize_policy_doc(proposed_doc, reject_secrets=True)
-    safe_current_toml = _render_canonical_toml(safe_current)
-    safe_proposed_toml = _render_canonical_toml(safe_proposed)
-
-    diff_lines = list(
-        difflib.unified_diff(
-            safe_current_toml.splitlines(keepends=True),
-            safe_proposed_toml.splitlines(keepends=True),
-            fromfile=f"a/{policy_path_label}",
-            tofile=f"b/{policy_path_label}",
-        )
+    safe_current_toml, safe_proposed_toml, diff_text = _build_canonical_policy_diff(
+        current_doc,
+        proposed_doc,
+        policy_path_label=policy_path_label,
     )
-    if not diff_lines:
+    if not diff_text:
         raise ValueError("proposed_toml produces an empty diff against the redacted current policy.")
-    diff_text = "".join(diff_lines)
     base_sha256 = hashlib.sha256(safe_current_toml.encode("utf-8")).hexdigest()
     diff_sha256 = _compute_proposal_digest(
         base_sha256,
         diff_text,
+        proposed_toml=safe_proposed_toml,
         requires_human_owner=requires_human_owner,
     )
 
@@ -1048,6 +1081,58 @@ def create_policy_proposal(
     }
 
 
+def _verify_proposal_against_current_toml(
+    proposal: dict[str, Any],
+    *,
+    current_toml: str,
+    base_sha: str,
+    diff_text: Any,
+    raw_prop_toml: Any,
+    req_owner: Any,
+    blocking: list[str],
+) -> bool:
+    """Recompute base digest, canonical sanitized diff, and constitutional status against current_toml."""
+    recomputed_const = False
+    try:
+        cur_doc = tomllib.loads(current_toml) if current_toml.strip() else {}
+        if isinstance(raw_prop_toml, str) and raw_prop_toml.strip():
+            prop_doc = tomllib.loads(raw_prop_toml)
+            label = str(proposal.get("policy_path_label") or "relay-policy.toml").strip() or "relay-policy.toml"
+            safe_cur_toml, safe_prop_toml, expected_diff = _build_canonical_policy_diff(
+                cur_doc,
+                prop_doc,
+                policy_path_label=label,
+            )
+            actual_base_sha = hashlib.sha256(safe_cur_toml.encode("utf-8")).hexdigest()
+            if _SHA256_RE.fullmatch(base_sha) and base_sha != actual_base_sha:
+                blocking.append(
+                    f"Proposal base_sha256 ({base_sha[:12]}) does not match current policy base ({actual_base_sha[:12]})."
+                )
+            if raw_prop_toml != safe_prop_toml:
+                blocking.append("Proposal proposed_toml does not match canonical sanitized policy TOML.")
+            if not expected_diff:
+                blocking.append("Regenerated canonical diff from current_toml and proposed_toml is empty.")
+            elif isinstance(diff_text, str) and diff_text != expected_diff:
+                blocking.append(
+                    "Proposal diff does not match regenerated canonical diff from current_toml and proposed_toml."
+                )
+            recomputed_const = len(_detect_constitutional_changes(cur_doc, prop_doc)) > 0
+            if isinstance(req_owner, bool) and recomputed_const and not req_owner:
+                blocking.append(
+                    "Proposal requires_human_owner=False conflicts with recomputed constitutional change check."
+                )
+        else:
+            safe_cur_toml = _render_canonical_toml(_sanitize_policy_doc(cur_doc, reject_secrets=False))
+            actual_base_sha = hashlib.sha256(safe_cur_toml.encode("utf-8")).hexdigest()
+            if _SHA256_RE.fullmatch(base_sha) and base_sha != actual_base_sha:
+                blocking.append(
+                    f"Proposal base_sha256 ({base_sha[:12]}) does not match current policy base ({actual_base_sha[:12]})."
+                )
+    except Exception as exc:
+        blocking.append(f"Failed to recompute proposal diff and constitutional check against current_toml: {exc}")
+    return recomputed_const
+
+
 def evaluate_policy_proposal(
     proposal: dict[str, Any],
     verdicts: Any,
@@ -1059,12 +1144,15 @@ def evaluate_policy_proposal(
 ) -> dict[str, Any]:
     """Check whether a staged policy proposal satisfies peer + user-sentinel governance.
 
-    Always recomputes the proposal digest from `base_sha256`, `requires_human_owner`, and `diff`
-    instead of trusting a caller-supplied `diff_sha256`, and recomputes constitutional checks
-    whenever `current_toml` is provided.
+    Always recomputes the proposal digest from `base_sha256`, `proposed_toml`,
+    `requires_human_owner`, and `diff` instead of trusting a caller-supplied `diff_sha256`.
+    When `current_toml` is provided, also regenerates the canonical sanitized diff from
+    `current_toml` and `proposed_toml`, rejects any mismatch against `proposal["diff"]`,
+    and recomputes constitutional checks.
     """
     base_sha = str(proposal.get("base_sha256") or "").strip().lower()
     diff_text = proposal.get("diff")
+    raw_prop_toml = proposal.get("proposed_toml")
     req_owner = proposal.get("requires_human_owner")
     blocking: list[str] = []
 
@@ -1072,6 +1160,8 @@ def evaluate_policy_proposal(
         blocking.append("Proposal missing valid 64-hex base_sha256 digest.")
     if not isinstance(diff_text, str) or not diff_text.strip():
         blocking.append("Proposal missing non-empty diff text.")
+    if not isinstance(raw_prop_toml, str) or not raw_prop_toml.strip():
+        blocking.append("Proposal missing non-empty proposed_toml text.")
     if not isinstance(req_owner, bool):
         blocking.append("Proposal requires_human_owner flag must be a boolean.")
     elif proposal.get("constitutional_reasons") and not req_owner:
@@ -1079,37 +1169,34 @@ def evaluate_policy_proposal(
 
     effective_req_owner = bool(req_owner) if isinstance(req_owner, bool) else False
     if current_toml is not None:
-        try:
-            cur_doc = tomllib.loads(current_toml) if current_toml.strip() else {}
-            safe_cur_toml = _render_canonical_toml(_sanitize_policy_doc(cur_doc, reject_secrets=False))
-            actual_base_sha = hashlib.sha256(safe_cur_toml.encode("utf-8")).hexdigest()
-            if _SHA256_RE.fullmatch(base_sha) and base_sha != actual_base_sha:
-                blocking.append(
-                    f"Proposal base_sha256 ({base_sha[:12]}) does not match current policy base ({actual_base_sha[:12]})."
-                )
-            raw_prop_toml = proposal.get("proposed_toml")
-            if not isinstance(raw_prop_toml, str) or not raw_prop_toml.strip():
-                blocking.append("Proposal missing proposed_toml required to recompute constitutional checks.")
-            else:
-                prop_doc = tomllib.loads(raw_prop_toml)
-                recomputed_const = len(_detect_constitutional_changes(cur_doc, prop_doc)) > 0
-                if isinstance(req_owner, bool) and recomputed_const and not req_owner:
-                    blocking.append(
-                        "Proposal requires_human_owner=False conflicts with recomputed constitutional change check."
-                    )
-                effective_req_owner = effective_req_owner or recomputed_const
-        except Exception as exc:
-            blocking.append(f"Failed to recompute constitutional check against current_toml: {exc}")
+        recomputed_const = _verify_proposal_against_current_toml(
+            proposal,
+            current_toml=current_toml,
+            base_sha=base_sha,
+            diff_text=diff_text,
+            raw_prop_toml=raw_prop_toml,
+            req_owner=req_owner,
+            blocking=blocking,
+        )
+        effective_req_owner = effective_req_owner or recomputed_const
 
     recomputed_sha = (
-        _compute_proposal_digest(base_sha, diff_text, requires_human_owner=req_owner)
-        if not blocking and isinstance(req_owner, bool) and isinstance(diff_text, str)
+        _compute_proposal_digest(
+            base_sha,
+            diff_text,
+            proposed_toml=raw_prop_toml,
+            requires_human_owner=req_owner,
+        )
+        if not blocking
+        and isinstance(req_owner, bool)
+        and isinstance(diff_text, str)
+        and isinstance(raw_prop_toml, str)
         else ""
     )
     claimed_sha = str(proposal.get("diff_sha256") or "").strip().lower()
     if not blocking and claimed_sha and claimed_sha != recomputed_sha:
         blocking.append(
-            "Proposal diff_sha256 does not match recomputed digest of base_sha256 + requires_human_owner + diff."
+            "Proposal diff_sha256 does not match recomputed digest of base_sha256 + proposed_toml + requires_human_owner + diff."
         )
     if expected_base_sha256 is not None:
         exp_base = expected_base_sha256.strip().lower()
@@ -1629,7 +1716,7 @@ class DevRelayMCP:
         limit: int | None,
         status_filter: str | None = None,
         *,
-        tag_fallback: bool = False,
+        only_fallback: bool = False,
     ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         if not self.relay_dir.is_dir():
@@ -1641,9 +1728,11 @@ class DevRelayMCP:
                 continue
             if not isinstance(rec, dict):
                 continue
+            stored_backend = str(rec.get("work_plane_backend") or "json").strip().lower()
+            if only_fallback and stored_backend != "json_fallback":
+                continue
             if status_filter and rec.get("status") != status_filter:
                 continue
-            wp_backend = "json_fallback" if tag_fallback else rec.get("work_plane_backend", "json")
             entry: dict[str, Any] = {
                 "id": rec.get("id", jf.stem),
                 "created_at": rec.get("created_at"),
@@ -1654,15 +1743,24 @@ class DevRelayMCP:
                 "target_repo": rec.get("target_repo"),
                 "route_role": rec.get("route_role"),
                 "pr_url": rec.get("pr_url"),
-                "work_plane_backend": wp_backend,
+                "work_plane_backend": stored_backend,
                 "amplifier_session_id": (rec.get("dispatch") or {}).get("amplifier_session_id"),
             }
-            if tag_fallback or wp_backend == "json_fallback":
+            if stored_backend == "json_fallback":
                 entry["work_plane"] = "json_fallback"
             items.append(entry)
             if limit is not None and len(items) >= limit:
                 break
         return items
+
+    @staticmethod
+    def _normalize_local_json_ticket(rec: dict[str, Any]) -> dict[str, Any]:
+        out = dict(rec)
+        stored_backend = str(out.get("work_plane_backend") or "json").strip().lower()
+        out["work_plane_backend"] = stored_backend
+        if stored_backend == "json_fallback":
+            out["work_plane"] = "json_fallback"
+        return out
 
     def _read_json_ticket(self, ticket_id: str) -> dict[str, Any] | None:
         if not self.relay_dir.is_dir():
@@ -1729,32 +1827,6 @@ class DevRelayMCP:
             "policy": safe_policy,
         })
 
-    def _merge_beads_and_fallback_items(
-        self,
-        beads_items: list[dict[str, Any]],
-        fallback_items: list[dict[str, Any]],
-        limit: int,
-    ) -> list[dict[str, Any]]:
-        merged = list(beads_items)
-        if not fallback_items:
-            return merged[:limit]
-        seen_ids = {str(it.get("id") or "") for it in merged if it.get("id")}
-        added = False
-        for fb in fallback_items:
-            fb_id = str(fb.get("id") or "")
-            if fb_id and fb_id in seen_ids:
-                continue
-            if fb_id:
-                seen_ids.add(fb_id)
-            merged.append(fb)
-            added = True
-        if added:
-            merged.sort(
-                key=lambda it: (str(it.get("created_at") or ""), str(it.get("id") or "")),
-                reverse=True,
-            )
-        return merged[:limit]
-
     async def _handle_list(self, args: dict[str, Any]) -> dict[str, Any]:
         limit = max(1, min(30, int(args.get("limit", 15))))
         status_filter = str(args.get("status") or "").strip().lower() or None
@@ -1766,31 +1838,46 @@ class DevRelayMCP:
             except ValueError as err:
                 return _tool_error(str(err))
             if beads.is_available():
+                if status_filter and status_filter in VALID_JSON_ONLY_STATUSES:
+                    if not fallback:
+                        return _tool_error(
+                            f"Status {status_filter!r} is only valid for local JSON fallback tickets "
+                            "and fallback_to_json is disabled."
+                        )
+                    all_fb = self._list_json_items(None, status_filter, only_fallback=True)
+                    return _tool_ok({
+                        "backend": "beads",
+                        "project": project,
+                        "count": 0,
+                        "items": [],
+                        "json_fallback_count": len(all_fb),
+                        "json_fallback_items": all_fb[:limit],
+                    })
                 try:
                     beads_items = await beads.list_async(limit=limit, status=status_filter)
                 except Exception as exc:
                     return _tool_error(f"amplifier-work-tracker list failed: {exc}")
-                fallback_items = (
-                    self._list_json_items(None, status_filter, tag_fallback=True)
-                    if fallback
-                    else []
-                )
-                merged = self._merge_beads_and_fallback_items(beads_items, fallback_items, limit)
                 resp: dict[str, Any] = {
                     "backend": "beads",
                     "project": project,
-                    "count": len(merged),
-                    "items": merged,
+                    "count": len(beads_items),
+                    "items": beads_items,
                 }
-                fb_count = sum(1 for it in merged if it.get("work_plane") == "json_fallback")
-                if fb_count:
-                    resp["json_fallback_count"] = fb_count
+                if fallback:
+                    all_fb = self._list_json_items(None, status_filter, only_fallback=True)
+                    beads_ids = {str(it.get("id") or "") for it in beads_items if it.get("id")}
+                    dedup_fb = [
+                        it for it in all_fb if not (it.get("id") and str(it["id"]) in beads_ids)
+                    ]
+                    if dedup_fb:
+                        resp["json_fallback_count"] = len(dedup_fb)
+                        resp["json_fallback_items"] = dedup_fb[:limit]
                 return _tool_ok(resp)
             if not fallback:
                 return _tool_error(
                     f"work-tracker CLI ({beads.work_tracker_bin!r}) is unavailable and fallback_to_json is disabled."
                 )
-            items = self._list_json_items(limit, status_filter, tag_fallback=True)
+            items = self._list_json_items(limit, status_filter)
             return _tool_ok({
                 "backend": "json_fallback",
                 "fallback_reason": f"'{beads.work_tracker_bin}' executable not found before execution",
@@ -1818,10 +1905,7 @@ class DevRelayMCP:
                     if fallback:
                         fb_rec = self._read_json_ticket(tid)
                         if fb_rec is not None:
-                            fb_rec = dict(fb_rec)
-                            fb_rec["work_plane_backend"] = "json_fallback"
-                            fb_rec["work_plane"] = "json_fallback"
-                            return _tool_ok(fb_rec)
+                            return _tool_ok(self._normalize_local_json_ticket(fb_rec))
                     return _tool_error(str(exc))
             if not fallback:
                 return _tool_error(
@@ -1830,14 +1914,11 @@ class DevRelayMCP:
             fb_rec = self._read_json_ticket(tid)
             if fb_rec is None:
                 return _tool_error(f"Ticket '{tid}' not found.")
-            fb_rec = dict(fb_rec)
-            fb_rec["work_plane_backend"] = "json_fallback"
-            fb_rec["work_plane"] = "json_fallback"
-            return _tool_ok(fb_rec)
+            return _tool_ok(self._normalize_local_json_ticket(fb_rec))
         rec = self._read_json_ticket(tid)
         if rec is None:
             return _tool_error(f"Ticket '{tid}' not found.")
-        return _tool_ok(rec)
+        return _tool_ok(self._normalize_local_json_ticket(rec))
 
     async def _handle_submit(self, http: aiohttp.ClientSession, args: dict[str, Any]) -> dict[str, Any]:
         raw_title = str(args.get("title") or "")
