@@ -892,6 +892,16 @@ def parity_show(spec_path: Path, as_json: bool) -> None:
 @click.option("--journey", "journeys", multiple=True, help="Restrict execution to specific journey ID(s) or slug(s).")
 @click.option("--expected-version", default=None, help="Optional expected host version (flags version mismatch as DRIFT).")
 @click.option("--reach-bin", default="amplifier-reach", show_default=True, help="Executable name or path for reach-diagnostics probes.")
+@click.option("--unified-bin", default="amplifier-unified", show_default=True, help="Executable name or path for headless CLI version probes.")
+@click.option("--dtu-bin", default="digital-twin-universe", show_default=True, help="Executable name or path for DTU environment readiness probes.")
+@click.option("--reality-check-bin", default="reality-check", show_default=True, help="Executable name or path for reality-check probes.")
+@click.option("--sandbox-bin", default="sandbox-computer", show_default=True, help="Executable name or path for sandbox-journey engine probes.")
+@click.option(
+    "--output-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Optional directory to atomically write parity-<tag>.json and parity-<tag>.md artifacts.",
+)
 @click.option(
     "--timeout",
     "timeout_s",
@@ -911,6 +921,11 @@ def parity_run(
     journeys: tuple[str, ...],
     expected_version: str | None,
     reach_bin: str,
+    unified_bin: str,
+    dtu_bin: str,
+    reality_check_bin: str,
+    sandbox_bin: str,
+    output_dir: Path | None,
     timeout_s: float,
     strict_coverage: bool,
     as_json: bool,
@@ -924,6 +939,7 @@ def parity_run(
         parse_target_map,
         render_parity_markdown,
         run_parity_matrix,
+        write_parity_report_artifacts,
     )
 
     if as_json and as_markdown:
@@ -942,10 +958,16 @@ def parity_run(
             journey_filter=journeys or None,
             external_results=external_results or None,
             reach_bin=reach_bin,
+            unified_bin=unified_bin,
+            dtu_bin=dtu_bin,
+            reality_check_bin=reality_check_bin,
+            sandbox_bin=sandbox_bin,
             expected_version=expected_version,
             timeout_s=timeout_s,
             require_complete_tier1_coverage=strict_coverage,
         )
+        if output_dir is not None:
+            write_parity_report_artifacts(report, output_dir)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -956,3 +978,50 @@ def parity_run(
 
     if report.release_gate_decision == "block":
         raise click.exceptions.Exit(1)
+
+
+@parity.command("check-gate")
+@click.argument("spec_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("report_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--expected-version", required=True, help="Exact release version the parity report must match.")
+@click.option(
+    "--max-age-hours",
+    default=24.0,
+    type=float,
+    show_default=True,
+    help="Maximum allowed report age in hours (finite, > 0).",
+)
+@click.option("--strict-coverage", is_flag=True, help="Block if tier-1 recommended coverage is incomplete or report is stale.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON gate verdict.")
+def parity_check_gate(
+    spec_path: Path,
+    report_path: Path,
+    expected_version: str,
+    max_age_hours: float,
+    strict_coverage: bool,
+    as_json: bool,
+) -> None:
+    """Validate a saved parity report JSON strictly against a canonical parity spec, version, and freshness policy."""
+    from .parity import check_parity_gate, load_parity_spec
+
+    try:
+        spec = load_parity_spec(spec_path)
+        verdict = check_parity_gate(
+            spec,
+            report_path,
+            expected_version=expected_version,
+            strict_coverage=strict_coverage,
+            max_age_hours=max_age_hours,
+        )
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(verdict, indent=2))
+    else:
+        click.echo(f"[{verdict['decision'].upper()}] {verdict['reason']}")
+
+    if verdict["decision"] == "block":
+        raise click.exceptions.Exit(1)
+    if verdict["decision"] == "unverified":
+        raise click.exceptions.Exit(2)

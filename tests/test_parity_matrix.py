@@ -1,6 +1,9 @@
 """Tests for Cross-Environment Parity Journey specs, matrix execution, and CLI."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import math
 import os
@@ -10,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -18,6 +22,8 @@ from click.testing import CliRunner
 from agent_pack.cli import main as cli_main
 from agent_pack.parity import (
     ParityCellResult,
+    _default_http_health_fetcher,
+    check_parity_gate,
     evaluate_parity_results,
     load_external_results,
     load_parity_spec,
@@ -26,10 +32,15 @@ from agent_pack.parity import (
     parity_spec_summary_dict,
     parse_target_map,
     render_parity_markdown,
+    run_dtu_cli_probe,
     run_parity_matrix,
     run_reach_diagnostics_probe,
+    run_reality_check_probe,
+    run_sandbox_journey_probe,
+    sanitize_report_tag,
     sanitize_text,
     validate_parity_spec,
+    write_parity_report_artifacts,
 )
 from agent_pack.team import load_team_pack, team_summary_dict, validate_team_pack
 
@@ -656,6 +667,15 @@ class ParityGateAndProbeTests(unittest.TestCase):
         self.assertIn("[REDACTED]", redacted_quoted)
         self.assertIn("[REDACTED]", sanitize_text(f"Bearer {syn_bearer}"))
 
+        # 10.x and 172.16-31.x private IPs MUST be redacted while 3-part semver tokens like 10.2.1 remain intact.
+        syn_ip10 = "10.0." + "12.34"
+        syn_ip172 = "172.16." + "8.9"
+        redacted_ips = sanitize_text(f"qemu 10.2.1 host={syn_ip10} peer={syn_ip172}")
+        self.assertIn("10.2.1", redacted_ips)
+        self.assertNotIn(syn_ip10, redacted_ips)
+        self.assertNotIn(syn_ip172, redacted_ips)
+        self.assertIn("[REDACTED_IP]", redacted_ips)
+
         # 100 KB eyJ... dash / alternating runs MUST stay strictly bounded and fast (< 0.25s).
         for adversarial in ("eyJ" + "-" * 100_000, "eyJ" + "a-" * 50_000):
             t0 = time.monotonic()
@@ -813,6 +833,9 @@ class ParityCliAndHygieneTests(unittest.TestCase):
                         continue
                     if os.name == "posix" and sid == "linux-x86_64" and j.id in {"J2", "J4"}:
                         continue
+                    ev = {"runner": "external-ci", "disallowed_blob": {"secret": "drop-me"}}
+                    if j.probe_for_surface(sid) == "sandbox-journey" or (j.probe_for_surface(sid) == "dtu-cli" and j.id != "J2"):
+                        ev["clean_room_verified"] = True
                     ext_sandbox_and_ui.append(
                         {
                             "journey_id": j.id,
@@ -823,7 +846,7 @@ class ParityCliAndHygieneTests(unittest.TestCase):
                             "source": "probe",
                             "status": "PASS",
                             "detail": "External harness passed",
-                            "evidence": {"runner": "external-ci", "disallowed_blob": {"secret": "drop-me"}},
+                            "evidence": ev,
                         }
                     )
 
@@ -929,13 +952,16 @@ class ParityCliAndHygieneTests(unittest.TestCase):
             for sid in j.surfaces:
                 if spec.surfaces[sid].tier != "tier-1":
                     continue
+                ev: dict[str, object] = {"runner": "external-ci"}
+                if j.probe_for_surface(sid) == "sandbox-journey" or (j.probe_for_surface(sid) == "dtu-cli" and j.id != "J2"):
+                    ev["clean_room_verified"] = True
                 all_tier1_items.append(
                     {
                         "journey_id": j.id,
                         "surface_id": sid,
                         "status": "PASS",
                         "detail": "External harness passed",
-                        "evidence": {"runner": "external-ci"},
+                        "evidence": ev,
                     }
                 )
 
@@ -1088,9 +1114,10 @@ class ParityCliAndHygieneTests(unittest.TestCase):
             self.assertEqual(rep_idiom_stale.results[0].status, "DRIFT")
             self.assertEqual(rep_idiom_stale.release_gate_decision, "block")
 
-            # 5) External results MUST NOT override a live reach-diagnostics cell when a live target is mapped!
+            # 5) External results MUST NOT override live reach-diagnostics, dtu-cli (J2), or mapped web reality-check (J2) cells!
             j2 = spec.journey_by_id("J2")
-            assert j2 is not None
+            j3 = spec.journey_by_id("J3")
+            assert j2 is not None and j3 is not None
             with self.assertRaises(ValueError) as ctx:
                 run_parity_matrix(
                     spec,
@@ -1101,7 +1128,69 @@ class ParityCliAndHygieneTests(unittest.TestCase):
                 )
             self.assertIn("cannot override live reach-diagnostics cell", str(ctx.exception))
 
-            # Non-reach cell (J1 sandbox-journey) on the same live-mapped surface IS allowed alongside live J2/J4 probes.
+            with self.assertRaises(ValueError) as ctx_dtu:
+                run_parity_matrix(
+                    spec,
+                    target_map={"headless-cli": "local"},
+                    external_results=[
+                        make_cell(j2, spec.surfaces["headless-cli"], "PASS", "spoofed", {"version": "0.145.99"}, source="external")
+                    ],
+                )
+            self.assertIn("cannot override live dtu-cli cell", str(ctx_dtu.exception))
+
+            with self.assertRaises(ValueError) as ctx_web:
+                run_parity_matrix(
+                    spec,
+                    target_map={"web": "https://127.0.0.1:8941"},
+                    external_results=[
+                        make_cell(j2, spec.surfaces["web"], "PASS", "spoofed", {"version": "0.145.99"}, source="external")
+                    ],
+                )
+            self.assertIn("cannot override live reality-check cell", str(ctx_web.exception))
+
+            # Mapped web J3 / headless-cli J1 external PASS MUST NOT mask live HTTP 503 or live version drift!
+            masked_web_503 = run_parity_matrix(
+                spec,
+                target_map={"web": "https://127.0.0.1:8941"},
+                surface_filter=["web"],
+                journey_filter=["J3"],
+                expected_version="0.145.99",
+                external_results=[
+                    make_cell(j3, spec.surfaces["web"], "PASS", "stale ui ok", {"version": "0.145.99"}, source="external")
+                ],
+                runner=lambda _a, _t: (0, json.dumps({"name": "reality-check", "version": "0.11.6"}), ""),
+                http_fetcher=lambda _u, _t: (503, "service unavailable"),
+            )
+            self.assertEqual(masked_web_503.release_gate_decision, "block")
+            self.assertEqual(masked_web_503.results[0].status, "FAIL")
+            self.assertEqual(masked_web_503.results[0].source, "probe")
+
+            masked_cli_drift = run_parity_matrix(
+                spec,
+                target_map={"headless-cli": "local"},
+                surface_filter=["headless-cli"],
+                journey_filter=["J1"],
+                expected_version="0.145.99",
+                external_results=[
+                    make_cell(j1, spec.surfaces["headless-cli"], "PASS", "stale cli ok", {"version": "0.145.99"}, source="external")
+                ],
+                runner=lambda a, _t: (0, "amplifier 0.145.31\n", "") if a[1:] == ["--version"] else (0, json.dumps({"universes": []}), ""),
+            )
+            self.assertEqual(masked_cli_drift.release_gate_decision, "block")
+            self.assertEqual(masked_cli_drift.results[0].status, "DRIFT")
+            self.assertEqual(masked_cli_drift.results[0].source, "probe")
+
+            # External PASS on sandbox-journey without clean_room_verified=True MUST downgrade to UNAVAILABLE!
+            for bad_ev in ({"version": "0.145.99"}, {"version": "0.145.99", "clean_room_verified": False}):
+                unverified_sbx = evaluate_parity_results(
+                    spec,
+                    [make_cell(j1, spec.surfaces["linux-x86_64"], "PASS", "no clean room", bad_ev, source="external")],
+                    expected_version="0.145.99",
+                )
+                self.assertEqual(unverified_sbx.results[0].status, "UNAVAILABLE", bad_ev)
+                self.assertIn("clean_room_verified=true", unverified_sbx.results[0].detail)
+
+            # Non-reach cell (J1 sandbox-journey with clean_room_verified=True) on the same live-mapped surface IS allowed alongside live J2/J4 probes.
             combo = run_parity_matrix(
                 spec,
                 target_map={"linux-x86_64": "local"},
@@ -1109,7 +1198,14 @@ class ParityCliAndHygieneTests(unittest.TestCase):
                 journey_filter=["J1", "J2"],
                 expected_version="0.145.99",
                 external_results=[
-                    make_cell(j1, spec.surfaces["linux-x86_64"], "PASS", "sandbox ok", {"version": "v0.145.99"}, source="external")
+                    make_cell(
+                        j1,
+                        spec.surfaces["linux-x86_64"],
+                        "PASS",
+                        "sandbox ok",
+                        {"version": "v0.145.99", "clean_room_verified": True},
+                        source="external",
+                    )
                 ],
                 runner=lambda _a, _t: (0, json.dumps(_healthy_reach_payload(os_name="linux", arch="x86_64", version="0.145.99")), ""),
             )
@@ -1118,6 +1214,735 @@ class ParityCliAndHygieneTests(unittest.TestCase):
             self.assertEqual(by_jid["J1"].status, "PASS")
             self.assertEqual(by_jid["J2"].source, "probe")
             self.assertEqual(by_jid["J2"].status, "PASS")
+
+    def test_dtu_cli_probe_adapter_honest_j1_j2_host_health_versions_and_redaction(self) -> None:
+        spec = load_parity_spec(PARITY_SPEC_PATH)
+        j1 = spec.journey_by_id("J1")
+        j2 = spec.journey_by_id("J2")
+        assert j1 is not None and j2 is not None
+        headless = spec.surfaces["headless-cli"]
+
+        calls: list[list[str]] = []
+
+        def ok_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+            calls.append(list(argv))
+            if argv[1:] == ["--version"]:
+                # Include a Python version prefix to verify we strictly extract Amplifier's own version token!
+                return 0, "Python 3.12.1\namplifier-unified 0.145.32\n", ""
+            if argv[1:] == ["list"]:
+                return 0, json.dumps({"universes": [{"name": "demo"}], "unreadable": []}), ""
+            if argv[1:] == ["--local", "diagnostics", "--json"]:
+                return 0, json.dumps(_healthy_reach_payload(os_name="linux", arch="x86_64", version="0.145.32")), ""
+            return 2, "", "unexpected args"
+
+        # J1 (install-upgrade-lifecycle) MUST NEVER return vacuous PASS from --version + DTU list!
+        res_j1 = run_dtu_cli_probe(j1, headless, "local", expected_version="v0.145.32", runner=ok_runner)
+        self.assertEqual(res_j1.status, "UNAVAILABLE")
+        self.assertFalse(res_j1.evidence["clean_room_verified"])
+        self.assertIn("--results-file", res_j1.detail)
+
+        # J1 with 0 DTU universes ALSO stays UNAVAILABLE and scopes honestly as CLI-only.
+        res_j1_zero = run_dtu_cli_probe(
+            j1,
+            headless,
+            "local",
+            expected_version="0.145.32",
+            runner=lambda a, _t: (0, "amplifier 0.145.32\n", "") if a[1:] == ["--version"] else (0, json.dumps({"universes": []}), ""),
+        )
+        self.assertEqual(res_j1_zero.status, "UNAVAILABLE")
+        self.assertIn("CLI-only", res_j1_zero.detail)
+        self.assertNotIn("DTU ready", res_j1_zero.detail)
+
+        # J2 requires BOTH strict Amplifier CLI version AND actual running host health (reach --local or loopback URL).
+        calls.clear()
+        res_j2_reach = run_dtu_cli_probe(j2, headless, "local", expected_version="v0.145.32", runner=ok_runner)
+        self.assertEqual(res_j2_reach.status, "PASS")
+        self.assertEqual(res_j2_reach.source, "probe")
+        self.assertEqual(res_j2_reach.evidence["version"], "0.145.32")
+        self.assertEqual(res_j2_reach.evidence["host_version"], "0.145.32")
+        self.assertEqual(res_j2_reach.evidence["health_probe"], "reach-local")
+        self.assertEqual(res_j2_reach.evidence["universes_count"], 1)
+        self.assertEqual(
+            calls,
+            [
+                ["amplifier-unified", "--version"],
+                ["digital-twin-universe", "list"],
+                ["amplifier-reach", "--local", "diagnostics", "--json"],
+            ],
+        )
+
+        # J2 with configured loopback HTTP /api/health and 0 DTU universes -> PASS scoped strictly as CLI-only!
+        res_j2_http = run_dtu_cli_probe(
+            j2,
+            headless,
+            "http://127.0.0.1:8941",
+            expected_version="0.145.32",
+            runner=lambda a, _t: (0, "amplifier 0.145.32\n", "") if a[1:] == ["--version"] else (0, json.dumps({"universes": []}), ""),
+            http_fetcher=lambda _u, _t: (200, json.dumps({"ok": True, "version": "0.145.32"})),
+        )
+        self.assertEqual(res_j2_http.status, "PASS")
+        self.assertEqual(res_j2_http.evidence["health_probe"], "http-health")
+        self.assertIn("CLI-only", res_j2_http.detail)
+        self.assertNotIn("DTU ready", res_j2_http.detail)
+
+        # J2 where host health cannot be verified (reach missing/failing) -> UNAVAILABLE (never false PASS!).
+        res_j2_no_health = run_dtu_cli_probe(
+            j2,
+            headless,
+            "local",
+            expected_version="0.145.32",
+            runner=lambda a, _t: (
+                (0, "amplifier 0.145.32\n", "")
+                if a[1:] == ["--version"]
+                else ((0, json.dumps({"universes": []}), "") if a[1:] == ["list"] else (1, "", "reach not configured"))
+            ),
+        )
+        self.assertEqual(res_j2_no_health.status, "UNAVAILABLE")
+        self.assertIn("could not be verified", res_j2_no_health.detail)
+
+        # J2 where running host reports unhealthy (HTTP 503) -> FAIL; where host version differs -> DRIFT.
+        res_j2_unhealthy = run_dtu_cli_probe(
+            j2,
+            headless,
+            "http://127.0.0.1:8941",
+            expected_version="0.145.32",
+            runner=lambda a, _t: (0, "amplifier 0.145.32\n", "") if a[1:] == ["--version"] else (0, json.dumps({"universes": []}), ""),
+            http_fetcher=lambda _u, _t: (503, "down"),
+        )
+        self.assertEqual(res_j2_unhealthy.status, "FAIL")
+
+        res_j2_host_drift = run_dtu_cli_probe(
+            j2,
+            headless,
+            "http://127.0.0.1:8941",
+            expected_version="0.145.32",
+            runner=lambda a, _t: (0, "amplifier 0.145.32\n", "") if a[1:] == ["--version"] else (0, json.dumps({"universes": []}), ""),
+            http_fetcher=lambda _u, _t: (200, json.dumps({"ok": True, "version": "0.145.31"})),
+        )
+        self.assertEqual(res_j2_host_drift.status, "DRIFT")
+
+        # Unrelated version output like "Python 3.12.1" alone MUST NOT be mistaken for Amplifier's version -> FAIL!
+        self.assertEqual(
+            run_dtu_cli_probe(j2, headless, "local", runner=lambda _a, _t: (0, "Python 3.12.1\n", "")).status,
+            "FAIL",
+        )
+
+        # Version mismatch -> DRIFT (even on J1).
+        res_drift = run_dtu_cli_probe(j1, headless, "local", expected_version="0.145.99", runner=ok_runner)
+        self.assertEqual(res_drift.status, "DRIFT")
+        self.assertIn("0.145.32", res_drift.detail)
+        self.assertIn("0.145.99", res_drift.detail)
+
+        # Local DTU tooling faults (unreadable manifests / invalid JSON) -> UNAVAILABLE (not product FAIL).
+        def bad_dtu_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+            if argv[1:] == ["--version"]:
+                return 0, "amplifier 0.145.32\n", ""
+            if argv[1:] == ["--local", "diagnostics", "--json"]:
+                return 0, json.dumps(_healthy_reach_payload(os_name="linux", arch="x86_64", version="0.145.32")), ""
+            return 0, json.dumps({"universes": [], "unreadable": ["corrupt.toml"]}), ""
+
+        self.assertEqual(run_dtu_cli_probe(j2, headless, "local", runner=bad_dtu_runner).status, "UNAVAILABLE")
+        self.assertEqual(
+            run_dtu_cli_probe(
+                j2,
+                headless,
+                "local",
+                runner=lambda a, _t: (
+                    (0, "amplifier 0.145.32", "")
+                    if a[1:] == ["--version"]
+                    else (
+                        (0, json.dumps(_healthy_reach_payload(os_name="linux", arch="x86_64", version="0.145.32")), "")
+                        if a[1:] == ["--local", "diagnostics", "--json"]
+                        else (0, "{bad-json", "")
+                    )
+                ),
+            ).status,
+            "UNAVAILABLE",
+        )
+
+        # Secret redaction on CLI failure stderr + non-loopback URL / option injection / timeout -> FAIL.
+        syn_tok = "syn" + "tok_" + "ZzYyXxWwVvUu123456"
+        res_err = run_dtu_cli_probe(j2, headless, "local", runner=lambda _a, _t: (1, "", f"Bearer {syn_tok} failed"))
+        self.assertEqual(res_err.status, "FAIL")
+        self.assertNotIn(syn_tok, res_err.detail)
+        self.assertIn("[REDACTED]", res_err.detail)
+        self.assertEqual(run_dtu_cli_probe(j2, headless, "local", runner=lambda _a, _t: (0, "no version here", "")).status, "FAIL")
+        self.assertEqual(
+            run_dtu_cli_probe(
+                j2, headless, "local", runner=lambda a, t: (_ for _ in ()).throw(subprocess.TimeoutExpired(a, t))
+            ).status,
+            "FAIL",
+        )
+        self.assertEqual(run_dtu_cli_probe(j2, headless, "--evil", runner=ok_runner).status, "FAIL")
+        self.assertEqual(run_dtu_cli_probe(j2, headless, "https://192.0.2.10:8941", runner=ok_runner).status, "FAIL")
+
+        # Remote target, missing target, missing binaries -> UNAVAILABLE.
+        self.assertEqual(run_dtu_cli_probe(j2, headless, "remote-host-1", runner=ok_runner).status, "UNAVAILABLE")
+        self.assertEqual(run_dtu_cli_probe(j2, headless, None, runner=ok_runner).status, "UNAVAILABLE")
+        self.assertEqual(
+            run_dtu_cli_probe(j2, headless, "local", unified_bin="nonexistent-unified-bin-xyz").status,
+            "UNAVAILABLE",
+        )
+
+    def test_reality_check_probe_adapter_url_policy_health_consistency_and_honesty(self) -> None:
+        spec = load_parity_spec(PARITY_SPEC_PATH)
+        j2 = spec.journey_by_id("J2")
+        j3 = spec.journey_by_id("J3")
+        assert j2 is not None and j3 is not None
+        web = spec.surfaces["web"]
+        linux = spec.surfaces["linux-x86_64"]
+
+        rc_calls: list[list[str]] = []
+        http_calls: list[str] = []
+
+        def rc_runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+            rc_calls.append(list(argv))
+            return 0, json.dumps({"smart_tool_format": 1, "name": "reality-check", "version": "0.11.6"}), ""
+
+        def ok_http(url: str, _timeout: float) -> tuple[int, str]:
+            http_calls.append(url)
+            return 200, json.dumps({"ok": True, "app": "amplifier-unified", "version": "0.145.32"})
+
+        # J2/web: healthy /api/health + matching expected_version + explicit health_probe provenance -> PASS
+        for allowed_url in (
+            "https://127.0.0.1:8941",
+            "http://127.0.0.1:8941",
+            "http://localhost:8941",
+            "http://[::1]:8941",
+            "https://192.0.2.10:8941",
+        ):
+            res_j2 = run_reality_check_probe(
+                j2, web, allowed_url, expected_version="0.145.32", runner=rc_runner, http_fetcher=ok_http
+            )
+            self.assertEqual(res_j2.status, "PASS", allowed_url)
+            self.assertEqual(res_j2.probe_kind, "reality-check")
+            self.assertEqual(res_j2.evidence["health_probe"], "http-health")
+            self.assertEqual(res_j2.evidence["tool_version"], "0.11.6")
+            self.assertEqual(res_j2.evidence["host_version"], "0.145.32")
+
+        # J2/web version mismatch -> DRIFT
+        res_drift = run_reality_check_probe(
+            j2, web, "https://127.0.0.1:8941/api/health", expected_version="0.145.99", runner=rc_runner, http_fetcher=ok_http
+        )
+        self.assertEqual(res_drift.status, "DRIFT")
+        self.assertEqual(http_calls[-1], "https://127.0.0.1:8941/api/health")
+
+        # Contradictory or incomplete health JSON payloads MUST FAIL!
+        for bad_health in (
+            {"ok": True, "status": "error", "version": "0.145.32"},
+            {"ok": False, "status": "ok", "version": "0.145.32"},
+            {"ok": True, "status": "degraded", "version": "0.145.32"},
+            {"ok": True, "error": "db down", "version": "0.145.32"},
+            {"version": "0.145.32"},
+        ):
+            res_bad_health = run_reality_check_probe(
+                j2,
+                web,
+                "https://127.0.0.1:8941",
+                expected_version="0.145.32",
+                runner=rc_runner,
+                http_fetcher=lambda _u, _t, doc=bad_health: (200, json.dumps(doc)),
+            )
+            self.assertEqual(res_bad_health.status, "FAIL", bad_health)
+
+        # BadStatusLine and RecursionError MUST be caught cleanly inside run_reality_check_probe -> FAIL.
+        for exc_obj in (http.client.BadStatusLine("truncated"), RecursionError("deep nesting")):
+            res_exc = run_reality_check_probe(
+                j2,
+                web,
+                "https://127.0.0.1:8941",
+                runner=rc_runner,
+                http_fetcher=lambda _u, _t, e=exc_obj: (_ for _ in ()).throw(e),
+            )
+            self.assertEqual(res_exc.status, "FAIL", type(exc_obj).__name__)
+            self.assertEqual(res_exc.evidence["health_probe"], "http-health")
+
+        # J3/web (interactive UI journey): healthy web stays UNAVAILABLE; down web / version drift -> FAIL / DRIFT.
+        res_j3_honest = run_reality_check_probe(
+            j3, web, "https://127.0.0.1:8941", expected_version="0.145.32", runner=rc_runner, http_fetcher=ok_http
+        )
+        self.assertEqual(res_j3_honest.status, "UNAVAILABLE")
+        self.assertIn("--results-file", res_j3_honest.detail)
+        self.assertEqual(
+            run_reality_check_probe(
+                j3, web, "https://127.0.0.1:8941", expected_version="0.146.0", runner=rc_runner, http_fetcher=ok_http
+            ).status,
+            "DRIFT",
+        )
+        self.assertEqual(
+            run_reality_check_probe(
+                j3, web, "https://127.0.0.1:8941", runner=rc_runner, http_fetcher=lambda _u, _t: (503, "down")
+            ).status,
+            "FAIL",
+        )
+
+        # Non-web interactive surface and non-URL web target -> UNAVAILABLE (not product FAIL!).
+        res_desktop = run_reality_check_probe(j3, linux, "local", runner=rc_runner, http_fetcher=ok_http)
+        self.assertEqual(res_desktop.status, "UNAVAILABLE")
+        res_non_url = run_reality_check_probe(j2, web, "local", runner=rc_runner, http_fetcher=ok_http)
+        self.assertEqual(res_non_url.status, "UNAVAILABLE")
+        self.assertIn("non-URL", res_non_url.detail)
+
+        # Unsafe URLs AND plaintext http:// to non-loopback hosts refused fail-closed WITHOUT calling runner/fetcher!
+        rc_before = len(rc_calls)
+        http_before = len(http_calls)
+        for bad_url in (
+            "--evil-flag",
+            "file:///etc/passwd",
+            "ftp://example.invalid/health",
+            "http://192.0.2.10:8941",
+            "http://app.example.invalid/api/health",
+            "https://user:pass@app.example.invalid",
+            "https://app.example.invalid/api?token=secret",
+            "https://app.example.invalid/path#frag",
+            "http://bad host/health",
+        ):
+            bad_res = run_reality_check_probe(j2, web, bad_url, runner=rc_runner, http_fetcher=ok_http)
+            self.assertEqual(bad_res.status, "FAIL", bad_url)
+        self.assertEqual(len(rc_calls), rc_before)
+        self.assertEqual(len(http_calls), http_before)
+
+        # Missing target, missing binary, OR broken local reality-check manifest -> UNAVAILABLE (tooling fault, not product FAIL).
+        self.assertEqual(run_reality_check_probe(j2, web, None, runner=rc_runner, http_fetcher=ok_http).status, "UNAVAILABLE")
+        self.assertEqual(
+            run_reality_check_probe(j2, web, "https://127.0.0.1:8941", reality_check_bin="nonexistent-rc-xyz").status,
+            "UNAVAILABLE",
+        )
+        self.assertEqual(
+            run_reality_check_probe(j2, web, "https://127.0.0.1:8941", runner=lambda _a, _t: (1, "", "broken")).status,
+            "UNAVAILABLE",
+        )
+
+    def test_default_http_health_fetcher_and_no_redirect_handler(self) -> None:
+        spec = load_parity_spec(PARITY_SPEC_PATH)
+        j2 = spec.journey_by_id("J2")
+        assert j2 is not None
+        web = spec.surfaces["web"]
+        redirect_target_hits: list[str] = []
+
+        class _TestHealthHandler(BaseHTTPRequestHandler):
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/ok/api/health":
+                    body = json.dumps({"ok": True, "version": "0.145.32"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/redirect/api/health":
+                    self.send_response(302)
+                    self.send_header("Location", "/followed")
+                    self.end_headers()
+                elif self.path == "/followed":
+                    redirect_target_hits.append(self.path)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"ok": true}')
+                elif self.path == "/down/api/health":
+                    body = b'{"ok": false}'
+                    self.send_response(503)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/badstatus/api/health":
+                    self.connection.close()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = HTTPServer(("127.0.0.1", 0), _TestHealthHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            code_ok, body_ok = _default_http_health_fetcher(f"http://127.0.0.1:{port}/ok/api/health", 5.0)
+            self.assertEqual(code_ok, 200)
+            self.assertEqual(json.loads(body_ok)["version"], "0.145.32")
+
+            # _NoRedirectHandler MUST refuse 302 without following Location!
+            code_redir, _ = _default_http_health_fetcher(f"http://127.0.0.1:{port}/redirect/api/health", 5.0)
+            self.assertEqual(code_redir, 302)
+            self.assertEqual(redirect_target_hits, [])
+
+            code_503, _ = _default_http_health_fetcher(f"http://127.0.0.1:{port}/down/api/health", 5.0)
+            self.assertEqual(code_503, 503)
+
+            # Abrupt socket close triggers BadStatusLine, caught cleanly by run_reality_check_probe as FAIL.
+            rc_stub = lambda _a, _t: (0, json.dumps({"name": "reality-check", "version": "0.11.6"}), "")
+            bad_line_res = run_reality_check_probe(
+                j2, web, f"http://127.0.0.1:{port}/badstatus", runner=rc_stub
+            )
+            self.assertEqual(bad_line_res.status, "FAIL")
+            self.assertEqual(bad_line_res.evidence["health_probe"], "http-health")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_sandbox_journey_probe_adapter_engine_readiness_and_no_false_j1_pass(self) -> None:
+        spec = load_parity_spec(PARITY_SPEC_PATH)
+        j1 = spec.journey_by_id("J1")
+        assert j1 is not None
+        linux = spec.surfaces["linux-x86_64"]
+        macos = spec.surfaces["macos-arm64"]
+
+        engines_json = json.dumps(
+            [
+                {
+                    "name": "qemu",
+                    "installed": True,
+                    "version": "10.2.1",
+                    "host_compatible": True,
+                    "accelerator_accessible": True,
+                },
+                {
+                    "name": "tart",
+                    "installed": False,
+                    "version": None,
+                    "host_compatible": False,
+                    "accelerator_accessible": False,
+                },
+            ]
+        )
+
+        # Healthy KVM/QEMU engine on local Linux MUST stay UNAVAILABLE for J1 (never false-green clean-room PASS!).
+        res_linux = run_sandbox_journey_probe(j1, linux, "local", expected_version="0.145.32", runner=lambda _a, _t: (0, engines_json, ""))
+        self.assertEqual(res_linux.status, "UNAVAILABLE")
+        self.assertEqual(res_linux.source, "probe")
+        self.assertEqual(res_linux.evidence["backend"], "qemu")
+        self.assertEqual(res_linux.evidence["tool_version"], "10.2.1")
+        self.assertTrue(res_linux.evidence["engine_installed"])
+        self.assertTrue(res_linux.evidence["engine_compatible"])
+        self.assertTrue(res_linux.evidence["accelerator_accessible"])
+        self.assertFalse(res_linux.evidence["clean_room_verified"])
+        self.assertIn("--results-file", res_linux.detail)
+
+        # Missing local hypervisor/accelerator OR broken sandbox-computer engines -> UNAVAILABLE (not product FAIL!).
+        broken_kvm = json.dumps(
+            [{"name": "qemu", "installed": True, "version": "10.2.1", "host_compatible": True, "accelerator_accessible": False}]
+        )
+        res_broken = run_sandbox_journey_probe(j1, linux, "local", runner=lambda _a, _t: (0, broken_kvm, ""))
+        self.assertEqual(res_broken.status, "UNAVAILABLE")
+        self.assertFalse(res_broken.evidence["accelerator_accessible"])
+
+        # Incompatible engine on this host (tart checked locally on Linux) -> UNAVAILABLE.
+        res_incompat = run_sandbox_journey_probe(j1, macos, "local", runner=lambda _a, _t: (0, engines_json, ""))
+        self.assertEqual(res_incompat.status, "UNAVAILABLE")
+        self.assertFalse(res_incompat.evidence["engine_compatible"])
+
+        # Remote target, missing target, missing binary, bad JSON -> UNAVAILABLE; option injection -> FAIL.
+        self.assertEqual(run_sandbox_journey_probe(j1, macos, "mac-host-1", runner=lambda _a, _t: (0, engines_json, "")).status, "UNAVAILABLE")
+        self.assertEqual(run_sandbox_journey_probe(j1, linux, None, runner=lambda _a, _t: (0, engines_json, "")).status, "UNAVAILABLE")
+        self.assertEqual(
+            run_sandbox_journey_probe(j1, linux, "local", sandbox_bin="nonexistent-sandbox-bin-xyz").status,
+            "UNAVAILABLE",
+        )
+        self.assertEqual(run_sandbox_journey_probe(j1, linux, "local", runner=lambda _a, _t: (0, "{}", "")).status, "UNAVAILABLE")
+        self.assertEqual(run_sandbox_journey_probe(j1, linux, "--evil", runner=lambda _a, _t: (0, engines_json, "")).status, "FAIL")
+
+    def test_output_dir_atomic_artifacts_and_check_gate_cli(self) -> None:
+        runner = CliRunner()
+        spec = load_parity_spec(PARITY_SPEC_PATH)
+
+        # Tag sanitization prevents path traversal and normalizes v-prefix.
+        self.assertEqual(sanitize_report_tag("v0.145.32"), "0.145.32")
+        self.assertEqual(sanitize_report_tag(None), "unversioned")
+        self.assertEqual(sanitize_report_tag("../0.145.32"), "0.145.32")
+        with self.assertRaises(ValueError):
+            sanitize_report_tag("...")
+
+        all_tier1_items = []
+        for j in spec.journeys:
+            if j.release_gate != "recommended":
+                continue
+            for sid in j.surfaces:
+                if spec.surfaces[sid].tier != "tier-1":
+                    continue
+                ev: dict[str, object] = {"runner": "ci", "version": "0.145.32"}
+                if j.probe_for_surface(sid) == "sandbox-journey" or (j.probe_for_surface(sid) == "dtu-cli" and j.id != "J2"):
+                    ev["clean_room_verified"] = True
+                all_tier1_items.append(
+                    {
+                        "journey_id": j.id,
+                        "surface_id": sid,
+                        "status": "PASS",
+                        "detail": "Verified clean-room receipt",
+                        "evidence": ev,
+                    }
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "reports"
+            res_file = Path(td) / "full-pass.json"
+            res_file.write_text(
+                json.dumps({"expected_version": "0.145.32", "results": all_tier1_items}),
+                encoding="utf-8",
+            )
+
+            # 1) parity run --output-dir writes both parity-0.145.32.json and .md atomically.
+            r_run = runner.invoke(
+                cli_main,
+                [
+                    "parity", "run", str(PARITY_SPEC_PATH),
+                    "--results-file", str(res_file),
+                    "--expected-version", "v0.145.32",
+                    "--output-dir", str(out_dir),
+                    "--strict-coverage",
+                    "--json",
+                ],
+            )
+            self.assertEqual(r_run.exit_code, 0, r_run.output)
+            json_art = out_dir / "parity-0.145.32.json"
+            md_art = out_dir / "parity-0.145.32.md"
+            self.assertTrue(json_art.is_file())
+            self.assertTrue(md_art.is_file())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(json_art.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(md_art.stat().st_mode), 0o600)
+
+            # 2) check-gate passes (exit 0) for exact spec + matching version + basename-only report_path!
+            r_gate_ok = runner.invoke(
+                cli_main,
+                [
+                    "parity", "check-gate", str(PARITY_SPEC_PATH), str(json_art),
+                    "--expected-version", "0.145.32", "--strict-coverage", "--json",
+                ],
+            )
+            self.assertEqual(r_gate_ok.exit_code, 0, r_gate_ok.output)
+            gate_ok = json.loads(r_gate_ok.output)
+            self.assertTrue(gate_ok["ok"])
+            self.assertEqual(gate_ok["decision"], "allow")
+            self.assertTrue(gate_ok["version_matches"])
+            self.assertTrue(gate_ok["fresh"])
+            self.assertEqual(gate_ok["report_path"], "parity-0.145.32.json")
+            self.assertNotIn(str(out_dir), r_gate_ok.output)
+
+            # Missing --expected-version is rejected by CLI!
+            r_missing_ver = runner.invoke(cli_main, ["parity", "check-gate", str(PARITY_SPEC_PATH), str(json_art)])
+            self.assertNotEqual(r_missing_ver.exit_code, 0)
+
+            # 3) check-gate blocks (exit 1) when requested version mismatches!
+            r_gate_mismatch = runner.invoke(
+                cli_main,
+                ["parity", "check-gate", str(PARITY_SPEC_PATH), str(json_art), "--expected-version", "0.145.33", "--json"],
+            )
+            self.assertEqual(r_gate_mismatch.exit_code, 1, r_gate_mismatch.output)
+            gate_mm = json.loads(r_gate_mismatch.output)
+            self.assertEqual(gate_mm["decision"], "block")
+            self.assertFalse(gate_mm["version_matches"])
+
+            # 4) Unverified report -> exit 2 by default, exit 1 under --strict-coverage.
+            unverified_report = evaluate_parity_results(spec, [], expected_version="0.145.32")
+            unv_json, _ = write_parity_report_artifacts(unverified_report, out_dir, tag="0.145.32-unv")
+            r_unv = runner.invoke(
+                cli_main,
+                ["parity", "check-gate", str(PARITY_SPEC_PATH), str(unv_json), "--expected-version", "0.145.32", "--json"],
+            )
+            self.assertEqual(r_unv.exit_code, 2, r_unv.output)
+            self.assertEqual(json.loads(r_unv.output)["decision"], "unverified")
+
+            r_unv_strict = runner.invoke(
+                cli_main,
+                [
+                    "parity", "check-gate", str(PARITY_SPEC_PATH), str(unv_json),
+                    "--expected-version", "0.145.32", "--strict-coverage", "--json",
+                ],
+            )
+            self.assertEqual(r_unv_strict.exit_code, 1, r_unv_strict.output)
+            self.assertEqual(json.loads(r_unv_strict.output)["decision"], "block")
+
+            # 5) Blocking parity run (--strict-coverage with empty results) STILL writes artifacts atomically before exit 1.
+            block_out = Path(td) / "blocked-reports"
+            r_block_art = runner.invoke(
+                cli_main,
+                [
+                    "parity", "run", str(PARITY_SPEC_PATH),
+                    "--expected-version", "0.145.34",
+                    "--output-dir", str(block_out),
+                    "--strict-coverage",
+                    "--json",
+                ],
+            )
+            self.assertEqual(r_block_art.exit_code, 1, r_block_art.output)
+            self.assertTrue((block_out / "parity-0.145.34.json").is_file())
+            self.assertTrue((block_out / "parity-0.145.34.md").is_file())
+            v_block = check_parity_gate(spec, block_out / "parity-0.145.34.json", expected_version="0.145.34")
+            self.assertEqual(v_block["decision"], "block")
+
+    def test_check_parity_gate_spec_binding_tamper_modes_and_freshness(self) -> None:
+        spec = load_parity_spec(PARITY_SPEC_PATH)
+        now_utc = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+        full_cells = []
+        for j in spec.journeys:
+            if j.release_gate != "recommended":
+                continue
+            for sid in j.surfaces:
+                if spec.surfaces[sid].tier != "tier-1":
+                    continue
+                ev: dict[str, object] = {"runner": "ci", "version": "0.145.32"}
+                if j.probe_for_surface(sid) == "sandbox-journey" or (j.probe_for_surface(sid) == "dtu-cli" and j.id != "J2"):
+                    ev["clean_room_verified"] = True
+                full_cells.append(make_cell(j, spec.surfaces[sid], "PASS", "verified", ev, source="external"))
+        base_report = evaluate_parity_results(
+            spec,
+            full_cells,
+            expected_version="0.145.32",
+            generated_at=now_utc.isoformat(),
+        )
+        base_doc = parity_report_dict(base_report)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def _check(name: str, doc: dict, **kwargs: object) -> dict:
+                p = root / f"{name}.json"
+                p.write_text(json.dumps(doc), encoding="utf-8")
+                return check_parity_gate(spec, p, expected_version="0.145.32", now=now_utc, **kwargs)  # type: ignore[arg-type]
+
+            # Baseline valid report -> allow.
+            ok_v = _check("valid", base_doc)
+            self.assertEqual(ok_v["decision"], "allow")
+            self.assertEqual(ok_v["report_path"], "valid.json")
+
+            # 1) Deleted cells + tampered summary allow -> BLOCK!
+            deleted = json.loads(json.dumps(base_doc))
+            deleted["results"] = deleted["results"][:-1]
+            v_del = _check("deleted", deleted)
+            self.assertEqual(v_del["decision"], "block")
+            self.assertFalse(v_del["coverage_complete"])
+            self.assertEqual(v_del["unverified_count"], 1)
+
+            # 2) Relabelled surface_tier="preview" & release_gate="advisory" on a FAIL cell -> BLOCK!
+            relabelled = json.loads(json.dumps(base_doc))
+            relabelled["results"][0]["status"] = "FAIL"
+            relabelled["results"][0]["surface_tier"] = "preview"
+            relabelled["results"][0]["release_gate"] = "advisory"
+            v_relab = _check("relabelled", relabelled)
+            self.assertEqual(v_relab["decision"], "block")
+            self.assertEqual(v_relab["blocking_findings"][0]["surface_tier"], "tier-1")
+            self.assertEqual(v_relab["blocking_findings"][0]["release_gate"], "recommended")
+
+            # 3) Unknown / malformed statuses ("fail", "SKIPPED", None) -> BLOCK!
+            for idx, bad_status in enumerate(("fail", "SKIPPED", None)):
+                bad_st = json.loads(json.dumps(base_doc))
+                bad_st["results"][0]["status"] = bad_status
+                v_st = _check(f"bad-status-{idx}", bad_st)
+                self.assertEqual(v_st["decision"], "block", bad_status)
+                self.assertTrue(v_st["integrity_errors"], bad_status)
+
+            # 4) Wrong spec_id or wrong spec_version -> BLOCK!
+            wrong_sid = json.loads(json.dumps(base_doc))
+            wrong_sid["spec_id"] = "other-parity-spec"
+            self.assertEqual(_check("wrong-spec-id", wrong_sid)["decision"], "block")
+
+            wrong_sver = json.loads(json.dumps(base_doc))
+            wrong_sver["spec_version"] = "9.9.9"
+            self.assertEqual(_check("wrong-spec-ver", wrong_sver)["decision"], "block")
+
+            # 5) Flipped summary flags: block with empty blocking_findings gets honest block reason (NOT "passed")!
+            flipped_block = json.loads(json.dumps(base_doc))
+            flipped_block["release_gate_decision"] = "block"
+            v_flip = _check("flipped-block", flipped_block)
+            self.assertEqual(v_flip["decision"], "block")
+            self.assertNotIn("passed", v_flip["reason"].lower())
+
+            # Injected attacker fields in raw blocking_findings are NOT echoed into projected blocking_findings.
+            injected = json.loads(json.dumps(base_doc))
+            injected["blocking_findings"] = [{"evil_key": "injected-value"}]
+            v_inj = _check("injected-blocking", injected)
+            self.assertEqual(v_inj["decision"], "block")
+            self.assertNotIn("injected-value", json.dumps(v_inj["blocking_findings"]))
+
+            # 6) Sandbox PASS/INTENTIONAL_IDIOM and J1/dtu-cli PASS/INTENTIONAL_IDIOM stripped of clean_room_verified -> caught!
+            no_cr = json.loads(json.dumps(base_doc))
+            for cell in no_cr["results"]:
+                if cell["probe_kind"] == "sandbox-journey":
+                    cell["source"] = "probe"
+                    cell["evidence"]["clean_room_verified"] = False
+                    break
+            v_nocr = _check("no-clean-room", no_cr)
+            self.assertEqual(v_nocr["decision"], "block")
+            self.assertTrue(v_nocr["integrity_errors"])
+
+            # Sandbox INTENTIONAL_IDIOM without clean_room_verified=true cannot satisfy coverage in gate or evaluate_parity_results.
+            idiom_no_cr = json.loads(json.dumps(base_doc))
+            j1 = spec.journey_by_id("J1")
+            assert j1 is not None
+            linux_surface = spec.surfaces["linux-x86_64"]
+            headless_surface = spec.surfaces["headless-cli"]
+            linux_idiom = j1.allowed_os_idioms[2]
+            for cell in idiom_no_cr["results"]:
+                if cell["journey_id"] == "J1" and cell["surface_id"] == "linux-x86_64":
+                    cell["status"] = "INTENTIONAL_IDIOM"
+                    cell["evidence"]["idiom"] = linux_idiom
+                    cell["evidence"]["clean_room_verified"] = False
+            v_idiom_nocr = _check("idiom-no-clean-room", idiom_no_cr)
+            self.assertEqual(v_idiom_nocr["decision"], "block")
+            self.assertTrue(v_idiom_nocr["integrity_errors"])
+
+            eval_idiom_nocr = evaluate_parity_results(
+                spec,
+                [
+                    make_cell(
+                        j1,
+                        linux_surface,
+                        "INTENTIONAL_IDIOM",
+                        "Allowed OS idiom without clean-room receipt",
+                        {"version": "0.145.32", "idiom": linux_idiom, "clean_room_verified": False},
+                        source="external",
+                    ),
+                    make_cell(
+                        j1,
+                        headless_surface,
+                        "PASS",
+                        "Headless J1 without clean-room receipt",
+                        {"version": "0.145.32"},
+                        source="external",
+                    ),
+                ],
+                expected_version="0.145.32",
+                require_complete_tier1_coverage=True,
+            )
+            self.assertEqual(eval_idiom_nocr.release_gate_decision, "block")
+            by_key = {(c.journey_id, c.surface_id): c for c in eval_idiom_nocr.results}
+            self.assertEqual(by_key[("J1", "linux-x86_64")].status, "UNAVAILABLE")
+            self.assertEqual(by_key[("J1", "headless-cli")].status, "UNAVAILABLE")
+
+            dtu_j1_no_cr = json.loads(json.dumps(base_doc))
+            for cell in dtu_j1_no_cr["results"]:
+                if cell["journey_id"] == "J1" and cell["surface_id"] == "headless-cli":
+                    cell["evidence"].pop("clean_room_verified", None)
+            v_dtu_nocr = _check("dtu-j1-no-clean-room", dtu_j1_no_cr)
+            self.assertEqual(v_dtu_nocr["decision"], "block")
+            self.assertTrue(v_dtu_nocr["integrity_errors"])
+
+            # 7) Freshness: stale (>24h), missing, unparseable, naive, or future generated_at -> unverified (block under strict).
+            for name, ts in (
+                ("stale", (now_utc - timedelta(hours=25)).isoformat()),
+                ("missing", None),
+                ("garbage", "not-a-timestamp"),
+                ("naive", "2026-12-30T12:00:00"),
+                ("future", (now_utc + timedelta(hours=2)).isoformat()),
+            ):
+                ts_doc = json.loads(json.dumps(base_doc))
+                ts_doc["generated_at"] = ts
+                v_soft = _check(f"ts-soft-{name}", ts_doc, strict_coverage=False)
+                self.assertEqual(v_soft["decision"], "unverified", name)
+                self.assertFalse(v_soft["fresh"], name)
+
+                v_strict = _check(f"ts-strict-{name}", ts_doc, strict_coverage=True)
+                self.assertEqual(v_strict["decision"], "block", name)
+                self.assertFalse(v_strict["fresh"], name)
+
+            # Empty expected_version or invalid max_age_hours raises ValueError.
+            with self.assertRaises(ValueError):
+                check_parity_gate(spec, root / "valid.json", expected_version="")
+            with self.assertRaises(ValueError):
+                check_parity_gate(spec, root / "valid.json", expected_version="0.145.32", max_age_hours=0.0)
 
     def test_parity_files_contain_no_private_paths_ips_or_uuids(self) -> None:
         win_user_re = re.compile(r"[A-Za-z]:\\Users\\[a-zA-Z0-9._-]+")
