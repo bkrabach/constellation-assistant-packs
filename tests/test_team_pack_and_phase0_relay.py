@@ -10,7 +10,6 @@ import re
 import stat
 import sys
 import tempfile
-import tomllib
 import unittest
 
 from click.testing import CliRunner

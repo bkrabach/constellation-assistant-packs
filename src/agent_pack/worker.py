@@ -14,10 +14,11 @@ Settlement:
 
 * finished turn -> park as ``NEEDS_REVIEW`` (``resolve`` only on a
   ``resolve_on_complete`` route)
-* route with ``review_cmd`` -> ``resolve`` also needs independent approvals bound
-  to the exact saved commit
-* Amplifier turn whose end was not confirmed -> keep the checkout and park; the
-  session may still be running, so the item is never re-run automatically
+* saved commits are never resolved without ``review_cmd``: independent approvals
+  from two or more model families, bound to the exact saved commit
+* Amplifier turn whose end was not confirmed, or that ended with a tool call still
+  running -> leave the checkout untouched and park; the session may still be
+  writing there, so the item is never re-run automatically
 * ``BLOCKED:`` / ``NEEDS_HUMAN:``, no route, or forbidden repo -> park (``block``)
 * crash or timeout -> ``unclaim`` (park after ``MAX_ATTEMPTS`` failed turns)
 * lost custody, or an item held by someone else -> leave it untouched
@@ -56,6 +57,7 @@ log = logging.getLogger("agent_pack.worker")
 ALWAYS_FORBIDDEN = ("amplifier-core", "microsoft/amplifier-core")
 MAX_ATTEMPTS = 3
 MAX_REPLY_CHARS = 20_000
+MAX_REVIEW_BYTES = 1_000_000
 TRACKER_TIMEOUT_S = 120
 PROJECT_RE = re.compile(r"[a-z][a-z0-9_]{1,30}")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
@@ -104,7 +106,7 @@ class SaveFailed(Exception):
 
 
 class Unconfirmed(Exception):
-    """An Amplifier turn was sent but its end was never confirmed."""
+    """An Amplifier session may still be working in the checkout."""
 
 
 # Set by SIGTERM/SIGINT. Only the model turn and the idle wait react to it, so cleanup is never cut off.
@@ -265,10 +267,14 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
             need(amplifier_bin, f"route {route.name!r}: the amplifier backend needs amplifier_bin")
             need(route.mode == "workspace", f"route {route.name!r}: the amplifier backend cannot enforce read_only")
         need(
-            type(route.review_families) is int and route.review_families >= 1,
-            f"route {route.name!r}: review_families must be a positive integer",
+            type(route.review_families) is int and route.review_families >= 2,
+            f"route {route.name!r}: review_families must be an integer of at least 2",
         )
         need("review_families" not in raw or route.review_cmd, f"route {route.name!r}: review_families needs review_cmd")
+        need(
+            not route.resolve_on_complete or route.review_cmd or route.mode == "read_only",
+            f"route {route.name!r}: resolve_on_complete needs review_cmd unless mode is read_only",
+        )
         need(BRANCH_PREFIX_RE.fullmatch(route.branch_prefix), f"route {route.name!r}: invalid branch_prefix")
         need(
             not forbidden_match([route.name, route.repo_path.name, route.match_repo], forbidden),
@@ -450,13 +456,18 @@ def run_acp_turn(
     cfg: WorkerConfig, route: Route, cwd: Path, prompt: str,
     progress: dict, custody: subprocess.Popen | None = None,
 ) -> dict:
-    """Run one prompt over ACP stdio; return the final reply and stop reason.
+    """Run one prompt over ACP stdio; return the last message, all text and the stop reason.
 
     ``progress["prompted"]`` is set once the prompt is sent: failures before that
     are the environment's, not the item's.
 
     Closing an Amplifier attachment does not stop its session. An interrupted
     Amplifier turn is therefore cancelled and confirmed, or raises ``Unconfirmed``.
+
+    Amplifier also reports ``end_turn`` while delegated or background tools are
+    still running, so a tool call without a final status raises ``Unconfirmed``.
+    (``_amplifier/retire`` cannot answer this: the host reports ``busy`` for any
+    recently used session.)
     """
     amplifier = route.backend == "amplifier"
     if amplifier:
@@ -470,7 +481,8 @@ def run_acp_turn(
     deadline = time.monotonic() + cfg.turn_timeout_s
     lines: queue.Queue[str] = queue.Queue()
     messages: dict[str, str] = {}
-    denied = 0
+    tools: dict[str, str] = {}
+    denied = segment = 0
     with tempfile.TemporaryFile("w+", errors="replace") as errors:
         proc = subprocess.Popen(
             command,
@@ -492,7 +504,7 @@ def run_acp_turn(
             return receive(request_id, method, deadline)
 
         def receive(request_id: int, method: str, until: float, *, interruptible: bool = True) -> dict:
-            nonlocal denied
+            nonlocal denied, segment
             while True:
                 if interruptible and _STOP.is_set():
                     raise Stopped
@@ -523,9 +535,14 @@ def run_acp_turn(
                 if message["method"] == "session/update":
                     update = message["params"]["update"]
                     if update.get("sessionUpdate") == "agent_message_chunk":
-                        message_id = update.get("messageId") or "reply"
+                        # Amplifier sends no messageId: a tool call ends the current message.
+                        message_id = update.get("messageId") or f"segment-{segment}"
                         chunk = update.get("content", {}).get("text", "")
                         messages[message_id] = (messages.get(message_id, "") + chunk)[-MAX_REPLY_CHARS:]
+                    elif update.get("sessionUpdate") in ("tool_call", "tool_call_update"):
+                        segment += 1
+                        call_id = update["toolCallId"]
+                        tools[call_id] = update.get("status") or tools.get(call_id, "pending")
                 elif "id" in message:
                     if message["method"] == "session/request_permission":
                         # Nobody is here to approve: reject anything beyond the session mode.
@@ -563,6 +580,12 @@ def run_acp_turn(
                 if amplifier:
                     cancel(session_id)  # raises Unconfirmed unless the turn is known to have ended
                 raise
+            running = sum(status not in ("completed", "failed") for status in tools.values())
+            if amplifier and running and result.get("stopReason") != "cancelled":
+                raise Unconfirmed(
+                    f"Amplifier session {session_id} may still be running "
+                    f"({running} tool call(s) unfinished when its turn ended)"
+                )
         except (OSError, KeyError, AttributeError, TypeError) as exc:
             raise WorkerError(f"ACP exchange failed: {type(exc).__name__}: {exc}") from exc
         finally:
@@ -572,8 +595,13 @@ def run_acp_turn(
                 proc.stdin.close()
             if not reader.is_alive():
                 proc.stdout.close()
-    reply = next(reversed(messages.values()), "") if messages else ""
-    return {"reply": redact(reply, key).strip(), "stop_reason": result.get("stopReason"), "denied": denied}
+    reply = next(reversed(messages.values()), "")
+    return {
+        "reply": redact(reply, key).strip(),
+        "text": redact("\n".join(messages.values()), key).strip(),
+        "stop_reason": result.get("stopReason"),
+        "denied": denied,
+    }
 
 
 # --- checkout ---------------------------------------------------------------
@@ -705,8 +733,9 @@ def review_gate(
 
         {"reviews": [{"reviewer": "...", "family": "...", "head_sha": "...", "verdict": "approve"}]}
 
-    It passes when ``review_families`` distinct families approve ``head`` and no
-    review of ``head`` says anything else. Prose is never interpreted.
+    It passes when ``review_families`` distinct families approve ``head``, each
+    through a different reviewer, and no review of ``head`` says anything else.
+    Prose is never interpreted.
     """
     gate = {"passed": False, "head_sha": head, "approvals": [], "detail": ""}
     env = dict(
@@ -724,7 +753,13 @@ def review_gate(
             gate["detail"] = f"review command did not run: {exc}"
             return gate
         try:
-            while proc.poll() is None:
+            while True:
+                finished = proc.poll() is not None
+                if os.fstat(out.fileno()).st_size > MAX_REVIEW_BYTES:
+                    gate["detail"] = f"review command printed more than {MAX_REVIEW_BYTES} bytes"
+                    return gate
+                if finished:
+                    break
                 if _STOP.is_set():
                     raise Stopped
                 if _custody_lost(custody):
@@ -745,7 +780,7 @@ def review_gate(
             {name: review[name] for name in ("reviewer", "family", "head_sha", "verdict")}
             for review in json.loads(output)["reviews"]
         ]
-        if not all(isinstance(value, str) and value for review in reviews for value in review.values()):
+        if not all(isinstance(value, str) and value.strip() for review in reviews for value in review.values()):
             raise TypeError
     except (ValueError, KeyError, TypeError):
         gate["detail"] = "review command did not print the required JSON verdicts"
@@ -753,10 +788,17 @@ def review_gate(
     current = [review for review in reviews if review["head_sha"] == head]
     rejected = [review["reviewer"] for review in current if review["verdict"] != "approve"]
     approved = [review for review in current if review["verdict"] == "approve"]
-    families = {review["family"].strip().lower() for review in approved}
+    claims: dict[str, set[str]] = {}  # normalized reviewer -> normalized families it claims
+    for review in approved:
+        reviewer, family = (" ".join(review[name].split()).casefold() for name in ("reviewer", "family"))
+        claims.setdefault(reviewer, set()).add(family)
+    families = {family for claimed in claims.values() for family in claimed}
+    doubled = sorted(reviewer for reviewer, claimed in claims.items() if len(claimed) > 1)
     gate["approvals"] = [f"{review['reviewer']} ({review['family']})" for review in approved]
     if rejected:
         gate["detail"] = f"not approved by {', '.join(rejected)}"
+    elif doubled:
+        gate["detail"] = f"one reviewer claims several model families: {', '.join(doubled)}"
     elif len(families) < route.review_families:
         gate["detail"] = f"{len(families)} of {route.review_families} model families approved {head}"
     elif _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{branch}") != head:
@@ -841,19 +883,19 @@ def _work_item(
         base = prepare_checkout(cfg, route, checkout)
         turn = run_acp_turn(cfg, route, checkout, build_prompt(cfg, route, item), record, custody)
     except Unconfirmed:
-        live = True  # the session may still be writing here
+        live = True  # the session may still be writing here: do not read, move or remove it
         record["recovery_path"] = str(checkout)
         raise
     finally:
         try:
             # Also on failure, stop or lost custody: partial work is kept for review.
-            if record["prompted"]:
+            if record["prompted"] and not live:
                 branch = f"{route.branch_prefix}{item_id}-{nonce}"
                 saved, files = preserve_work(route, checkout, base, branch, item_id)
                 record.update(branch=saved, changed_files=files[:50])
         except Exception as exc:
             keep = True
-            kept = checkout if live else retain_checkout(cfg, checkout)
+            kept = retain_checkout(cfg, checkout)
             record["recovery_path"] = str(kept)
             log.error("could not save the work of %s; kept %s: %s", item_id, kept, exc)
             raise SaveFailed(f"NEEDS_HUMAN: checkout kept at {kept}; work was not saved ({exc})") from exc
@@ -864,16 +906,18 @@ def _work_item(
     reply, saved = turn["reply"], record.get("branch")
     record.update(stop_reason=turn["stop_reason"], permissions_denied=turn["denied"], summary=reply[:600])
     note = f"\nWork saved to local branch {saved}." if saved else ""
-    marker = BLOCKED_RE.search(reply)
+    # Searched in all text: a background tool update can split the final message.
+    marker = BLOCKED_RE.search(turn["text"])
     if marker:
-        return "blocked", reply[marker.start() :].strip()[:800] + note
+        return "blocked", turn["text"][marker.start() :].strip()[:800] + note
     if route.backend == "amplifier" and turn["stop_reason"] == "cancelled":
         return "blocked", f"NEEDS_HUMAN: the Amplifier session was stopped.{note}"
     if turn["stop_reason"] != "end_turn" or not reply:
         return "failed", f"turn did not complete (stopReason={turn['stop_reason']}, reply={len(reply)} chars){note}"
     if not route.review_cmd:
-        if route.resolve_on_complete:
-            return "resolved", reply[:800] + note
+        # Only read_only routes can get here with resolve_on_complete; commits still need review.
+        if route.resolve_on_complete and not saved:
+            return "resolved", reply[:800]
         return "needs_review", f"NEEDS_REVIEW: {saved or 'no changes'} \u2014 {reply[:600]}"
     if not saved:
         return "needs_review", f"NEEDS_REVIEW: no changes to review \u2014 {reply[:600]}"
@@ -942,7 +986,7 @@ def run_claimed_item(cfg: WorkerConfig, item: dict, failures: dict[str, int] | N
     except CustodyLost:
         outcome = "custody_lost"
     except Unconfirmed as exc:
-        outcome, reason = "unconfirmed", f"NEEDS_HUMAN: {exc}. Checkout kept at {record.get('recovery_path')}."
+        outcome, reason = "unconfirmed", f"NEEDS_HUMAN: checkout left at {record.get('recovery_path')}. {exc}"
     except Stopped:
         outcome, reason = "interrupted", "worker was stopped"
     except Exception as exc:  # any failure must release the item, never strand it

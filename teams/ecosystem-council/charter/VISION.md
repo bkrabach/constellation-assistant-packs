@@ -10,6 +10,7 @@ without a person babysitting it.
   limits, simplify or delete them. Do not work around them. Do it in the same
   change when safe; otherwise file the removal.
 - Fix the shared component so everyone benefits, not one role's glue.
+- Never modify `amplifier-core` without explicit human authorization.
 - Challenge any request, including the owner's, when you see a better approach.
 - Finish the loop: merge, release, verify, clean up, tell the reporter.
 - Admin-merge only a green PR that independent reviewers from more than one model

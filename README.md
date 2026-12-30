@@ -15,7 +15,7 @@ Declarative agent compositions and automatic 30-minute sync for [Amplifier Const
 - **`packs/google-workspace/`** — Personal Google Workspace & Gmail composition extending `personal-assistant`: loopback Streamable HTTP MCP sidecar (21 Gmail, Calendar, Drive, Tasks, and Contacts tools with strict `readOnlyHint` separation), multi-account `account="all"` aggregation with email aliases, built-in `/setup` browser wizard (`agent-pack google-setup`), and proactive 30-minute Gmail inbox & Google Calendar monitors (plus optional `microsoft_personal`, `dev_relay`, and guarded `reach_browser` sidecars).
 - **`packs/microsoft-personal/`** — Personal Microsoft account (`consumers` authority) composition extending `personal-assistant`: loopback Streamable HTTP MCP sidecar (20 Microsoft Graph v1.0 tools for Outlook Mail, Calendar, OneDrive, To Do, and Contacts), built-in `/setup` browser wizard (`agent-pack microsoft-setup`), and 30-minute Outlook inbox & calendar monitors.
 - **`packs/dev-relay/`** — Optional least-privilege Bot-to-Dev ticket relay sidecar (`dev_relay_policy_get`, `dev_relay_list`, `dev_relay_get`, `dev_relay_submit`, `dev_relay_evaluate_verdicts`) supporting `amplifier-work-tracker` (Beads) as the primary queue-based atomic work-plane backend (with pre-submit atomic JSON fallback when unavailable), `[dispatch.roles]` routing-role resolution and advisory structured peer-review verdict checks, without exposing SSH, Reach, or policy-write privileges.
-- **`teams/ecosystem-council/`** — Declarative 7-role Constellation Team Pack (`team.toml`, native `amplifier-converge` Charter under `charter/`, cross-environment parity journey spec under `parity/journeys.toml`, and role definitions under `roles/`) for autonomous operation of the Amplifier ecosystem (`field-support`, `platform-parity`, `simplifier-craft`, `release-conductor`, `user-sentinel`, `intent-steward`, `evolution-lab`).
+- **`teams/ecosystem-council/`** — Declarative 7-role Constellation Team Pack (`team.toml`, native `amplifier-converge` Charter under `charter/`, cross-environment parity journey spec under `parity/journeys.toml`, and role definitions under `roles/`) for autonomous operation of the Amplifier ecosystem (`field-support`, `platform-parity`, `simplifier-craft`, `release-conductor`, `user-sentinel`, `intent-steward`, `evolution-lab`). The council never modifies `amplifier-core` without explicit human authorization.
 - **`packs/microsoft/`** — Microsoft 365 & engineering composition extending `personal-assistant`: WorkIQ monitors (inbox, calendar, Teams), M365 & engineering guidance, guarded Amplifier Reach browser proxy (plus optional integration if your team runs [Amplifier Team Pulse](https://github.com/microsoft/amplifier-bundle-team-pulse)), and pinned Azure DevOps / Azure read-only MCP bridges.
 - **`src/agent_pack/`** — Reusable Python library + thin Click CLI (`agent-pack`) that renders layered instructions/configs, validates/renders multi-agent Team Packs (`agent-pack team`), validates and executes Cross-Environment Parity matrices (`agent-pack parity`), and keeps installations automatically synced every 30 minutes without touching local preferences, secrets, or learned memory.
 
@@ -111,23 +111,24 @@ default_route = "main"
 name = "main"
 repo_path = "/path/to/project"                    # outside the runtime workspace
 mode = "workspace"                                # workspace (sandbox writes) | read_only
-# resolve_on_complete = true                      # only for non-code, self-verifying or reviewed routes
+# resolve_on_complete = true                      # needs review_cmd, unless mode is read_only
 # backend = "amplifier"                           # amplifier | agent-runtime
 # review_cmd = ["/path/to/review-hook"]           # independent review, bound to the saved commit
-# review_families = 2                             # distinct model families that must approve
+# review_families = 2                             # distinct model families that must approve (minimum 2)
 ```
 
 | Result of the turn | Item |
 | --- | --- |
 | Finished (`end_turn`) | blocked as `NEEDS_REVIEW: <branch> — <summary>` (`no changes` if nothing was saved) |
-| Finished, on a `resolve_on_complete` route | resolved, naming the saved branch |
+| Finished, on a `resolve_on_complete` route | resolved once `review_cmd` approves the saved commit; a `read_only` route without one resolves only when nothing was saved |
 | Reply has a line starting `BLOCKED:` / `NEEDS_HUMAN:`, no matching route, or a forbidden repository | blocked with the reason |
 | Crash, timeout or stop | released to ready; blocked after 3 failed turns in one worker process |
 | Failure before the prompt is sent (key, runtime start, unreadable item, clone) | released; never counted against the item |
 | Custody lost, or the item is held by someone else | left untouched; the turn is stopped |
 | Work cannot be saved | blocked as `NEEDS_HUMAN`; the checkout is kept in `worktree_root/recovery/` |
 | Review hook does not approve the saved commit | blocked as `REVIEW_FAILED`, never resolved |
-| Amplifier turn whose end is not confirmed, or a session someone stopped | blocked as `NEEDS_HUMAN`, never re-run automatically |
+| Amplifier turn whose end is not confirmed, or that ends with a tool call still running | blocked as `NEEDS_HUMAN`, never re-run automatically; the checkout is left untouched in `worktree_root` |
+| Amplifier session someone stopped | blocked as `NEEDS_HUMAN`, never re-run automatically |
 
 Requeue a blocked item with `amplifier-work-tracker block --clear`. Failures back off exponentially. The activity feed records `outcome`, `settled` (the tracker confirmed it) and `item_state`; `--once` exits nonzero when the item was not settled or the turn failed.
 
@@ -139,10 +140,10 @@ Requeue a blocked item with `amplifier-work-tracker block --clear`. Failures bac
 {"reviews": [{"reviewer": "a", "family": "vendor-a", "head_sha": "<REVIEW_HEAD_SHA>", "verdict": "approve"}]}
 ```
 
-The gate passes only when `review_families` distinct families approve that exact commit and no review of it says anything else. Prose and verdicts for other commits never count. The activity feed records `head_sha` and `review`, so a later merge can require the same commit (`gh pr merge --match-head-commit`). The hook is trusted operator code: keep it outside the repository and `worktree_root`.
+The gate passes only when `review_families` distinct families approve that exact commit, each through a different `reviewer`, and no review of it says anything else. Output over 1 MB fails the gate. Prose and verdicts for other commits never count. The activity feed records `head_sha` and `review`, so a later merge can require the same commit (`gh pr merge --match-head-commit`). The hook is trusted operator code: keep it outside the repository and `worktree_root`.
 
 ### Boundaries
 
-An `amplifier` session is **not sandboxed**. The clone is its working folder; the session can do whatever the Amplifier host's access mode allows. The worker rejects permission requests, so a host in Ask mode denies those actions. On a timeout or stop the worker cancels the session and waits for the host to confirm.
+An `amplifier` session is **not sandboxed**. The clone is its working folder; the session can do whatever the Amplifier host's access mode allows. The worker rejects permission requests, so a host in Ask mode denies those actions. On a timeout or stop the worker cancels the session and waits for the host to confirm. The host can end a turn while delegated or background tools still run, so the worker treats any tool call without a final status as still running.
 
 The worker itself does not push or merge. With the runtime's default isolated command network the agent cannot push or open pull requests, and its commands see only its workspace and system programs. The key file and activity feed must be outside the runtime workspace and every `repo_path`; `recovery/` is inside the workspace, so move kept checkouts you care about. `amplifier-core` is always forbidden, matched on the item's `repos`, the route and the repository's remotes (not on prose); `forbidden_repos` can only add to that list. A clone is used rather than `git worktree`, because the sandbox cannot read Git data outside its workspace.

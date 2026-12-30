@@ -1015,7 +1015,7 @@ class GoogleWorkspaceMCP:
             connect_section = f"""
             <section class="card">
               <h2>Connect a Google Account</h2>
-              <p class="meta">Sign in with Google Workspace or personal Gmail. Repeat for as many accounts as you want CLU to triage.</p>
+              <p class="meta">Sign in with Google Workspace or personal Gmail. Repeat for as many accounts as you want your assistant to triage.</p>
               <form method="post" action="/oauth/start" class="stack">
                 <input type="hidden" name="csrf" value="{esc(csrf)}">
                 <label>Optional short label (defaults to email)<input name="account" placeholder="e.g. personal or work"></label>
