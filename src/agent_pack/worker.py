@@ -3,9 +3,11 @@
 Claim one item, run one ACP turn in an isolated local clone, keep the work on a
 new branch of the source repository, and settle the item honestly:
 
-* finished turn -> ``resolve``
+* finished turn -> park as ``NEEDS_REVIEW`` (``resolve`` only on a
+  ``resolve_on_complete`` route)
 * ``BLOCKED:`` / ``NEEDS_HUMAN:``, no route, or forbidden repo -> park (``block``)
-* crash or timeout -> ``unclaim`` (park after ``MAX_ATTEMPTS`` failures)
+* crash or timeout -> ``unclaim`` (park after ``MAX_ATTEMPTS`` failed turns)
+* lost custody, or an item held by someone else -> leave it untouched
 
 The checkout is a clone, not a linked worktree: a linked worktree keeps its Git
 data outside the runtime's sandboxed workspace, so the agent cannot use Git in it.
@@ -46,14 +48,15 @@ PROJECT_RE = re.compile(r"[a-z][a-z0-9_]{1,30}")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
 BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*[/_-]?")
 BLOCKED_RE = re.compile(r"^[\s>#*_`-]*(BLOCKED|NEEDS_HUMAN)\b[*_`]*\s*:", re.MULTILINE)
-PR_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 SECRET_RE = re.compile(
-    r"(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AIza)[A-Za-z0-9_-]{10,}"
+    r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AIza)[A-Za-z0-9_-]{10,}"
     r"|(?i:bearer)\s+[A-Za-z0-9._~+/=-]{10,}|(?<=://)[^/\s@]+@"
 )
-# Worker route mode -> ACP session mode id. "auto" never widens past the sandbox.
-MODES = {"auto": "workspace", "ask": "ask", "read_only": "read_only"}
-ROUTE_KEYS = {"name", "match_prefixes", "match_repo", "repo_path", "branch_prefix", "mode", "instructions_prefix"}
+MODES = ("workspace", "read_only")  # ACP session mode ids; never wider than the sandbox
+ROUTE_KEYS = {
+    "name", "match_prefixes", "match_repo", "repo_path", "branch_prefix", "mode", "instructions_prefix",
+    "resolve_on_complete",
+}
 CONFIG_KEYS = {
     "project", "actor", "lane", "work_tracker_bin", "runtime_bin", "runtime_home", "api_key_file",
     "worktree_root", "activity_feed_path", "poll_interval_s", "turn_timeout_s", "forbidden_repos",
@@ -73,6 +76,18 @@ class Stopped(Exception):
     """A requested stop interrupted the model turn."""
 
 
+class CustodyLost(Exception):
+    """The tracker stopped renewing this worker's hold."""
+
+
+class Refused(Exception):
+    """The item must not be worked."""
+
+
+class SaveFailed(Exception):
+    """The turn's work could not be saved to the source repository."""
+
+
 # Set by SIGTERM/SIGINT. Only the model turn and the idle wait react to it, so cleanup is never cut off.
 _STOP = threading.Event()
 
@@ -84,8 +99,9 @@ class Route:
     match_prefixes: tuple[str, ...] = ()
     match_repo: str = ""
     branch_prefix: str = "worker/"
-    mode: str = "auto"
+    mode: str = "workspace"
     instructions_prefix: str = ""
+    resolve_on_complete: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,6 +130,36 @@ def mentioned_repo(text: str, slugs: tuple[str, ...]) -> str | None:
         if short and re.search(rf"(?<![\w.-]){pattern}(?![\w-])", text, re.IGNORECASE):
             return slug
     return None
+
+
+def forbidden_match(names: list[str], forbidden: tuple[str, ...]) -> str | None:
+    """Return the forbidden entry matching a repository name, path or URL in ``names``."""
+
+    def short(value: str) -> str:
+        last = re.split(r"[/:\\]", value.strip().rstrip("/\\"))[-1]
+        return last.lower().removesuffix(".git").replace("_", "-")
+
+    banned = {short(entry): entry for entry in forbidden}
+    return next((banned[short(name)] for name in names if short(name) in banned), None)
+
+
+def _api_key(cfg: WorkerConfig) -> str:
+    """Return the model key, refusing a missing, empty or group/world accessible key file."""
+    path = cfg.api_key_file
+    if not path:
+        return os.environ.get("AGENT_MODEL_API_KEY", "")
+    try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise WorkerError("api_key_file must be a regular file")
+        if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+            raise WorkerError("api_key_file must not be accessible to group or others (use mode 0600)")
+        key = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise WorkerError(f"cannot read api_key_file: {exc}") from exc
+    if not key:
+        raise WorkerError("api_key_file is empty")
+    return key
 
 
 def load_worker_config(path: str | Path) -> WorkerConfig:
@@ -175,13 +221,15 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
             match_prefixes=strings(raw, "match_prefixes"),
             match_repo=text(raw, "match_repo", ""),
             branch_prefix=text(raw, "branch_prefix", "worker/"),
-            mode=text(raw, "mode", "auto"),
+            mode=text(raw, "mode", "workspace"),
             instructions_prefix=text(raw, "instructions_prefix", ""),
+            resolve_on_complete=raw.get("resolve_on_complete", False),
         )
+        need(type(route.resolve_on_complete) is bool, f"route {route.name!r}: resolve_on_complete must be true or false")
         need(route.mode in MODES, f"route {route.name!r}: mode must be one of {sorted(MODES)}")
         need(BRANCH_PREFIX_RE.fullmatch(route.branch_prefix), f"route {route.name!r}: invalid branch_prefix")
         need(
-            not mentioned_repo(f"{route.repo_path.name} {route.match_repo}", forbidden),
+            not forbidden_match([route.name, route.repo_path.name, route.match_repo], forbidden),
             f"route {route.name!r} targets a forbidden repository",
         )
         need(
@@ -193,7 +241,7 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
     need(len(names) == len(set(names)), "route names must be unique")
     default_route = text(data, "default_route", "")
     need(not default_route or default_route in names, f"default_route {default_route!r} is not a route name")
-    return WorkerConfig(
+    cfg = WorkerConfig(
         project=project,
         actor=actor,
         lane=text(data, "lane", "lane:eng"),
@@ -209,6 +257,17 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
         poll_interval_s=seconds("poll_interval_s", 60.0),
         turn_timeout_s=seconds("turn_timeout_s", 900.0),
     )
+    for key, private in (("api_key_file", cfg.api_key_file), ("activity_feed_path", cfg.activity_feed_path)):
+        need(
+            private is None or not any(private.is_relative_to(d) for d in (workspace, *(r.repo_path for r in routes))),
+            f"{key} must be outside the runtime workspace, worktree_root and every repo_path",
+        )
+    if cfg.api_key_file:
+        try:
+            _api_key(cfg)
+        except WorkerError as exc:
+            raise WorkerConfigError(str(exc)) from exc
+    return cfg
 
 
 # --- work tracker -----------------------------------------------------------
@@ -241,22 +300,22 @@ def claim_next_item(cfg: WorkerConfig) -> dict | None:
         return None
     if proc.returncode != 0 or not NAME_RE.fullmatch(str(item_id)):
         raise WorkerError(f"claim returned an unusable item id (exit {proc.returncode})")
-    item = {"id": str(item_id), "repos": []}
+    item = {"id": str(item_id)}
     for key in ("title", "description", "acceptance", "design"):
         item[key] = str(payload.get(key) or "")
-    # ``claim`` omits the item's repos; the read-only full record has them.
-    item["repos"] = [str(repo) for repo in _read_item(cfg, item["id"]).get("repos") or []]
     return item
 
 
 def _read_item(cfg: WorkerConfig, item_id: str) -> dict:
-    """Read one item's full record; an unreadable record is an empty dict."""
+    """Read one item's full record. An unreadable record raises; it is never an empty one."""
+    proc = _tracker(cfg, "list", "--id", item_id, "--json")
     try:
-        record = json.loads(_tracker(cfg, "list", "--id", item_id, "--json").stdout)["items"][0]
-        return record if isinstance(record, dict) else {}
-    except (WorkerError, ValueError, KeyError, IndexError, TypeError) as exc:
-        log.warning("could not read %s: %s", item_id, exc)
-        return {}
+        record = json.loads(proc.stdout)["items"][0]
+        if proc.returncode == 0 and record["id"] == item_id and record["status"] and isinstance(record["repos"], list):
+            return record
+    except (ValueError, KeyError, IndexError, TypeError):
+        pass
+    raise WorkerError(f"could not read the record of {item_id} (exit {proc.returncode})")
 
 
 # --- routing and prompt -----------------------------------------------------
@@ -300,13 +359,9 @@ def build_prompt(cfg: WorkerConfig, route: Route, item: dict) -> str:
 # --- ACP turn ---------------------------------------------------------------
 
 
-def _child_env(cfg: WorkerConfig) -> tuple[dict[str, str], str]:
-    env = dict(os.environ)
-    if cfg.api_key_file:
-        if os.name != "nt" and stat.S_IMODE(cfg.api_key_file.stat().st_mode) & 0o077:
-            raise WorkerError("api_key_file must not be accessible to group or others (use mode 0600)")
-        env["AGENT_MODEL_API_KEY"] = cfg.api_key_file.read_text(encoding="utf-8").strip()
-    return env, env.get("AGENT_MODEL_API_KEY", "")
+def _custody_lost(custody: subprocess.Popen | None) -> bool:
+    """``custody`` exits nonzero when it can no longer renew the hold."""
+    return custody is not None and custody.poll() not in (None, 0)
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -325,9 +380,17 @@ def _kill_tree(proc: subprocess.Popen) -> None:
             continue
 
 
-def run_acp_turn(cfg: WorkerConfig, route: Route, cwd: Path, prompt: str) -> dict:
-    """Run one prompt over ACP stdio; return the final reply and stop reason."""
-    env, key = _child_env(cfg)
+def run_acp_turn(
+    cfg: WorkerConfig, route: Route, cwd: Path, prompt: str,
+    progress: dict, custody: subprocess.Popen | None = None,
+) -> dict:
+    """Run one prompt over ACP stdio; return the final reply and stop reason.
+
+    ``progress["prompted"]`` is set once the prompt is sent: failures before that
+    are the environment's, not the item's.
+    """
+    key = _api_key(cfg)
+    env = dict(os.environ, **({"AGENT_MODEL_API_KEY": key} if key else {}))
     deadline = time.monotonic() + cfg.turn_timeout_s
     lines: queue.Queue[str] = queue.Queue()
     messages: dict[str, str] = {}
@@ -354,6 +417,8 @@ def run_acp_turn(cfg: WorkerConfig, route: Route, cwd: Path, prompt: str) -> dic
             while True:
                 if _STOP.is_set():
                     raise Stopped
+                if _custody_lost(custody):
+                    raise CustodyLost
                 if time.monotonic() >= deadline:
                     raise WorkerError(f"turn exceeded {cfg.turn_timeout_s:g}s during {method}")
                 try:
@@ -399,11 +464,11 @@ def run_acp_turn(cfg: WorkerConfig, route: Route, cwd: Path, prompt: str) -> dic
             call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
             session = call(2, "session/new", {"cwd": str(cwd), "mcpServers": []})
             session_id, modes = session["sessionId"], session.get("modes") or {}
-            target = MODES[route.mode]
-            if modes and modes.get("currentModeId") != target:
-                call(3, "session/set_mode", {"sessionId": session_id, "modeId": target})
+            if modes and modes.get("currentModeId") != route.mode:
+                call(3, "session/set_mode", {"sessionId": session_id, "modeId": route.mode})
             elif not modes and route.mode == "read_only":
                 raise WorkerError("runtime offers no session modes; cannot enforce read_only")
+            progress["prompted"] = True
             result = call(4, "session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
         except (OSError, KeyError, AttributeError, TypeError) as exc:
             raise WorkerError(f"ACP exchange failed: {type(exc).__name__}: {exc}") from exc
@@ -434,9 +499,10 @@ def _git(*args: str, env: dict | None = None, check: bool = True) -> str:
 def prepare_checkout(cfg: WorkerConfig, route: Route, checkout: Path) -> str:
     """Clone the route's repository at HEAD into ``checkout``; return the base commit."""
     repo = str(route.repo_path)
-    forbidden = mentioned_repo(_git("-C", repo, "remote", "-v"), cfg.forbidden_repos)
+    remotes = [line.split()[1] for line in _git("-C", repo, "remote", "-v").splitlines()]
+    forbidden = forbidden_match(remotes, cfg.forbidden_repos)
     if forbidden:
-        raise WorkerError(f"route repository has a forbidden remote ({forbidden})")
+        raise Refused(f"route repository has a forbidden remote ({forbidden})")
     base = _git("-C", repo, "rev-parse", "HEAD")
     _git("clone", "--quiet", "--no-hardlinks", "--no-checkout", repo, str(checkout))
     _git("-C", str(checkout), "checkout", "--quiet", "--detach", base)
@@ -456,15 +522,22 @@ def preserve_work(route: Route, checkout: Path, base: str, branch: str, item_id:
 
     The agent controls the checkout's ``.git``, so no Git command here runs with
     its configuration or hooks: commits are fetched, and files are staged with
-    the source repository's Git directory and a temporary index.
+    the source repository's Git directory and a temporary index. Raises unless
+    everything was saved, so the caller keeps the checkout.
     """
     if checkout.is_symlink() or not checkout.is_dir():
         raise WorkerError("checkout was replaced; its work cannot be saved")
     repo, ref = str(route.repo_path), f"refs/heads/{branch}"
     git_dir = checkout / ".git"
-    if git_dir.is_dir() and not git_dir.is_symlink():
-        _git("-C", repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", str(checkout), f"+HEAD:{ref}", check=False)
-    parent = _git("-C", repo, "rev-parse", "--verify", "--quiet", ref, check=False) or base
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        raise WorkerError("checkout .git was replaced; its commits cannot be saved")
+    tips = {name: sha for sha, name in (line.split("\t") for line in _git("ls-remote", str(checkout)).splitlines())}
+    if "HEAD" not in tips:
+        raise WorkerError("checkout has no HEAD commit")
+    _git("-C", repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", str(checkout), f"+HEAD:{ref}")
+    parent = _git("-C", repo, "rev-parse", "--verify", ref)
+    if parent != tips["HEAD"]:
+        raise WorkerError("saved branch does not match the checkout HEAD")
     source = _git("-C", repo, "rev-parse", "--absolute-git-dir")
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
@@ -479,11 +552,32 @@ def preserve_work(route: Route, checkout: Path, base: str, branch: str, item_id:
             message = f"worker snapshot of uncommitted changes for {item_id}"
             commit = _git(*snapshot, "commit-tree", tree, "-p", parent, "-m", message, env=env)
             _git("-C", repo, "update-ref", ref, commit)
-    head = _git("-C", repo, "rev-parse", "--verify", "--quiet", ref, check=False)
-    files = _git("-C", repo, "diff", "--name-only", base, head).splitlines() if head else []
-    if head and not files:
+    head = _git("-C", repo, "rev-parse", "--verify", ref)
+    files = _git("-C", repo, "diff", "--name-only", base, head).splitlines()
+    # Commits outside HEAD (other branches, stashes) and nested repositories are not in ``ref``.
+    for name, sha in tips.items():
+        if name.startswith("refs/heads/") or name == "refs/stash":
+            if subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode:
+                raise WorkerError(f"checkout has unsaved commits on {name}")
+    raw = _git("-C", repo, "diff", "--raw", "-z", "--no-renames", base, head).split("\0")
+    for meta, name in zip(raw[::2], raw[1::2]):
+        if meta.split()[1] == "160000" and (checkout / name / ".git").exists():
+            raise WorkerError(f"checkout has a nested repository at {name}")
+    if not files:
         _git("-C", repo, "update-ref", "-d", ref)
     return (branch if files else None), files
+
+
+def retain_checkout(cfg: WorkerConfig, checkout: Path) -> Path:
+    """Move an unsaved checkout to the private recovery directory; return where it is."""
+    recovery = cfg.worktree_root / "recovery"
+    try:
+        if not recovery.is_symlink():
+            recovery.mkdir(mode=0o700, exist_ok=True)
+            return checkout.rename(recovery / checkout.name)
+    except OSError as exc:
+        log.error("could not move %s to recovery: %s", checkout, exc)
+    return checkout
 
 
 def remove_checkout(checkout: Path) -> None:
@@ -493,8 +587,9 @@ def remove_checkout(checkout: Path) -> None:
 
     def writable_retry(function, target, _info) -> None:
         try:
-            os.chmod(os.path.dirname(target), 0o700)
-            os.chmod(target, 0o700)
+            for path in (os.path.dirname(target), target):
+                if not os.path.islink(path):  # chmod follows links, possibly out of the checkout
+                    os.chmod(path, 0o700)
             function(target)
         except OSError as exc:
             log.error("could not remove %s: %s", target, exc)
@@ -526,114 +621,173 @@ def append_activity(path: Path, record: dict) -> None:
         os.close(fd)
 
 
-def _settle(cfg: WorkerConfig, item_id: str, outcome: str, reason: str) -> str:
-    """Write the outcome to the tracker; return what actually happened."""
-    actor = ("--id", item_id, "--actor", cfg.actor)
+def _holds(record: dict, actor: str) -> bool:
+    return record.get("status") == "held" and record.get("holder") == actor
+
+
+def _write(cfg: WorkerConfig, item_id: str, verb: str, landed: str, *args: str) -> bool:
+    """Run one tracker write; on a reported failure, read back whether it landed anyway."""
+    if _tracker(cfg, verb, "--id", item_id, "--actor", cfg.actor, *args).returncode == 0:
+        return True
+    log.error("%s reported failure for %s", verb, item_id)
+    return _read_item(cfg, item_id)["status"] == landed
+
+
+def _settle(cfg: WorkerConfig, item_id: str, outcome: str, reason: str) -> tuple[bool, str]:
+    """Write ``outcome`` to the tracker; return (confirmed, resulting item state).
+
+    ``unclaim`` is not fenced on the holder, so ownership is re-read before each release.
+    """
     try:
+        if not _holds(_read_item(cfg, item_id), cfg.actor):
+            return False, "untouched"
         if outcome == "resolved":
-            if _tracker(cfg, "resolve", *actor, f"--reason={reason}").returncode == 0:
-                return "resolved"
-            log.error("resolve failed for %s; releasing", item_id)
-        # ``unclaim`` refuses an item that is not held, so it cannot reopen a resolved one.
-        if _tracker(cfg, "unclaim", *actor).returncode != 0:
-            return "error"
-        if outcome in ("blocked", "refused"):
-            # An unclaimed item is immediately ready again; block it or it is re-claimed forever.
-            return "blocked" if _tracker(cfg, "block", *actor, f"--reason={reason}").returncode == 0 else "unclaimed"
-        return "unclaimed"
+            if _write(cfg, item_id, "resolve", "resolved", f"--reason={reason}"):
+                return True, "resolved"
+            if not _holds(_read_item(cfg, item_id), cfg.actor):
+                return False, "untouched"
+        if not _write(cfg, item_id, "unclaim", "open"):
+            return False, "held"
+        if outcome in ("failed", "interrupted", "resolved"):
+            return outcome != "resolved", "open"
+        # An unclaimed item is immediately ready again; block it, unless someone already took it.
+        if _read_item(cfg, item_id)["status"] != "open":
+            return False, "untouched"
+        blocked = _write(cfg, item_id, "block", "blocked", f"--reason={reason}")
+        return blocked, "blocked" if blocked else "open"
     except WorkerError as exc:
         log.error("could not settle %s: %s", item_id, exc)
-        return "error"
+        return False, "unknown"
+
+
+def _work_item(
+    cfg: WorkerConfig, route: Route, item: dict, record: dict, custody: subprocess.Popen
+) -> tuple[str, str]:
+    """Run the turn in a fresh clone and save its work; return (outcome, reason)."""
+    item_id, nonce = item["id"], uuid.uuid4().hex[:8]
+    cfg.worktree_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    checkout = cfg.worktree_root / f"{item_id}-{nonce}"
+    base, keep = "", False
+    try:
+        base = prepare_checkout(cfg, route, checkout)
+        turn = run_acp_turn(cfg, route, checkout, build_prompt(cfg, route, item), record, custody)
+    finally:
+        try:
+            # Also on failure, stop or lost custody: partial work is kept for review.
+            if record["prompted"]:
+                branch = f"{route.branch_prefix}{item_id}-{nonce}"
+                saved, files = preserve_work(route, checkout, base, branch, item_id)
+                record.update(branch=saved, changed_files=files[:50])
+        except Exception as exc:
+            keep = True
+            kept = retain_checkout(cfg, checkout)
+            record["recovery_path"] = str(kept)
+            log.error("could not save the work of %s; kept %s: %s", item_id, kept, exc)
+            raise SaveFailed(f"NEEDS_HUMAN: checkout kept at {kept}; work was not saved ({exc})") from exc
+        finally:
+            if not keep:
+                remove_checkout(checkout)
+
+    reply, saved = turn["reply"], record.get("branch")
+    record.update(stop_reason=turn["stop_reason"], permissions_denied=turn["denied"], summary=reply[:600])
+    note = f"\nWork saved to local branch {saved}." if saved else ""
+    marker = BLOCKED_RE.search(reply)
+    if marker:
+        return "blocked", reply[marker.start() :].strip()[:800] + note
+    if turn["stop_reason"] != "end_turn" or not reply:
+        return "failed", f"turn did not complete (stopReason={turn['stop_reason']}, reply={len(reply)} chars){note}"
+    if route.resolve_on_complete:
+        return "resolved", reply[:800] + note
+    return "needs_review", f"NEEDS_REVIEW: {saved or 'no changes'} \u2014 {reply[:600]}"
+
+
+def _clean(value: object, key: str) -> object:
+    """Redact and bound every string that is persisted."""
+    if isinstance(value, str):
+        return redact(value, key).replace("\0", "")[:800]
+    if isinstance(value, list):
+        return [_clean(entry, key) for entry in value]
+    return value
+
+
+def succeeded(record: dict) -> bool:
+    """True when the item ended where intended and the tracker confirmed it."""
+    return record["settled"] and record["outcome"] not in ("failed", "interrupted", "save_failed", "custody_lost")
 
 
 def run_claimed_item(cfg: WorkerConfig, item: dict, failures: dict[str, int] | None = None) -> dict:
     """Execute one claimed item, clean up, settle it, and record the outcome."""
     failures = {} if failures is None else failures
     item_id, started = item["id"], time.monotonic()
-    record: dict = {"item_id": item_id, "project": cfg.project, "actor": cfg.actor, "title": redact(item["title"])[:200]}
-    outcome, reason, custody = "failed", "", None
+    record: dict = {
+        "item_id": item_id, "project": cfg.project, "actor": cfg.actor,
+        "title": redact(item["title"])[:200], "prompted": False,
+    }
+    outcome, reason, custody, key = "failed", "", None, ""
     try:
+        key = _api_key(cfg)
         # Renewed custody stops the reaper from re-queueing a long-running item.
         custody = subprocess.Popen(
             _tracker_argv(cfg, "custody", "--id", item_id, "--actor", cfg.actor, "--pid", str(os.getpid())),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
-        text = "\n".join([item["title"], item["description"], item["acceptance"], item["design"], *item["repos"]])
-        forbidden = mentioned_repo(text, cfg.forbidden_repos)
-        route = None if forbidden else select_route(cfg, item)
-        if route is None:
-            outcome = "refused"
-            reason = f"mentions forbidden repository {forbidden}" if forbidden else "no route matches this item"
+        if failures.get(item_id, 0) >= MAX_ATTEMPTS:
+            record["repeated_failure"] = True
+            outcome, reason = "blocked", f"failed {failures[item_id]} times in this worker"
         else:
-            record["route"] = route.name
-            nonce = uuid.uuid4().hex[:8]
-            cfg.worktree_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            checkout = cfg.worktree_root / f"{item_id}-{nonce}"
-            try:
-                base = prepare_checkout(cfg, route, checkout)
-                try:
-                    turn = run_acp_turn(cfg, route, checkout, build_prompt(cfg, route, item))
-                finally:
-                    # Also on failure or stop: partial work is kept for review.
-                    branch, files = preserve_work(route, checkout, base, f"{route.branch_prefix}{item_id}-{nonce}", item_id)
-                    record.update(branch=branch, changed_files=files[:50])
-            finally:
-                remove_checkout(checkout)
-            reply = turn["reply"]
-            record.update(stop_reason=turn["stop_reason"], permissions_denied=turn["denied"])
-            record["pull_requests"] = sorted(set(PR_RE.findall(reply)))[:5]
-            record["summary"] = reply[:600]
-            marker = BLOCKED_RE.search(reply)
-            if marker:
-                outcome, reason = "blocked", reply[marker.start() :].strip()[:800]
-            elif route.mode == "ask" and turn["denied"]:
-                outcome, reason = "blocked", "NEEDS_HUMAN: the turn requested permissions nobody could approve"
-            elif turn["stop_reason"] != "end_turn" or not reply:
-                reason = f"turn did not complete (stopReason={turn['stop_reason']}, reply={len(reply)} chars)"
+            repos = [str(repo) for repo in _read_item(cfg, item_id)["repos"]]
+            forbidden = forbidden_match(repos, cfg.forbidden_repos)
+            route = None if forbidden else select_route(cfg, {**item, "repos": repos})
+            if route is None:
+                outcome = "refused"
+                reason = f"targets forbidden repository {forbidden}" if forbidden else "no route matches this item"
             else:
-                outcome, reason = "resolved", reply[:800]
+                record["route"] = route.name
+                outcome, reason = _work_item(cfg, route, item, record, custody)
+    except Refused as exc:
+        outcome, reason = "refused", str(exc)
+    except SaveFailed as exc:
+        outcome, reason = "save_failed", str(exc)
+    except CustodyLost:
+        outcome = "custody_lost"
     except Stopped:
         outcome, reason = "interrupted", "worker was stopped"
     except Exception as exc:  # any failure must release the item, never strand it
-        outcome, reason = "failed", redact(f"{type(exc).__name__}: {exc}")[:800]
+        outcome, reason = "failed", f"{type(exc).__name__}: {exc}"
     finally:
-        lost = False
+        lost = _custody_lost(custody)
         if custody:
-            # A failed renewal only matters if the tracker has actually taken the item back.
-            lost = custody.poll() not in (None, 0) and _read_item(cfg, item_id).get("holder") != cfg.actor
             _kill_tree(custody)
-        if outcome == "failed" and not lost:
+        counted = outcome == "failed" and record["prompted"] and not lost
+        if counted:
             failures[item_id] = failures.get(item_id, 0) + 1
             if failures[item_id] >= MAX_ATTEMPTS:
+                record["repeated_failure"] = True
                 outcome, reason = "blocked", f"failed {MAX_ATTEMPTS} times; last error: {reason}"
-        if record.get("branch"):
-            reason = f"{reason}\nWork saved to local branch {record['branch']}."
         if lost:
-            # The tracker reclaimed this item; it is no longer ours to change.
-            outcome, settled = "custody_lost", "untouched"
+            # The tracker may have given the item to someone else; it is not ours to change.
+            outcome, reason = "custody_lost", "custody was lost; the item was left untouched"
+            settled, state = False, "untouched"
         else:
-            settled = _settle(cfg, item_id, outcome, redact(reason).replace("\0", ""))
+            settled, state = _settle(cfg, item_id, outcome, _clean(reason, key) or outcome)
+            if not settled and not counted and record["prompted"] and outcome != "interrupted":
+                failures[item_id] = failures.get(item_id, 0) + 1
         record.update(
             ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             outcome=outcome,
             settled=settled,
-            reason=redact(reason).replace("\0", "")[:800],
+            item_state=state,
+            reason=reason,
             elapsed_s=round(time.monotonic() - started, 1),
         )
-        log.info("%s: %s (%s)", item_id, outcome, settled)
+        record = {name: _clean(value, key) for name, value in record.items()}
+        log.info("%s: %s (settled=%s, item %s)", item_id, outcome, settled, state)
         if cfg.activity_feed_path:
             try:
                 append_activity(cfg.activity_feed_path, record)
             except OSError as exc:
                 log.error("could not write the activity feed: %s", exc)
     return record
-
-
-def _idle(seconds: float) -> None:
-    """Sleep until ``seconds`` pass or a stop is requested."""
-    end = time.monotonic() + seconds
-    while not _STOP.is_set() and time.monotonic() < end:
-        time.sleep(0.1)
 
 
 def run_worker(cfg: WorkerConfig, *, once: bool = False, max_items: int | None = None) -> list[dict]:
@@ -647,23 +801,28 @@ def run_worker(cfg: WorkerConfig, *, once: bool = False, max_items: int | None =
     done = streak = 0
     try:
         while not _STOP.is_set():
+            item, bad = None, False
             try:
+                _api_key(cfg)  # never claim an item that cannot be run
                 item = claim_next_item(cfg)
             except WorkerError as exc:
                 if once:
                     raise
                 log.error("%s", exc)
-                item = None
+                bad = True
             if item is not None:
-                records = [*records[-99:], run_claimed_item(cfg, item, failures)]
+                record = run_claimed_item(cfg, item, failures)
+                records = [*records[-99:], record]
                 done += 1
+                bad = not succeeded(record) or record.get("repeated_failure", False)
             if once or done == max_items:
                 break
-            # Back off on an empty queue or an unresolved item; exponentially while turns keep failing.
-            outcome = records[-1]["outcome"] if item is not None else "idle"
-            streak = streak + 1 if outcome == "failed" else 0
-            if outcome != "resolved":
-                _idle(min(cfg.poll_interval_s * 2 ** min(max(streak - 1, 0), 12), 3600))
+            # Back off exponentially while things keep failing; otherwise only wait on an empty queue.
+            streak = streak + 1 if bad else 0
+            if bad:
+                _STOP.wait(min(cfg.poll_interval_s * 2 ** min(streak - 1, 12), 3600))
+            elif item is None:
+                _STOP.wait(cfg.poll_interval_s)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)

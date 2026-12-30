@@ -1217,7 +1217,7 @@ def worker_run(config_path: Path, once: bool, max_items: int | None) -> None:
     """Claim and work ready items until stopped."""
     import logging
 
-    from .worker import WorkerError, run_worker
+    from .worker import WorkerError, run_worker, succeeded
 
     cfg = _load_worker(config_path)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1227,5 +1227,5 @@ def worker_run(config_path: Path, once: bool, max_items: int | None) -> None:
         raise click.ClickException(str(exc)) from exc
     if once:
         click.echo(json.dumps(records[0] if records else {"outcome": "idle"}, indent=2))
-        if records and records[0]["outcome"] in ("failed", "custody_lost"):
+        if records and not succeeded(records[0]):
             raise click.exceptions.Exit(1)

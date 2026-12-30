@@ -100,13 +100,20 @@ default_route = "main"
 [[routes]]
 name = "main"
 repo_path = "/path/to/project"                    # outside the runtime workspace
-mode = "auto"                                     # auto (sandbox writes) | ask | read_only
+mode = "workspace"                                # workspace (sandbox writes) | read_only
+# resolve_on_complete = true                      # only for non-code or self-verifying routes
 ```
 
 | Result of the turn | Item |
 | --- | --- |
-| Finished (`end_turn`) | resolved, naming the saved branch |
-| Reply has a line starting `BLOCKED:` / `NEEDS_HUMAN:`, no matching route, or a forbidden repository | blocked with the reason (`amplifier-work-tracker block --clear` to requeue) |
-| Crash, timeout or stop | released to ready; blocked after 3 failures in one worker process |
+| Finished (`end_turn`) | blocked as `NEEDS_REVIEW: <branch> — <summary>` (`no changes` if nothing was saved) |
+| Finished, on a `resolve_on_complete` route | resolved, naming the saved branch |
+| Reply has a line starting `BLOCKED:` / `NEEDS_HUMAN:`, no matching route, or a forbidden repository | blocked with the reason |
+| Crash, timeout or stop | released to ready; blocked after 3 failed turns in one worker process |
+| Failure before the prompt is sent (key, runtime start, unreadable item, clone) | released; never counted against the item |
+| Custody lost, or the item is held by someone else | left untouched; the turn is stopped |
+| Work cannot be saved | blocked as `NEEDS_HUMAN`; the checkout is kept in `worktree_root/recovery/` |
 
-`resolved` means the agent reported success. The worker does not review, test, push or merge the branch. With the runtime's default isolated command network the agent cannot push or open pull requests, and its commands see only its workspace and system programs. `amplifier-core` is always forbidden; `forbidden_repos` can only add to that list. A clone is used rather than `git worktree`, because the sandbox cannot read Git data outside its workspace.
+Requeue a blocked item with `amplifier-work-tracker block --clear`. Failures back off exponentially. The activity feed records `outcome`, `settled` (the tracker confirmed it) and `item_state`; `--once` exits nonzero when the item was not settled or the turn failed.
+
+The worker does not review, test, push or merge the branch. With the runtime's default isolated command network the agent cannot push or open pull requests, and its commands see only its workspace and system programs. The key file and activity feed must be outside the runtime workspace and every `repo_path`; `recovery/` is inside the workspace, so move kept checkouts you care about. `amplifier-core` is always forbidden, matched on the item's `repos`, the route and the repository's remotes (not on prose); `forbidden_repos` can only add to that list. A clone is used rather than `git worktree`, because the sandbox cannot read Git data outside its workspace.
