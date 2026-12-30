@@ -770,7 +770,11 @@ def run_claimed_item(cfg: WorkerConfig, item: dict, failures: dict[str, int] | N
             settled, state = False, "untouched"
         else:
             settled, state = _settle(cfg, item_id, outcome, _clean(reason, key) or outcome)
-            if not settled and not counted and record["prompted"] and outcome != "interrupted":
+            if settled and state in ("resolved", "blocked"):
+                # Clear per-item failure history once terminally settled (including confirmed repeated-failure
+                # parking) so a human who fixes and unblocks the item gets fresh attempts without restarting.
+                failures.pop(item_id, None)
+            elif not settled and not counted and record["prompted"] and outcome != "interrupted":
                 failures[item_id] = failures.get(item_id, 0) + 1
         record.update(
             ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),

@@ -513,6 +513,31 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.home / "pid").read_text()), 0)
 
+    def test_unblocking_a_parked_item_gets_fresh_attempts(self) -> None:
+        self.queue({})
+        self.behave(crash=True)
+        cfg = load_worker_config(self.config(poll_interval_s=0.01))
+        tracker_path = self.root / "tracker.json"
+        reopened = False
+
+        def wait_and_reopen(_sec: float) -> None:
+            nonlocal reopened
+            if not reopened:
+                state = json.loads(tracker_path.read_text())
+                if state["items"][0]["status"] == "blocked":
+                    state["items"][0]["status"] = "open"
+                    state["items"][0]["block_reason"] = ""
+                    tracker_path.write_text(json.dumps(state))
+                    self.behave(reply="Fixed cleanly.", shell="echo fixed > fixed.txt")
+                    reopened = True
+
+        with mock.patch.object(worker._STOP, "wait", wait_and_reopen):
+            records = run_worker(cfg, max_items=4)
+        self.assertTrue(reopened)
+        self.assertEqual([r["outcome"] for r in records[:3]], ["failed", "failed", "blocked"])
+        self.assertEqual((records[3]["outcome"], records[3]["settled"], records[3]["prompted"]), ("needs_review", True, True))
+        self.assert_clean()
+
     def test_cli_validate_config(self) -> None:
         ok = CliRunner().invoke(main, ["worker", "validate-config", str(self.config())])
         self.assertEqual(ok.exit_code, 0, ok.output)
