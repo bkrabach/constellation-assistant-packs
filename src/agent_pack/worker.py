@@ -1,10 +1,23 @@
 """Scoped autonomous Beads worker.
 
 Claim one item, run one ACP turn in an isolated local clone, keep the work on a
-new branch of the source repository, and settle the item honestly:
+new branch of the source repository, and settle the item honestly.
+
+Two backends speak ACP:
+
+* ``amplifier``: a real Amplifier session on the running Amplifier host, with
+  that host's tools and access mode. The clone is its working folder, not a
+  sandbox.
+* ``agent-runtime``: a sandboxed, bounded runtime process.
+
+Settlement:
 
 * finished turn -> park as ``NEEDS_REVIEW`` (``resolve`` only on a
   ``resolve_on_complete`` route)
+* route with ``review_cmd`` -> ``resolve`` also needs independent approvals bound
+  to the exact saved commit
+* Amplifier turn whose end was not confirmed -> keep the checkout and park; the
+  session may still be running, so the item is never re-run automatically
 * ``BLOCKED:`` / ``NEEDS_HUMAN:``, no route, or forbidden repo -> park (``block``)
 * crash or timeout -> ``unclaim`` (park after ``MAX_ATTEMPTS`` failed turns)
 * lost custody, or an item held by someone else -> leave it untouched
@@ -47,6 +60,8 @@ TRACKER_TIMEOUT_S = 120
 PROJECT_RE = re.compile(r"[a-z][a-z0-9_]{1,30}")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
 BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*[/_-]?")
+BACKENDS = ("amplifier", "agent-runtime")
+CANCEL_WAIT_S = 30.0
 BLOCKED_RE = re.compile(r"^[\s>#*_`-]*(BLOCKED|NEEDS_HUMAN)\b[*_`]*\s*:", re.MULTILINE)
 SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AIza)[A-Za-z0-9_-]{10,}"
@@ -55,12 +70,12 @@ SECRET_RE = re.compile(
 MODES = ("workspace", "read_only")  # ACP session mode ids; never wider than the sandbox
 ROUTE_KEYS = {
     "name", "match_prefixes", "match_repo", "repo_path", "branch_prefix", "mode", "instructions_prefix",
-    "resolve_on_complete",
+    "resolve_on_complete", "backend", "review_cmd", "review_families",
 }
 CONFIG_KEYS = {
     "project", "actor", "lane", "work_tracker_bin", "runtime_bin", "runtime_home", "api_key_file",
     "worktree_root", "activity_feed_path", "poll_interval_s", "turn_timeout_s", "forbidden_repos",
-    "routes", "default_route",
+    "routes", "default_route", "backend", "amplifier_bin", "amplifier_bundle", "review_timeout_s",
 }
 
 
@@ -88,6 +103,10 @@ class SaveFailed(Exception):
     """The turn's work could not be saved to the source repository."""
 
 
+class Unconfirmed(Exception):
+    """An Amplifier turn was sent but its end was never confirmed."""
+
+
 # Set by SIGTERM/SIGINT. Only the model turn and the idle wait react to it, so cleanup is never cut off.
 _STOP = threading.Event()
 
@@ -102,6 +121,9 @@ class Route:
     mode: str = "workspace"
     instructions_prefix: str = ""
     resolve_on_complete: bool = False
+    backend: str = "agent-runtime"
+    review_cmd: tuple[str, ...] = ()
+    review_families: int = 2
 
 
 @dataclass(frozen=True)
@@ -109,7 +131,7 @@ class WorkerConfig:
     project: str
     actor: str
     runtime_bin: str
-    runtime_home: Path
+    runtime_home: Path | None
     worktree_root: Path
     routes: tuple[Route, ...]
     forbidden_repos: tuple[str, ...]
@@ -120,6 +142,12 @@ class WorkerConfig:
     default_route: str = ""
     poll_interval_s: float = 60.0
     turn_timeout_s: float = 900.0
+    amplifier_bin: str = ""
+    amplifier_bundle: str = ""
+    review_timeout_s: float = 3600.0
+
+    def uses(self, backend: str) -> bool:
+        return any(route.backend == backend for route in self.routes)
 
 
 def mentioned_repo(text: str, slugs: tuple[str, ...]) -> str | None:
@@ -190,9 +218,9 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
         value = text(data, key, default)
         return str(resolve(value)) if os.sep in value or "/" in value else value
 
-    def seconds(key: str, default: float) -> float:
+    def seconds(key: str, default: float, limit: int = 3600) -> float:
         value = data.get(key, default)
-        need(type(value) in (int, float) and 0 < value <= 3600, f"{key} must be a number in (0, 3600]")
+        need(type(value) in (int, float) and 0 < value <= limit, f"{key} must be a number in (0, {limit}]")
         return float(value)
 
     need(not set(data) - CONFIG_KEYS, f"unknown config keys: {sorted(set(data) - CONFIG_KEYS)}")
@@ -201,52 +229,89 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
     need(NAME_RE.fullmatch(actor), f"invalid actor name {actor!r}")
     # The defaults are appended unconditionally: configuration can only add to them.
     forbidden = tuple(dict.fromkeys(ALWAYS_FORBIDDEN + strings(data, "forbidden_repos")))
-    runtime_home, root = resolve(text(data, "runtime_home")), resolve(text(data, "worktree_root"))
-    try:
-        runtime = json.loads((runtime_home / "runtime.json").read_text(encoding="utf-8"))
-        workspace = Path(runtime["workspace"]).expanduser().resolve()
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise WorkerConfigError(f"runtime_home must hold a runtime.json with a workspace: {exc}") from exc
-    need(root.is_relative_to(workspace), f"worktree_root must be inside the runtime workspace {workspace}")
-    need(not runtime_home.is_relative_to(workspace), "runtime_home must be outside the runtime workspace")
+    root = resolve(text(data, "worktree_root"))
+    amplifier_bin = program("amplifier_bin") if "amplifier_bin" in data else ""
+    default_backend = text(data, "backend", "")
+    need(default_backend in ("", *BACKENDS), f"backend must be one of {sorted(BACKENDS)}")
 
     raw_routes = data.get("routes")
     need(isinstance(raw_routes, list) and raw_routes, "at least one [[routes]] entry is required")
     routes = []
     for raw in raw_routes:
         need(isinstance(raw, dict) and not set(raw) - ROUTE_KEYS, f"invalid route keys in {raw!r}")
+        mode = text(raw, "mode", "workspace")
+        # A configured Amplifier host is the default for routes that write code.
+        automatic = "amplifier" if amplifier_bin and mode == "workspace" else "agent-runtime"
+        review_cmd = strings(raw, "review_cmd")
+        if review_cmd and (os.sep in review_cmd[0] or "/" in review_cmd[0]):
+            review_cmd = (str(resolve(review_cmd[0])), *review_cmd[1:])
         route = Route(
             name=text(raw, "name"),
+            backend=text(raw, "backend", default_backend or automatic),
+            review_cmd=review_cmd,
+            review_families=raw.get("review_families", 2),
             repo_path=resolve(text(raw, "repo_path")),
             match_prefixes=strings(raw, "match_prefixes"),
             match_repo=text(raw, "match_repo", ""),
             branch_prefix=text(raw, "branch_prefix", "worker/"),
-            mode=text(raw, "mode", "workspace"),
+            mode=mode,
             instructions_prefix=text(raw, "instructions_prefix", ""),
             resolve_on_complete=raw.get("resolve_on_complete", False),
         )
         need(type(route.resolve_on_complete) is bool, f"route {route.name!r}: resolve_on_complete must be true or false")
         need(route.mode in MODES, f"route {route.name!r}: mode must be one of {sorted(MODES)}")
+        need(route.backend in BACKENDS, f"route {route.name!r}: backend must be one of {sorted(BACKENDS)}")
+        if route.backend == "amplifier":
+            need(amplifier_bin, f"route {route.name!r}: the amplifier backend needs amplifier_bin")
+            need(route.mode == "workspace", f"route {route.name!r}: the amplifier backend cannot enforce read_only")
+        need(
+            type(route.review_families) is int and route.review_families >= 1,
+            f"route {route.name!r}: review_families must be a positive integer",
+        )
+        need("review_families" not in raw or route.review_cmd, f"route {route.name!r}: review_families needs review_cmd")
         need(BRANCH_PREFIX_RE.fullmatch(route.branch_prefix), f"route {route.name!r}: invalid branch_prefix")
         need(
             not forbidden_match([route.name, route.repo_path.name, route.match_repo], forbidden),
             f"route {route.name!r} targets a forbidden repository",
         )
         need(
-            not route.repo_path.is_relative_to(workspace),
-            f"route {route.name!r}: repo_path must be outside the runtime workspace",
+            not route.repo_path.is_relative_to(root) and not root.is_relative_to(route.repo_path),
+            f"route {route.name!r}: repo_path and worktree_root must not contain each other",
         )
+        if route.review_cmd and os.path.isabs(route.review_cmd[0]):
+            need(
+                not any(Path(route.review_cmd[0]).is_relative_to(d) for d in (root, route.repo_path)),
+                f"route {route.name!r}: review_cmd must be outside worktree_root and repo_path",
+            )
         routes.append(route)
     names = [route.name for route in routes]
     need(len(names) == len(set(names)), "route names must be unique")
     default_route = text(data, "default_route", "")
     need(not default_route or default_route in names, f"default_route {default_route!r} is not a route name")
+    workspace, runtime_home, runtime_bin = root, None, ""
+    if any(route.backend == "agent-runtime" for route in routes):
+        runtime_home, runtime_bin = resolve(text(data, "runtime_home")), program("runtime_bin")
+        try:
+            runtime = json.loads((runtime_home / "runtime.json").read_text(encoding="utf-8"))
+            workspace = Path(runtime["workspace"]).expanduser().resolve()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise WorkerConfigError(f"runtime_home must hold a runtime.json with a workspace: {exc}") from exc
+        need(root.is_relative_to(workspace), f"worktree_root must be inside the runtime workspace {workspace}")
+        need(not runtime_home.is_relative_to(workspace), "runtime_home must be outside the runtime workspace")
+        for route in routes:
+            need(
+                not route.repo_path.is_relative_to(workspace),
+                f"route {route.name!r}: repo_path must be outside the runtime workspace",
+            )
     cfg = WorkerConfig(
         project=project,
         actor=actor,
         lane=text(data, "lane", "lane:eng"),
         work_tracker_bin=program("work_tracker_bin", "amplifier-work-tracker"),
-        runtime_bin=program("runtime_bin"),
+        runtime_bin=runtime_bin,
+        amplifier_bin=amplifier_bin,
+        amplifier_bundle=text(data, "amplifier_bundle", ""),
+        review_timeout_s=seconds("review_timeout_s", 3600.0, 86400),
         runtime_home=runtime_home,
         api_key_file=resolve(text(data, "api_key_file")) if "api_key_file" in data else None,
         worktree_root=root,
@@ -255,7 +320,7 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
         default_route=default_route,
         forbidden_repos=forbidden,
         poll_interval_s=seconds("poll_interval_s", 60.0),
-        turn_timeout_s=seconds("turn_timeout_s", 900.0),
+        turn_timeout_s=seconds("turn_timeout_s", 3600.0 if any(r.backend == "amplifier" for r in routes) else 900.0, 86400),
     )
     for key, private in (("api_key_file", cfg.api_key_file), ("activity_feed_path", cfg.activity_feed_path)):
         need(
@@ -346,6 +411,7 @@ def build_prompt(cfg: WorkerConfig, route: Route, item: dict) -> str:
         "Safety boundaries:\n"
         f"- Never modify these repositories: {', '.join(cfg.forbidden_repos)}.\n"
         "- Run the relevant tests before you finish and report their real result.\n"
+        "- Finish all delegated and background work before your final reply.\n"
         "- Never push directly to main. Never commit secrets.\n"
         "- Commit your work on the current checkout or a new branch. This checkout is removed after your\n"
         "  turn; its final state is saved to a local branch for review.\n"
@@ -388,16 +454,26 @@ def run_acp_turn(
 
     ``progress["prompted"]`` is set once the prompt is sent: failures before that
     are the environment's, not the item's.
+
+    Closing an Amplifier attachment does not stop its session. An interrupted
+    Amplifier turn is therefore cancelled and confirmed, or raises ``Unconfirmed``.
     """
-    key = _api_key(cfg)
-    env = dict(os.environ, **({"AGENT_MODEL_API_KEY": key} if key else {}))
+    amplifier = route.backend == "amplifier"
+    if amplifier:
+        key, env = "", dict(os.environ)
+        bundle = ["--bundle", cfg.amplifier_bundle] if cfg.amplifier_bundle else []
+        command = [cfg.amplifier_bin, "--workspace", str(cwd), "acp", *bundle]
+    else:
+        key = _api_key(cfg)
+        env = dict(os.environ, **({"AGENT_MODEL_API_KEY": key} if key else {}))
+        command = [cfg.runtime_bin, "--home", str(cfg.runtime_home), "acp"]
     deadline = time.monotonic() + cfg.turn_timeout_s
     lines: queue.Queue[str] = queue.Queue()
     messages: dict[str, str] = {}
     denied = 0
     with tempfile.TemporaryFile("w+", errors="replace") as errors:
         proc = subprocess.Popen(
-            [cfg.runtime_bin, "--home", str(cfg.runtime_home), "acp"],
+            command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
             text=True, encoding="utf-8", errors="replace", env=env, start_new_session=True,
         )
@@ -412,21 +488,24 @@ def run_acp_turn(
             proc.stdin.flush()
 
         def call(request_id: int, method: str, params: dict) -> dict:
-            nonlocal denied
             send({"id": request_id, "method": method, "params": params})
+            return receive(request_id, method, deadline)
+
+        def receive(request_id: int, method: str, until: float, *, interruptible: bool = True) -> dict:
+            nonlocal denied
             while True:
-                if _STOP.is_set():
+                if interruptible and _STOP.is_set():
                     raise Stopped
-                if _custody_lost(custody):
+                if interruptible and _custody_lost(custody):
                     raise CustodyLost
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= until:
                     raise WorkerError(f"turn exceeded {cfg.turn_timeout_s:g}s during {method}")
                 try:
                     line = lines.get(timeout=0.2)
                 except queue.Empty:
                     continue
                 if not line:
-                    if _STOP.is_set():
+                    if interruptible and _STOP.is_set():
                         raise Stopped
                     errors.seek(0)
                     detail = redact(errors.read()[-500:], key).strip()
@@ -458,18 +537,32 @@ def run_acp_turn(
                     else:
                         send({"id": message["id"], "error": {"code": -32601, "message": "not supported"}})
 
+        def cancel(session_id: str) -> None:
+            """Stop the Amplifier turn; return only once the host reports that it ended."""
+            try:
+                send({"method": "session/cancel", "params": {"sessionId": session_id}})
+                receive(4, "session/cancel", time.monotonic() + CANCEL_WAIT_S, interruptible=False)
+            except (OSError, ValueError, KeyError, AttributeError, TypeError, WorkerError) as exc:
+                raise Unconfirmed(f"Amplifier session {session_id} may still be running ({exc})") from exc
+
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
         try:
             call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
             session = call(2, "session/new", {"cwd": str(cwd), "mcpServers": []})
             session_id, modes = session["sessionId"], session.get("modes") or {}
+            progress["session_id"] = session_id
             if modes and modes.get("currentModeId") != route.mode:
                 call(3, "session/set_mode", {"sessionId": session_id, "modeId": route.mode})
             elif not modes and route.mode == "read_only":
                 raise WorkerError("runtime offers no session modes; cannot enforce read_only")
             progress["prompted"] = True
-            result = call(4, "session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
+            try:
+                result = call(4, "session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
+            except Exception:
+                if amplifier:
+                    cancel(session_id)  # raises Unconfirmed unless the turn is known to have ended
+                raise
         except (OSError, KeyError, AttributeError, TypeError) as exc:
             raise WorkerError(f"ACP exchange failed: {type(exc).__name__}: {exc}") from exc
         finally:
@@ -598,6 +691,81 @@ def remove_checkout(checkout: Path) -> None:
         shutil.rmtree(checkout, onerror=writable_retry)
 
 
+# --- independent review ------------------------------------------------------
+
+
+def review_gate(
+    cfg: WorkerConfig, route: Route, item_id: str, base: str, head: str, branch: str,
+    custody: subprocess.Popen | None = None,
+) -> dict:
+    """Run the route's reviewer and accept only verdicts bound to ``head``.
+
+    The command gets ``REVIEW_REPO``, ``REVIEW_BRANCH``, ``REVIEW_BASE_SHA``,
+    ``REVIEW_HEAD_SHA`` and ``REVIEW_ITEM_ID`` and must print one JSON object::
+
+        {"reviews": [{"reviewer": "...", "family": "...", "head_sha": "...", "verdict": "approve"}]}
+
+    It passes when ``review_families`` distinct families approve ``head`` and no
+    review of ``head`` says anything else. Prose is never interpreted.
+    """
+    gate = {"passed": False, "head_sha": head, "approvals": [], "detail": ""}
+    env = dict(
+        os.environ, REVIEW_REPO=str(route.repo_path), REVIEW_BRANCH=branch,
+        REVIEW_BASE_SHA=base, REVIEW_HEAD_SHA=head, REVIEW_ITEM_ID=item_id,
+    )
+    deadline = time.monotonic() + cfg.review_timeout_s
+    with tempfile.TemporaryFile("w+", errors="replace") as out:
+        try:
+            proc = subprocess.Popen(
+                list(route.review_cmd), cwd=route.repo_path, env=env, stdin=subprocess.DEVNULL,
+                stdout=out, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except OSError as exc:
+            gate["detail"] = f"review command did not run: {exc}"
+            return gate
+        try:
+            while proc.poll() is None:
+                if _STOP.is_set():
+                    raise Stopped
+                if _custody_lost(custody):
+                    raise CustodyLost
+                if time.monotonic() >= deadline:
+                    gate["detail"] = f"review command exceeded {cfg.review_timeout_s:g}s"
+                    return gate
+                time.sleep(0.05)
+        finally:
+            _kill_tree(proc)
+        out.seek(0)
+        output = out.read()
+    if proc.returncode != 0:
+        gate["detail"] = f"review command exited {proc.returncode}"
+        return gate
+    try:
+        reviews = [
+            {name: review[name] for name in ("reviewer", "family", "head_sha", "verdict")}
+            for review in json.loads(output)["reviews"]
+        ]
+        if not all(isinstance(value, str) and value for review in reviews for value in review.values()):
+            raise TypeError
+    except (ValueError, KeyError, TypeError):
+        gate["detail"] = "review command did not print the required JSON verdicts"
+        return gate
+    current = [review for review in reviews if review["head_sha"] == head]
+    rejected = [review["reviewer"] for review in current if review["verdict"] != "approve"]
+    approved = [review for review in current if review["verdict"] == "approve"]
+    families = {review["family"].strip().lower() for review in approved}
+    gate["approvals"] = [f"{review['reviewer']} ({review['family']})" for review in approved]
+    if rejected:
+        gate["detail"] = f"not approved by {', '.join(rejected)}"
+    elif len(families) < route.review_families:
+        gate["detail"] = f"{len(families)} of {route.review_families} model families approved {head}"
+    elif _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{branch}") != head:
+        gate["detail"] = "the branch moved during review"
+    else:
+        gate["passed"] = True
+    return gate
+
+
 # --- settlement -------------------------------------------------------------
 
 
@@ -667,10 +835,15 @@ def _work_item(
     item_id, nonce = item["id"], uuid.uuid4().hex[:8]
     cfg.worktree_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     checkout = cfg.worktree_root / f"{item_id}-{nonce}"
-    base, keep = "", False
+    base, keep, live = "", False, False
+    record["backend"] = route.backend
     try:
         base = prepare_checkout(cfg, route, checkout)
         turn = run_acp_turn(cfg, route, checkout, build_prompt(cfg, route, item), record, custody)
+    except Unconfirmed:
+        live = True  # the session may still be writing here
+        record["recovery_path"] = str(checkout)
+        raise
     finally:
         try:
             # Also on failure, stop or lost custody: partial work is kept for review.
@@ -680,12 +853,12 @@ def _work_item(
                 record.update(branch=saved, changed_files=files[:50])
         except Exception as exc:
             keep = True
-            kept = retain_checkout(cfg, checkout)
+            kept = checkout if live else retain_checkout(cfg, checkout)
             record["recovery_path"] = str(kept)
             log.error("could not save the work of %s; kept %s: %s", item_id, kept, exc)
             raise SaveFailed(f"NEEDS_HUMAN: checkout kept at {kept}; work was not saved ({exc})") from exc
         finally:
-            if not keep:
+            if not keep and not live:
                 remove_checkout(checkout)
 
     reply, saved = turn["reply"], record.get("branch")
@@ -694,17 +867,33 @@ def _work_item(
     marker = BLOCKED_RE.search(reply)
     if marker:
         return "blocked", reply[marker.start() :].strip()[:800] + note
+    if route.backend == "amplifier" and turn["stop_reason"] == "cancelled":
+        return "blocked", f"NEEDS_HUMAN: the Amplifier session was stopped.{note}"
     if turn["stop_reason"] != "end_turn" or not reply:
         return "failed", f"turn did not complete (stopReason={turn['stop_reason']}, reply={len(reply)} chars){note}"
+    if not route.review_cmd:
+        if route.resolve_on_complete:
+            return "resolved", reply[:800] + note
+        return "needs_review", f"NEEDS_REVIEW: {saved or 'no changes'} \u2014 {reply[:600]}"
+    if not saved:
+        return "needs_review", f"NEEDS_REVIEW: no changes to review \u2014 {reply[:600]}"
+    head = _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{saved}")
+    gate = review_gate(cfg, route, item_id, base, head, saved, custody)
+    record.update(head_sha=head, review=gate)
+    if not gate["passed"]:
+        return "needs_review", f"REVIEW_FAILED: {saved} at {head}: {gate['detail']}"
+    verdict = f"Approved at {head} by {', '.join(gate['approvals'])}."
     if route.resolve_on_complete:
-        return "resolved", reply[:800] + note
-    return "needs_review", f"NEEDS_REVIEW: {saved or 'no changes'} \u2014 {reply[:600]}"
+        return "resolved", f"{reply[:600]}{note}\n{verdict}"
+    return "needs_review", f"NEEDS_REVIEW: {saved} \u2014 {verdict} {reply[:400]}"
 
 
 def _clean(value: object, key: str) -> object:
     """Redact and bound every string that is persisted."""
     if isinstance(value, str):
         return redact(value, key).replace("\0", "")[:800]
+    if isinstance(value, dict):
+        return {name: _clean(entry, key) for name, entry in value.items()}
     if isinstance(value, list):
         return [_clean(entry, key) for entry in value]
     return value
@@ -712,7 +901,9 @@ def _clean(value: object, key: str) -> object:
 
 def succeeded(record: dict) -> bool:
     """True when the item ended where intended and the tracker confirmed it."""
-    return record["settled"] and record["outcome"] not in ("failed", "interrupted", "save_failed", "custody_lost")
+    return record["settled"] and record["outcome"] not in (
+        "failed", "interrupted", "save_failed", "custody_lost", "unconfirmed",
+    )
 
 
 def run_claimed_item(cfg: WorkerConfig, item: dict, failures: dict[str, int] | None = None) -> dict:
@@ -725,7 +916,7 @@ def run_claimed_item(cfg: WorkerConfig, item: dict, failures: dict[str, int] | N
     }
     outcome, reason, custody, key = "failed", "", None, ""
     try:
-        key = _api_key(cfg)
+        key = _api_key(cfg) if cfg.uses("agent-runtime") else ""
         # Renewed custody stops the reaper from re-queueing a long-running item.
         custody = subprocess.Popen(
             _tracker_argv(cfg, "custody", "--id", item_id, "--actor", cfg.actor, "--pid", str(os.getpid())),
@@ -750,6 +941,8 @@ def run_claimed_item(cfg: WorkerConfig, item: dict, failures: dict[str, int] | N
         outcome, reason = "save_failed", str(exc)
     except CustodyLost:
         outcome = "custody_lost"
+    except Unconfirmed as exc:
+        outcome, reason = "unconfirmed", f"NEEDS_HUMAN: {exc}. Checkout kept at {record.get('recovery_path')}."
     except Stopped:
         outcome, reason = "interrupted", "worker was stopped"
     except Exception as exc:  # any failure must release the item, never strand it
@@ -807,7 +1000,8 @@ def run_worker(cfg: WorkerConfig, *, once: bool = False, max_items: int | None =
         while not _STOP.is_set():
             item, bad = None, False
             try:
-                _api_key(cfg)  # never claim an item that cannot be run
+                if cfg.uses("agent-runtime"):
+                    _api_key(cfg)  # never claim an item that cannot be run
                 item = claim_next_item(cfg)
             except WorkerError as exc:
                 if once:

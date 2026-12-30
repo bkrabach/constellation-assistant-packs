@@ -81,7 +81,9 @@ sys.exit(code)
 FAKE_RUNTIME = """
 import json, os, subprocess, sys, time
 from pathlib import Path
-home = Path(sys.argv[sys.argv.index("--home") + 1])
+# An Amplifier attachment has no --home; its fake keeps state next to itself.
+home = Path(sys.argv[sys.argv.index("--home") + 1]) if "--home" in sys.argv else Path(__file__).with_name("runtime")
+(home / "argv.json").write_text(json.dumps(sys.argv[1:]))
 behavior = json.loads((home / "behavior.json").read_text())
 (home / "pid").write_text(str(os.getpid()))
 def send(message):
@@ -99,6 +101,13 @@ for line in sys.stdin:
     elif method == "session/new":
         cwd = params["cwd"]
         result = {"sessionId": "s1", "modes": {"currentModeId": mode, "availableModes": []}}
+        if behavior.get("no_modes"):
+            del result["modes"]
+    elif method == "session/cancel":
+        (home / "cancelled").touch()
+        if behavior.get("ignore_cancel"):
+            continue
+        message, result = {"id": prompt_id}, {"stopReason": "cancelled"}
     elif method == "session/set_mode":
         mode = params["modeId"]
     elif method == "session/prompt":
@@ -108,6 +117,9 @@ for line in sys.stdin:
         }))
         if behavior.get("shell"):
             subprocess.run(behavior["shell"], shell=True, cwd=cwd, check=True, capture_output=True)
+        if behavior.get("hang"):
+            prompt_id = message["id"]
+            continue
         if behavior.get("sleep"):
             (home / "sleeping").touch()
             time.sleep(behavior["sleep"])
@@ -545,6 +557,103 @@ class WorkerTests(unittest.TestCase):
         bad = CliRunner().invoke(main, ["worker", "validate-config", str(self.config(project="Nope"))])
         self.assertEqual(bad.exit_code, 1)
         self.assertIn("invalid project name", bad.output)
+
+    def amplifier_config(self, route: str = "", **overrides) -> Path:
+        fake = self.executable("amplifier", FAKE_RUNTIME)
+        overrides.setdefault("amplifier_bin", str(fake))
+        return self.config(route=route, **overrides)
+
+    def amplifier_once(self, route: str = "", **overrides) -> dict:
+        return run_worker(load_worker_config(self.amplifier_config(route, **overrides)), once=True)[0]
+
+    def reviewer(self, body: str) -> str:
+        script = self.executable("reviewer", body)
+        return f"review_cmd = [{json.dumps(str(script))}]"
+
+    def test_amplifier_backend_runs_a_session_in_the_checkout_without_a_model_key(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, shell="echo fix > fix.txt")
+        record = self.amplifier_once()
+        self.assertEqual((record["outcome"], record["backend"], record["session_id"]), ("needs_review", "amplifier", "s1"))
+        seen = json.loads((self.home / "seen.json").read_text())
+        argv = json.loads((self.home / "argv.json").read_text())
+        self.assertEqual(argv, ["--workspace", seen["cwd"], "acp"])
+        self.assertEqual(seen["key"], "")
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:fix.txt"), "fix")
+        self.assert_clean()
+
+    def test_amplifier_is_the_default_only_for_write_routes_and_cannot_be_read_only(self) -> None:
+        cfg = load_worker_config(self.amplifier_config())
+        self.assertEqual({route.backend for route in cfg.routes}, {"amplifier"})
+        cfg = load_worker_config(self.amplifier_config('mode = "read_only"'))
+        self.assertEqual({route.backend for route in cfg.routes}, {"agent-runtime"})
+        cfg = load_worker_config(self.amplifier_config(backend="agent-runtime"))
+        self.assertEqual({route.backend for route in cfg.routes}, {"agent-runtime"})
+        with self.assertRaisesRegex(WorkerConfigError, "read_only"):
+            load_worker_config(self.amplifier_config('backend = "amplifier"\nmode = "read_only"'))
+        with self.assertRaisesRegex(WorkerConfigError, "amplifier_bin"):
+            load_worker_config(self.config(route='backend = "amplifier"'))
+
+    def test_interrupted_amplifier_turn_is_cancelled_before_the_item_is_released(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, hang=True)
+        record = self.amplifier_once(turn_timeout_s=2)
+        self.assertEqual((record["outcome"], record["item_state"]), ("failed", "open"))
+        self.assertTrue((self.home / "cancelled").exists())
+        self.assert_clean()
+
+    def test_unconfirmed_amplifier_turn_keeps_the_checkout_and_parks_the_item(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, hang=True, ignore_cancel=True)
+        with mock.patch.object(worker, "CANCEL_WAIT_S", 0.5):
+            record = self.amplifier_once(turn_timeout_s=2)
+        self.assertEqual((record["outcome"], record["item_state"]), ("unconfirmed", "blocked"))
+        self.assertIn("may still be running", record["reason"])
+        self.assertTrue(Path(record["recovery_path"]).is_dir())
+        self.assertFalse(worker.succeeded(record))
+
+    def test_stopped_amplifier_session_is_parked_not_rerun(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, stop_reason="cancelled")
+        record = self.amplifier_once()
+        self.assertEqual((record["outcome"], record["item_state"]), ("blocked", "blocked"))
+
+    def test_review_gate_resolves_only_with_approvals_bound_to_the_saved_commit(self) -> None:
+        reviews = """
+import json, os
+head = os.environ["REVIEW_HEAD_SHA"]
+rows = %s
+print(json.dumps({"reviews": [dict(zip(("reviewer", "family", "head_sha", "verdict"), row)) for row in rows]}))
+"""
+        approve = '("a", "x", head, "approve")'
+        for name, rows, passed, detail in (
+            ("two families", f'[{approve}, ("b", "y", head, "approve")]', True, ""),
+            ("one family", f'[{approve}, ("b", "x", head, "approve")]', False, "1 of 2"),
+            ("stale head", f'[{approve}, ("b", "y", "0" * 40, "approve")]', False, "1 of 2"),
+            ("rejection", f'[{approve}, ("b", "y", head, "approve"), ("c", "z", head, "reject")]', False, "not approved by c"),
+        ):
+            with self.subTest(name):
+                self.queue({})
+                self.behave(shell="echo fix > fix.txt")
+                route = "resolve_on_complete = true\n" + self.reviewer(reviews % rows)
+                record = self.run_once(route=route)
+                state = "resolved" if passed else "blocked"
+                self.assertEqual((record["item_state"], record["review"]["passed"]), (state, passed))
+                self.assertIn(detail, record["review"]["detail"])
+                self.assertEqual(record["head_sha"], git(self.repo, "rev-parse", record["branch"]))
+
+    def test_review_prose_crash_or_no_changes_never_resolve(self) -> None:
+        for name, body, shell, expected in (
+            ("prose", 'print("LGTM, approved")', "echo fix > fix.txt", "REVIEW_FAILED"),
+            ("crash", "raise SystemExit(3)", "echo fix > fix.txt", "exited 3"),
+            ("no changes", "raise SystemExit(0)", "", "no changes to review"),
+        ):
+            with self.subTest(name):
+                self.queue({})
+                self.behave(shell=shell)
+                record = self.run_once(route="resolve_on_complete = true\n" + self.reviewer(body))
+                self.assertEqual((record["outcome"], record["item_state"]), ("needs_review", "blocked"))
+                self.assertIn(expected, record["reason"])
 
 
 if __name__ == "__main__":
