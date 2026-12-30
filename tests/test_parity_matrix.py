@@ -45,7 +45,7 @@ from agent_pack.parity import (
 from agent_pack.team import load_team_pack, team_summary_dict, validate_team_pack
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TEAM_DIR = REPO_ROOT / "teams" / "amplifier-ring"
+TEAM_DIR = REPO_ROOT / "teams" / "ecosystem-council"
 PARITY_SPEC_PATH = TEAM_DIR / "parity" / "journeys.toml"
 
 
@@ -116,10 +116,10 @@ def _all_required_passing_cells(spec, *, overrides: dict[tuple[str, str], Parity
 
 
 class ParitySpecAndTeamIntegrationTests(unittest.TestCase):
-    def test_amplifier_ring_parity_spec_is_valid_and_complete(self) -> None:
+    def test_ecosystem_council_parity_spec_is_valid_and_complete(self) -> None:
         self.assertEqual(validate_parity_spec(PARITY_SPEC_PATH), [])
         spec = load_parity_spec(PARITY_SPEC_PATH)
-        self.assertEqual(spec.id, "amplifier-ring-parity")
+        self.assertEqual(spec.id, "ecosystem-council-parity")
 
         tier1 = {s.id for s in spec.surfaces.values() if s.tier == "tier-1"}
         preview = {s.id for s in spec.surfaces.values() if s.tier == "preview"}
@@ -159,7 +159,7 @@ class ParitySpecAndTeamIntegrationTests(unittest.TestCase):
         team = load_team_pack(TEAM_DIR)
         self.assertIsNotNone(team.parity_spec)
         assert team.parity_spec is not None
-        self.assertEqual(team.parity_spec.id, "amplifier-ring-parity")
+        self.assertEqual(team.parity_spec.id, "ecosystem-council-parity")
         summary = team_summary_dict(team)
         self.assertEqual(summary["parity_spec"]["journeys"], 6)
         self.assertEqual(summary["parity_spec"]["surfaces"], 9)
@@ -778,7 +778,7 @@ class ParityCliAndHygieneTests(unittest.TestCase):
         r_show = runner.invoke(cli_main, ["parity", "show", str(PARITY_SPEC_PATH), "--json"])
         self.assertEqual(r_show.exit_code, 0, r_show.output)
         show_doc = json.loads(r_show.output)
-        self.assertEqual(show_doc["id"], "amplifier-ring-parity")
+        self.assertEqual(show_doc["id"], "ecosystem-council-parity")
         self.assertEqual(len(show_doc["journeys"]), 6)
 
         r_show_text = runner.invoke(cli_main, ["parity", "show", str(PARITY_SPEC_PATH)])

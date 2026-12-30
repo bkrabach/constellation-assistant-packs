@@ -1,5 +1,5 @@
 schema = 1
-id = "amplifier-ring-parity"
+id = "ecosystem-council-parity"
 version = "0.1.0"
 description = "Cross-environment parity matrix separating shared invariants from intentional OS idioms across tier-1 and preview surfaces."
 

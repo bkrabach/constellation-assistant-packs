@@ -9,7 +9,6 @@ charter_contracts = [
 checked_by = ["intent-steward"]
 powers = [
   "hard-veto-merges-releases-and-policy-changes",
-  "review-git-policy-proposals",
   "audit-agent-traces-and-verdicts",
   "enforce-delegated-identity-boundaries",
 ]
@@ -20,5 +19,5 @@ prohibitions = [
 ]
 capabilities = ["work-tracker", "github-read", "context-intelligence-read", "policy-review"]
 can_veto = true
-can_escalate_to_human = true
+can_escalate_to_human = false
 resolve_handback_eligible = false

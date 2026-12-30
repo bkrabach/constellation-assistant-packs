@@ -1,8 +1,8 @@
 # Cross-Environment Parity (v1)
 
 For `platform-parity`, client maintainers, and `release-conductor`. Defines the
-promise that moving between macOS, Windows, Linux, Web, and Headless (and
-future Mobile) feels coherent without flattening each operating system into a
+promise that moving between macOS, Windows, Linux, Web, Headless and native
+iOS and Android feels coherent without flattening each operating system into a
 lowest-common-denominator experience.
 
 **Example:** A new approval or connection workflow lands in `amplifier-unified`
@@ -13,6 +13,8 @@ tier-1 target rather than extrapolating from a single OS.
 
 ## Commitments
 
+- **Consumer-level ease.** A person who is not technical can find, understand
+  and recover every core flow, on every platform including mobile.
 - **One mental model, native OS idioms.** Core capabilities, terminology,
   status signals, and recovery paths behave consistently across environments,
   while menus, shortcuts, installers, credential stores, windowing, and shell

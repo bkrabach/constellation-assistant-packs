@@ -1,6 +1,6 @@
 schema = 1
-id = "amplifier-ring"
-name = "Amplifier Product Ring Constellation"
+id = "ecosystem-council"
+name = "Ecosystem Council"
 version = "0.1.0"
 charter = "charter"
 parity_spec = "parity/journeys.toml"
@@ -28,7 +28,7 @@ roles = [
 [work_plane]
 backend = "beads"
 cli = "amplifier-work-tracker"
-project = "amplifier_ring"
+project = "ecosystem_council"
 model = "packet-switched"
 default_intake_role = "field-support"
 routing_labels = ["area:*", "platform:*", "risk:*", "route:*"]
@@ -92,7 +92,8 @@ require_cross_family_peer_review = true
 policy_change_reviewers = ["cross-family-peer", "user-sentinel"]
 adversarial_critique_mode = "on-demand-read-only"
 escalation_funnel_role = "intent-steward"
-delegated_human_identity_attribution = "[Agent · AI]"
+delegated_human_identity_attribution = "[Agent · AI assistant, via <owner>'s account]"
+agent_identity_attribution = "[Agent · AI]"
 
 [surfaces]
 slack = { transport = "acp-slack-adapter", intake_role = "field-support" }

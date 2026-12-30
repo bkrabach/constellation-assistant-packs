@@ -1,7 +1,7 @@
 # Autonomous Delivery (v1)
 
 For `release-conductor`, engineering workers, and release automation across the
-`amplifier-ring` repositories. Defines how green merges flow into the three
+council's repositories. Defines how green merges flow into the three
 existing Amplifier release channels without requiring manual human babysitting.
 
 **Example:** A Windows client fix merges into `amplifier-client-windows` and
@@ -33,6 +33,11 @@ originating Beads packet.
 - **Keep cross-repo pins synchronized.** When `amplifier-client-web` or native
   shell repositories merge changes, trigger or open the corresponding pin bump
   so fixes do not sit stranded outside `amplifier-unified` releases.
+- **Prove it as a user before `recommended`.** Someone exercises the real
+  interfaces (clicking through, with real model calls) via Reality Check, a
+  sandbox, Reach or equivalent. Unit tests and mocks do not count.
+- **Merge on independent review.** Admin-merge only a green PR that independent
+  multi-model reviewers approved at its exact head commit.
 - **Verify at the user-visible boundary and auto-archive.** Monitor release
   builds and deployments until they finish, confirm upgraded hosts observe the
   fix, notify the reporter, and archive completed Beads packets automatically.

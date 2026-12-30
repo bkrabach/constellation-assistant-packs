@@ -81,11 +81,27 @@ sys.exit(code)
 FAKE_RUNTIME = """
 import json, os, subprocess, sys, time
 from pathlib import Path
-home = Path(sys.argv[sys.argv.index("--home") + 1])
+# An Amplifier attachment has no --home; its fake keeps state next to itself.
+home = Path(sys.argv[sys.argv.index("--home") + 1]) if "--home" in sys.argv else Path(__file__).with_name("runtime")
+seen_calls = set()
+(home / "argv.json").write_text(json.dumps(sys.argv[1:]))
 behavior = json.loads((home / "behavior.json").read_text())
 (home / "pid").write_text(str(os.getpid()))
 def send(message):
     print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+def update(**fields):
+    send({"method": "session/update", "params": {"sessionId": "s1", "update": fields}})
+def say(text, **ids):
+    update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": text}, **ids)
+def stream(steps):
+    # Like the Amplifier host: text without messageId, then [toolCallId, status] updates.
+    for step in steps:
+        if isinstance(step, str):
+            say(step)
+            continue
+        kind = "tool_call_update" if step[0] in seen_calls else "tool_call"
+        seen_calls.add(step[0])
+        update(sessionUpdate=kind, toolCallId=step[0], title="delegate", status=step[1])
 mode, cwd = "ask", None
 for line in sys.stdin:
     message = json.loads(line)
@@ -99,6 +115,14 @@ for line in sys.stdin:
     elif method == "session/new":
         cwd = params["cwd"]
         result = {"sessionId": "s1", "modes": {"currentModeId": mode, "availableModes": []}}
+        if behavior.get("no_modes"):
+            del result["modes"]
+    elif method == "session/cancel":
+        (home / "cancelled").touch()
+        if behavior.get("ignore_cancel"):
+            continue
+        stream(behavior.get("cancel_stream", []))
+        message, result = {"id": prompt_id}, {"stopReason": behavior.get("cancel_reason", "cancelled")}
     elif method == "session/set_mode":
         mode = params["modeId"]
     elif method == "session/prompt":
@@ -108,18 +132,36 @@ for line in sys.stdin:
         }))
         if behavior.get("shell"):
             subprocess.run(behavior["shell"], shell=True, cwd=cwd, check=True, capture_output=True)
+        if behavior.get("hang"):
+            stream(behavior.get("stream", []))
+            prompt_id = message["id"]
+            continue
         if behavior.get("sleep"):
             (home / "sleeping").touch()
             time.sleep(behavior["sleep"])
         if behavior.get("crash"):
             sys.stderr.write("provider exploded")
             sys.exit(7)
-        reply = behavior.get("reply", "Done. Tests pass.").replace("$KEY", os.environ.get("AGENT_MODEL_API_KEY", ""))
-        send({"method": "session/update", "params": {"sessionId": "s1", "update": {
-            "sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {"type": "text", "text": reply}}}})
+        if "stream" in behavior:
+            stream(behavior["stream"])
+        else:
+            say(behavior.get("reply", "Done. Tests pass.").replace("$KEY", os.environ.get("AGENT_MODEL_API_KEY", "")),
+                messageId="m1")
         result = {"stopReason": behavior.get("stop_reason", "end_turn")}
     send({"id": message["id"], "result": result})
 """
+
+
+READ_ONLY_RESOLVE = 'mode = "read_only"\nresolve_on_complete = true'
+
+# A review hook printing one verdict per (reviewer, family, head_sha, verdict) row.
+REVIEWS = """
+import json, os
+head = os.environ["REVIEW_HEAD_SHA"]
+rows = %s
+print(json.dumps({"reviews": [dict(zip(("reviewer", "family", "head_sha", "verdict"), row)) for row in rows]}))
+"""
+APPROVE_ALL = REVIEWS % '[("a", "x", head, "approve"), ("b", "y", head, "approve")]'
 
 
 def git(repo: Path, *args: str) -> str:
@@ -293,14 +335,21 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(json.loads(self.feed.read_text())["item_id"], "demo-1")
 
     def test_resolve_on_complete_route_resolves_directly(self) -> None:
-        for shell, saved in (("echo one > one.txt", True), ("true", False)):
-            with self.subTest(saved=saved):
-                self.queue({})
-                self.behave(shell=shell)
-                record = self.run_once(route="resolve_on_complete = true")
-                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
-                self.assertEqual(bool(record["branch"]), saved)
-                self.assertEqual(self.tracker_state()[1], ["claim", "list", "list", "resolve"])
+        self.queue({})
+        record = self.run_once(route=READ_ONLY_RESOLVE)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+        self.assertIsNone(record["branch"])
+        self.assertEqual(self.tracker_state()[1], ["claim", "list", "list", "resolve"])
+
+    def test_unreviewed_changes_are_never_resolved(self) -> None:
+        with self.assertRaisesRegex(WorkerConfigError, "resolve_on_complete needs review_cmd"):
+            load_worker_config(self.config(route="resolve_on_complete = true"))
+        self.queue({})
+        self.behave(shell="echo one > one.txt")  # changes on a route that should not have made any
+        record = self.run_once(route=READ_ONLY_RESOLVE)
+        self.assertEqual((record["outcome"], record["item_state"]), ("needs_review", "blocked"))
+        self.assertIn(record["branch"], record["reason"])
+        self.assertNotIn("resolve", self.tracker_state()[1])
 
     def test_no_changes_is_not_a_verified_fix_and_secrets_are_redacted(self) -> None:
         self.queue({"title": "Rotate ghp_titletitletitletitle"})
@@ -402,7 +451,7 @@ class WorkerTests(unittest.TestCase):
                 self.assert_clean()
 
     def test_failed_resolve_is_unconfirmed_backs_off_and_releases_only_its_own_hold(self) -> None:
-        route = "resolve_on_complete = true"
+        route = READ_ONLY_RESOLVE
         self.queue({}, fail={"resolve": 99})
         records, waits = self.run_loop(4, route=route)
         self.assertEqual([(r["outcome"], r["settled"], r["item_state"]) for r in records[:3]],
@@ -423,7 +472,7 @@ class WorkerTests(unittest.TestCase):
         self.queue({})
         self.behave(shell=f"echo partial > partial.txt && touch '{self.root / 'lose_custody'}'", sleep=60)
         started = time.monotonic()
-        record = self.run_once(route="resolve_on_complete = true", turn_timeout_s=120)
+        record = self.run_once(route=READ_ONLY_RESOLVE, turn_timeout_s=120)
         self.assertLess(time.monotonic() - started, 30)
         self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("custody_lost", False, "untouched"))
         items, calls = self.tracker_state()
@@ -444,7 +493,7 @@ class WorkerTests(unittest.TestCase):
             with self.subTest(name):
                 self.queue({})
                 self.behave(shell=shell)
-                record = self.run_once(route="resolve_on_complete = true")
+                record = self.run_once(route=READ_ONLY_RESOLVE)
                 self.assertEqual((record["outcome"], record["item_state"]), ("save_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 kept = Path(record["recovery_path"])
@@ -545,6 +594,189 @@ class WorkerTests(unittest.TestCase):
         bad = CliRunner().invoke(main, ["worker", "validate-config", str(self.config(project="Nope"))])
         self.assertEqual(bad.exit_code, 1)
         self.assertIn("invalid project name", bad.output)
+
+    def amplifier_config(self, route: str = "", **overrides) -> Path:
+        fake = self.executable("amplifier", FAKE_RUNTIME)
+        overrides.setdefault("amplifier_bin", str(fake))
+        return self.config(route=route, **overrides)
+
+    def amplifier_once(self, route: str = "", **overrides) -> dict:
+        return run_worker(load_worker_config(self.amplifier_config(route, **overrides)), once=True)[0]
+
+    def reviewer(self, body: str) -> str:
+        script = self.executable("reviewer", body)
+        return f"review_cmd = [{json.dumps(str(script))}]"
+
+    def test_amplifier_backend_runs_a_session_in_the_checkout_without_a_model_key(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, shell="echo fix > fix.txt")
+        record = self.amplifier_once()
+        self.assertEqual((record["outcome"], record["backend"], record["session_id"]), ("needs_review", "amplifier", "s1"))
+        seen = json.loads((self.home / "seen.json").read_text())
+        argv = json.loads((self.home / "argv.json").read_text())
+        self.assertEqual(argv, ["--workspace", seen["cwd"], "acp"])
+        self.assertEqual(seen["key"], "")
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:fix.txt"), "fix")
+        self.assert_clean()
+
+    def test_amplifier_is_the_default_only_for_write_routes_and_cannot_be_read_only(self) -> None:
+        cfg = load_worker_config(self.amplifier_config())
+        self.assertEqual({route.backend for route in cfg.routes}, {"amplifier"})
+        cfg = load_worker_config(self.amplifier_config('mode = "read_only"'))
+        self.assertEqual({route.backend for route in cfg.routes}, {"agent-runtime"})
+        cfg = load_worker_config(self.amplifier_config(backend="agent-runtime"))
+        self.assertEqual({route.backend for route in cfg.routes}, {"agent-runtime"})
+        with self.assertRaisesRegex(WorkerConfigError, "read_only"):
+            load_worker_config(self.amplifier_config('backend = "amplifier"\nmode = "read_only"'))
+        with self.assertRaisesRegex(WorkerConfigError, "amplifier_bin"):
+            load_worker_config(self.config(route='backend = "amplifier"'))
+
+    def test_interrupted_amplifier_turn_is_cancelled_before_the_item_is_released(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, hang=True)
+        record = self.amplifier_once(turn_timeout_s=2)
+        self.assertEqual((record["outcome"], record["item_state"]), ("failed", "open"))
+        self.assertTrue((self.home / "cancelled").exists())
+        self.assert_clean()
+
+    def test_unconfirmed_amplifier_turn_keeps_the_checkout_and_parks_the_item(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, shell="echo partial > partial.txt", hang=True, ignore_cancel=True)
+        with mock.patch.object(worker, "CANCEL_WAIT_S", 0.5), mock.patch.object(worker, "preserve_work") as preserve:
+            record = self.amplifier_once(turn_timeout_s=2)
+        preserve.assert_not_called()
+        self.assert_left_live(record)
+
+    def assert_left_live(self, record: dict) -> None:
+        """A possibly running session keeps its checkout in place, unread and unresolved."""
+        self.assertEqual((record["outcome"], record["item_state"]), ("unconfirmed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        kept = Path(record["recovery_path"])
+        self.assertEqual(kept.parent, self.workspace / "checkouts")
+        self.assertTrue((kept / "partial.txt").exists())
+        self.assertNotIn("branch", record)
+        self.assertEqual(git(self.repo, "branch", "--format=%(refname:short)"), "main")
+        reason = self.tracker_state()[0][0]["block_reason"]
+        for expected in (str(kept), record["session_id"], "may still be running"):
+            self.assertIn(expected, reason)
+        self.assertNotIn("resolve", self.tracker_state()[1])
+
+    def test_end_turn_with_a_tool_still_running_is_not_treated_as_finished(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, shell="echo partial > partial.txt",
+                    stream=[["call-1", "in_progress"], "STARTED"])
+        with mock.patch.object(worker, "preserve_work") as preserve:
+            record = self.amplifier_once("resolve_on_complete = true\n" + self.reviewer(APPROVE_ALL))
+        preserve.assert_not_called()
+        self.assert_left_live(record)
+        self.assertIn("1 tool call(s) unfinished", record["reason"])
+
+    def test_timed_out_or_cancelled_turn_with_an_unfinished_tool_keeps_the_checkout(self) -> None:
+        running = [["call-1", "in_progress"]]
+        for name, behavior in (
+            ("cancel leaves the tool running", {"hang": True}),
+            ("end_turn races the timeout", {"hang": True, "cancel_reason": "end_turn"}),
+            ("turn reports cancelled", {"stop_reason": "cancelled"}),
+        ):
+            with self.subTest(name):
+                self.queue({})
+                self.behave(no_modes=True, shell="echo partial > partial.txt", stream=running, **behavior)
+                with mock.patch.object(worker, "preserve_work") as preserve:
+                    record = self.amplifier_once(turn_timeout_s=2)
+                preserve.assert_not_called()
+                self.assert_left_live(record)
+                self.assertIn("1 tool call(s) unfinished", record["reason"])
+
+    def test_cancel_that_finishes_every_tool_releases_the_item(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, hang=True, stream=[["call-1", "in_progress"]],
+                    cancel_stream=[["call-1", "failed"]])
+        record = self.amplifier_once(turn_timeout_s=2)
+        self.assertEqual((record["outcome"], record["item_state"]), ("failed", "open"))
+        self.assert_clean()
+
+    def test_finished_tool_calls_do_not_hold_the_item(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, shell="echo fix > fix.txt", stream=[
+            "Looking.", ["call-1", "in_progress"], ["call-2", "pending"], ["call-1", "completed"],
+            ["call-2", "failed"], "Fixed it.",
+        ])
+        record = self.amplifier_once()
+        self.assertEqual((record["outcome"], record["summary"]), ("needs_review", "Fixed it."))
+        self.assert_clean()
+
+    def test_blocked_line_after_a_tool_call_in_an_unkeyed_stream_never_resolves(self) -> None:
+        narration = "I will check the credentials."
+        done = [["call-1", "in_progress"], ["call-1", "completed"]]
+        for name, stream in (
+            ("after a tool call", [narration, *done, "BLOCKED: missing credentials"]),
+            ("split by a late tool update", [narration, *done, "BLOCKED: missing", done[1], " credentials"]),
+            ("marker split by a tool update", [narration, done[0], "BLOCK", done[1], "ED: missing credentials"]),
+            ("before the truncation boundary", [*done, "BLOCKED: missing credentials\n" + "x" * 25_000]),
+            ("later chunks truncate it", [*done, "BLOCKED: missing credentials\n", "x" * 25_000]),
+            ("past the truncation boundary", [*done, "x" * 25_000 + "\nBLOC", "KED: missing credentials"]),
+        ):
+            with self.subTest(name):
+                self.queue({})
+                self.behave(no_modes=True, shell="echo fix > fix.txt", stream=stream)
+                record = self.amplifier_once("resolve_on_complete = true\n" + self.reviewer(APPROVE_ALL))
+                self.assertEqual((record["outcome"], record["item_state"]), ("blocked", "blocked"))
+                self.assertTrue(record["reason"].startswith("BLOCKED: missing"))
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
+    def test_stopped_amplifier_session_is_parked_not_rerun(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, stop_reason="cancelled")
+        record = self.amplifier_once()
+        self.assertEqual((record["outcome"], record["item_state"]), ("blocked", "blocked"))
+
+    def test_review_gate_resolves_only_with_approvals_bound_to_the_saved_commit(self) -> None:
+        approve = '("a", "x", head, "approve")'
+        for name, rows, passed, detail in (
+            ("two families", f'[{approve}, ("b", "y", head, "approve")]', True, ""),
+            ("one family", f'[{approve}, ("b", "x", head, "approve")]', False, "1 of 2"),
+            ("stale head", f'[{approve}, ("b", "y", "0" * 40, "approve")]', False, "1 of 2"),
+            ("rejection", f'[{approve}, ("b", "y", head, "approve"), ("c", "z", head, "reject")]', False, "not approved by c"),
+            ("one reviewer, two families", f'[{approve}, (" A ", "y", head, "approve")]', False, "claims several"),
+            ("same family respelled", f'[{approve}, ("b", " X ", head, "approve")]', False, "1 of 2"),
+            ("blank family", f'[{approve}, ("b", "  ", head, "approve")]', False, "required JSON verdicts"),
+            ("blank reviewer", f'[{approve}, (" ", "y", head, "approve")]', False, "required JSON verdicts"),
+        ):
+            with self.subTest(name):
+                self.queue({})
+                self.behave(shell="echo fix > fix.txt")
+                route = "resolve_on_complete = true\n" + self.reviewer(REVIEWS % rows)
+                record = self.run_once(route=route)
+                state = "resolved" if passed else "blocked"
+                self.assertEqual((record["item_state"], record["review"]["passed"]), (state, passed))
+                self.assertIn(detail, record["review"]["detail"])
+                self.assertEqual(record["head_sha"], git(self.repo, "rev-parse", record["branch"]))
+
+    def test_review_needs_two_families_and_bounded_output(self) -> None:
+        for families in (1, 0, '"2"'):
+            with self.subTest(families), self.assertRaisesRegex(WorkerConfigError, "at least 2"):
+                load_worker_config(self.config(route=self.reviewer("") + f"\nreview_families = {families}"))
+        self.queue({})
+        self.behave(shell="echo fix > fix.txt")
+        noisy = "print('x' * 200_000)"
+        with mock.patch.object(worker, "MAX_REVIEW_BYTES", 100_000):
+            record = self.run_once(route="resolve_on_complete = true\n" + self.reviewer(noisy))
+        self.assertEqual((record["outcome"], record["item_state"]), ("needs_review", "blocked"))
+        self.assertIn("more than 100000 bytes", record["reason"])
+
+    def test_review_prose_crash_or_no_changes_never_resolve(self) -> None:
+        for name, body, shell, expected in (
+            ("prose", 'print("LGTM, approved")', "echo fix > fix.txt", "REVIEW_FAILED"),
+            ("crash", "raise SystemExit(3)", "echo fix > fix.txt", "exited 3"),
+            ("no changes", "raise SystemExit(0)", "", "no changes to review"),
+        ):
+            with self.subTest(name):
+                self.queue({})
+                self.behave(shell=shell)
+                record = self.run_once(route="resolve_on_complete = true\n" + self.reviewer(body))
+                self.assertEqual((record["outcome"], record["item_state"]), ("needs_review", "blocked"))
+                self.assertIn(expected, record["reason"])
 
 
 if __name__ == "__main__":

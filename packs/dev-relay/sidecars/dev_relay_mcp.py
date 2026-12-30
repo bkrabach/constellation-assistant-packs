@@ -4,9 +4,8 @@
 Supports `amplifier-work-tracker` (Beads) as the primary queue-based atomic work-plane
 backend (with pre-submit atomic JSON fallback when the CLI is unavailable), resolves
 optional `[dispatch.roles]` routing roles into Amplifier-valid `session.create`
-selections, evaluates structured peer-review / typed-decision verdicts against policy
-floors (advisory format gate, never prose heuristics), and stages redacted policy
-change proposal artifacts ready for Git PR submission without mutating live policy.
+selections, and evaluates structured peer-review / typed-decision verdicts against
+policy floors (advisory format gate, never prose heuristics). It never writes policy.
 """
 from __future__ import annotations
 
@@ -14,9 +13,6 @@ import argparse
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import difflib
-import fnmatch
-import hashlib
 import hmac
 import json
 import logging
@@ -76,7 +72,6 @@ _PROVIDER_UUID_RE = re.compile(
 )
 _UUID_RE = _PROVIDER_UUID_RE
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_PROTECTED_CORE_REPOS = ("microsoft/amplifier-core",)
 _SECRET_KEY_RE = re.compile(
     r"(?:^|[_-])(?:token|secret|password|passwd|api_?key|private_?key|credential|auth|cookie|bearer|client_secret|access_key)(?:$|[_-])",
     re.IGNORECASE,
@@ -107,8 +102,6 @@ _ALLOWED_DISPATCH_KEYS = frozenset({
     "amplifier_data_dir",
 })
 _ALLOWED_ROLE_ENTRY_KEYS = frozenset({"model", "instance", "provider_instance", "effort", "reasoning_effort"})
-_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-
 VALID_VERDICT_DECISIONS = ("approve", "request_changes", "abstain", "veto")
 VALID_VERDICT_SOURCES = ("structured_verdict", "typed_decision")
 VALID_WORK_TRACKER_STATUSES = ("open", "held", "blocked", "deferred", "resolved")
@@ -228,28 +221,6 @@ TOOLS: list[dict[str, Any]] = [
         },
         "annotations": _RO_ANN,
     },
-    {
-        "name": "dev_relay_policy_propose",
-        "description": (
-            "Stage a redacted policy change proposal artifact on disk (with validated TOML diff, explicit "
-            "base policy digest, hypothesis, and rollback trigger) ready for Git PR submission and "
-            "cross-family peer + user-sentinel review. Does not run Git commands or mutate live policy."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "title": {"type": "string", "minLength": 3, "maxLength": 160},
-                "proposer": {"type": "string", "minLength": 1, "maxLength": 80},
-                "proposer_family": {"type": "string", "maxLength": 64},
-                "hypothesis": {"type": "string", "minLength": 10, "maxLength": 4000},
-                "proposed_toml": {"type": "string", "minLength": 3, "maxLength": 65536},
-                "rollback_trigger": {"type": "string", "minLength": 5, "maxLength": 2000},
-            },
-            "required": ["title", "proposer", "hypothesis", "proposed_toml", "rollback_trigger"],
-            "additionalProperties": False,
-        },
-        "annotations": _ADD_ANN,
-    },
 ]
 
 
@@ -298,23 +269,21 @@ def _is_secret_key(key: str) -> bool:
     return bool(_SECRET_KEY_RE.search(key.strip()))
 
 
-def _strip_secret_keys(obj: Any, *, reject_secrets: bool = False) -> Any:
+def _strip_secret_keys(obj: Any) -> Any:
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
             ks = str(k)
             if _is_secret_key(ks):
-                if reject_secrets:
-                    raise ValueError(f"Policy proposal must not include secret/credential key {ks!r}.")
                 continue
-            cleaned[ks] = _strip_secret_keys(v, reject_secrets=reject_secrets)
+            cleaned[ks] = _strip_secret_keys(v)
         return cleaned
     if isinstance(obj, list):
-        return [_strip_secret_keys(item, reject_secrets=reject_secrets) for item in obj]
+        return [_strip_secret_keys(item) for item in obj]
     return obj
 
 
-def _sanitize_policy_doc(doc: dict[str, Any], *, reject_secrets: bool = False) -> dict[str, Any]:
+def _sanitize_policy_doc(doc: dict[str, Any]) -> dict[str, Any]:
     """Return a redacted policy view restricted to allowlisted sections and non-secret keys."""
     if not isinstance(doc, dict):
         return {}
@@ -322,8 +291,6 @@ def _sanitize_policy_doc(doc: dict[str, Any], *, reject_secrets: bool = False) -
     for section, value in doc.items():
         sec_key = str(section)
         if _is_secret_key(sec_key):
-            if reject_secrets:
-                raise ValueError(f"Policy proposal must not include secret/credential section {sec_key!r}.")
             continue
         if sec_key not in _ALLOWED_POLICY_SECTIONS:
             continue
@@ -332,8 +299,6 @@ def _sanitize_policy_doc(doc: dict[str, Any], *, reject_secrets: bool = False) -
             for dk, dv in value.items():
                 dks = str(dk)
                 if _is_secret_key(dks):
-                    if reject_secrets:
-                        raise ValueError(f"Policy proposal must not include secret/credential key 'dispatch.{dks}'.")
                     continue
                 if dks not in _ALLOWED_DISPATCH_KEYS:
                     continue
@@ -342,82 +307,17 @@ def _sanitize_policy_doc(doc: dict[str, Any], *, reject_secrets: bool = False) -
                     for rname, rentry in dv.items():
                         if isinstance(rentry, dict):
                             roles_clean[str(rname)] = {
-                                str(rk): _strip_secret_keys(rv, reject_secrets=reject_secrets)
+                                str(rk): _strip_secret_keys(rv)
                                 for rk, rv in rentry.items()
                                 if str(rk) in _ALLOWED_ROLE_ENTRY_KEYS and not _is_secret_key(str(rk))
                             }
-                            if reject_secrets:
-                                for rk in rentry:
-                                    if _is_secret_key(str(rk)):
-                                        raise ValueError(
-                                            f"Policy proposal must not include secret/credential key 'dispatch.roles.{rname}.{rk}'."
-                                        )
                     disp_clean["roles"] = roles_clean
                 else:
-                    disp_clean[dks] = _strip_secret_keys(dv, reject_secrets=reject_secrets)
+                    disp_clean[dks] = _strip_secret_keys(dv)
             out["dispatch"] = disp_clean
         else:
-            out[sec_key] = _strip_secret_keys(value, reject_secrets=reject_secrets)
+            out[sec_key] = _strip_secret_keys(value)
     return out
-
-
-def _format_toml_key(key: str) -> str:
-    return key if _TOML_BARE_KEY_RE.fullmatch(key) else json.dumps(key, ensure_ascii=False)
-
-
-def _format_toml_value(val: Any) -> str:
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, int):
-        return str(val)
-    if isinstance(val, float):
-        return repr(val)
-    if isinstance(val, str):
-        return json.dumps(val, ensure_ascii=False)
-    if isinstance(val, list):
-        return "[" + ", ".join(_format_toml_value(x) for x in val) + "]"
-    raise ValueError(f"Unsupported TOML value type: {type(val).__name__}")
-
-
-def _emit_toml_table(lines: list[str], prefix: list[str], table: dict[str, Any]) -> None:
-    scalars: list[tuple[str, Any]] = []
-    subtables: list[tuple[str, dict[str, Any]]] = []
-    array_tables: list[tuple[str, list[dict[str, Any]]]] = []
-    for k in sorted(table.keys()):
-        v = table[k]
-        if isinstance(v, dict):
-            subtables.append((k, v))
-        elif isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
-            array_tables.append((k, v))
-        else:
-            scalars.append((k, v))
-
-    if prefix and (scalars or (not subtables and not array_tables)):
-        if lines and lines[-1] != "":
-            lines.append("")
-        lines.append("[" + ".".join(_format_toml_key(p) for p in prefix) + "]")
-    for k, v in scalars:
-        lines.append(f"{_format_toml_key(k)} = {_format_toml_value(v)}")
-    for k, sub in subtables:
-        _emit_toml_table(lines, [*prefix, k], sub)
-    for k, rows in array_tables:
-        header = "[[" + ".".join(_format_toml_key(p) for p in [*prefix, k]) + "]]"
-        for row in rows:
-            if lines and lines[-1] != "":
-                lines.append("")
-            lines.append(header)
-            for rk in sorted(row.keys()):
-                rv = row[rk]
-                if isinstance(rv, dict):
-                    _emit_toml_table(lines, [*prefix, k, rk], rv)
-                else:
-                    lines.append(f"{_format_toml_key(rk)} = {_format_toml_value(rv)}")
-
-
-def _render_canonical_toml(doc: dict[str, Any]) -> str:
-    lines: list[str] = []
-    _emit_toml_table(lines, [], doc)
-    return ("\n".join(lines).strip() + "\n") if lines else ""
 
 
 def _validate_loopback_https(url: str) -> str:
@@ -765,502 +665,6 @@ def _extract_governance_floors(policy: dict[str, Any]) -> dict[str, Any]:
         "require_distinct_families": require_distinct,
         "min_confidence": min_confidence,
         "required_reviewers": required_reviewers,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Staged Policy Change Proposals (never silent local TOML overwrite)
-# ---------------------------------------------------------------------------
-
-_PROTECTIVE_GOV_BOOLS = (
-    "structured_verdicts_only",
-    "disallow_prose_heuristics",
-    "require_cross_family_peer_review",
-    "require_distinct_families",
-    "forbid_raw_provider_uuids",
-)
-
-
-def _pattern_matches_protected_repo(pattern: str) -> bool:
-    pat = str(pattern or "").strip().lower()
-    if not pat:
-        return False
-    if "amplifier-core" in pat:
-        return True
-    for target in _PROTECTED_CORE_REPOS:
-        if fnmatch.fnmatchcase(target, pat):
-            return True
-        if pat.endswith("*") and target.startswith(pat[:-1]):
-            return True
-    if "/" not in pat and fnmatch.fnmatchcase("amplifier-core", pat):
-        return True
-    return False
-
-
-def _norm_reviewer_list(raw: Any) -> list[str] | None:
-    if not isinstance(raw, list):
-        return None
-    out: list[str] = []
-    for item in raw:
-        if not isinstance(item, str) or not item.strip():
-            return None
-        val = item.strip()
-        if val not in out:
-            out.append(val)
-    return out
-
-
-def _check_gov_bool_guards(cur_gov: dict[str, Any], prop_gov: dict[str, Any], reasons: list[str]) -> None:
-    for key in _PROTECTIVE_GOV_BOOLS:
-        if key in prop_gov:
-            val = prop_gov[key]
-            if not isinstance(val, bool):
-                reasons.append(f"Non-boolean value for governance.{key} ({val!r}).")
-            elif val is False:
-                reasons.append(f"Disables governance.{key}.")
-        elif cur_gov.get(key) is True:
-            reasons.append(f"Drops governance.{key} from effective policy.")
-
-    if "allow_policy_self_edit" in prop_gov:
-        val = prop_gov["allow_policy_self_edit"]
-        if not isinstance(val, bool) or val is True:
-            reasons.append("Enables or sets non-boolean governance.allow_policy_self_edit.")
-
-
-def _check_gov_floors_and_reviewers(cur_gov: dict[str, Any], prop_gov: dict[str, Any], reasons: list[str]) -> None:
-    for int_key in ("min_approvals", "required_approvals"):
-        cur_v = cur_gov.get(int_key)
-        cur_valid = isinstance(cur_v, int) and not isinstance(cur_v, bool) and cur_v >= 1
-        if int_key in prop_gov:
-            pv = prop_gov[int_key]
-            if isinstance(pv, bool) or not isinstance(pv, int) or pv < 1:
-                reasons.append(f"Invalid non-integer governance.{int_key} ({pv!r}).")
-            elif cur_valid and pv < cur_v:
-                reasons.append(f"Lowers governance.{int_key} from {cur_v} to {pv}.")
-        elif cur_valid:
-            reasons.append(f"Drops governance.{int_key} (was {cur_v}).")
-
-    cur_conf = cur_gov.get("min_confidence")
-    cur_conf_valid = (
-        isinstance(cur_conf, (int, float))
-        and not isinstance(cur_conf, bool)
-        and math.isfinite(float(cur_conf))
-        and 0.0 <= float(cur_conf) <= 1.0
-    )
-    if "min_confidence" in prop_gov:
-        pc = prop_gov["min_confidence"]
-        if isinstance(pc, bool) or not isinstance(pc, (int, float)) or not math.isfinite(float(pc)) or not (0.0 <= float(pc) <= 1.0):
-            reasons.append(f"Invalid governance.min_confidence ({pc!r}).")
-        elif cur_conf_valid and float(pc) < float(cur_conf):
-            reasons.append(f"Lowers governance.min_confidence from {float(cur_conf):.2f} to {float(pc):.2f}.")
-    elif cur_conf_valid:
-        reasons.append(f"Drops governance.min_confidence (was {float(cur_conf):.2f}).")
-
-    cur_pcr = _norm_reviewer_list(cur_gov.get("policy_change_reviewers"))
-    if "policy_change_reviewers" in prop_gov:
-        prop_pcr = _norm_reviewer_list(prop_gov["policy_change_reviewers"])
-        if prop_pcr is None:
-            reasons.append("Invalid non-list governance.policy_change_reviewers.")
-        else:
-            if "user-sentinel" not in prop_pcr:
-                reasons.append("Removes 'user-sentinel' from governance.policy_change_reviewers.")
-            if cur_pcr:
-                missing = [r for r in cur_pcr if r not in prop_pcr]
-                if missing:
-                    reasons.append(f"Weakens governance.policy_change_reviewers by removing {missing}.")
-    elif cur_pcr:
-        reasons.append("Drops governance.policy_change_reviewers from effective policy.")
-
-    cur_req = _norm_reviewer_list(cur_gov.get("required_reviewers"))
-    if "required_reviewers" in prop_gov:
-        prop_req = _norm_reviewer_list(prop_gov["required_reviewers"])
-        if prop_req is None:
-            reasons.append("Invalid non-list governance.required_reviewers.")
-        elif cur_req:
-            missing = [r for r in cur_req if r not in prop_req]
-            if missing:
-                reasons.append(f"Weakens governance.required_reviewers by removing {missing}.")
-    elif cur_req:
-        reasons.append("Drops governance.required_reviewers from effective policy.")
-
-
-def _detect_constitutional_changes(current_doc: dict[str, Any], proposed_doc: dict[str, Any]) -> list[str]:
-    """Compare normalized effective current vs proposed policy for constitutional weakening."""
-    reasons: list[str] = []
-
-    raw_prop_gov = proposed_doc.get("governance")
-    if raw_prop_gov is not None and not isinstance(raw_prop_gov, dict):
-        reasons.append("Replaces [governance] section with non-table value.")
-    raw_prop_disp = proposed_doc.get("dispatch")
-    if raw_prop_disp is not None and not isinstance(raw_prop_disp, dict):
-        reasons.append("Replaces [dispatch] section with non-table value.")
-
-    cur_gov = current_doc.get("governance") if isinstance(current_doc.get("governance"), dict) else {}
-    prop_gov = raw_prop_gov if isinstance(raw_prop_gov, dict) else {}
-    cur_disp = current_doc.get("dispatch") if isinstance(current_doc.get("dispatch"), dict) else {}
-    prop_disp = raw_prop_disp if isinstance(raw_prop_disp, dict) else {}
-    prop_merge = proposed_doc.get("merge") if isinstance(proposed_doc.get("merge"), dict) else {}
-    prop_routing = proposed_doc.get("routing") if isinstance(proposed_doc.get("routing"), dict) else {}
-
-    if cur_gov and "governance" not in proposed_doc:
-        reasons.append("Deletes existing [governance] section.")
-
-    _check_gov_bool_guards(cur_gov, prop_gov, reasons)
-    _check_gov_floors_and_reviewers(cur_gov, prop_gov, reasons)
-
-    # Compare effective normalized governance floors so alias-precedence tricks
-    # (e.g., adding min_approvals=1 alongside required_approvals=3) cannot weaken floors.
-    cur_floors = _extract_governance_floors(current_doc)
-    prop_floors = _extract_governance_floors(proposed_doc)
-    if prop_floors["min_approvals"] < cur_floors["min_approvals"]:
-        reasons.append(
-            f"Lowers effective governance min_approvals floor from "
-            f"{cur_floors['min_approvals']} to {prop_floors['min_approvals']}."
-        )
-    if cur_floors["require_distinct_families"] and not prop_floors["require_distinct_families"]:
-        reasons.append("Disables effective governance require_distinct_families floor.")
-    if prop_floors["min_confidence"] < cur_floors["min_confidence"]:
-        reasons.append(
-            f"Lowers effective governance min_confidence floor from "
-            f"{cur_floors['min_confidence']:.2f} to {prop_floors['min_confidence']:.2f}."
-        )
-    missing_eff_reviewers = [
-        r for r in cur_floors["required_reviewers"] if r not in prop_floors["required_reviewers"]
-    ]
-    if missing_eff_reviewers:
-        reasons.append(
-            f"Weakens effective governance required_reviewers floor by removing {missing_eff_reviewers}."
-        )
-
-    if "forbid_raw_provider_uuids" in prop_disp:
-        val = prop_disp["forbid_raw_provider_uuids"]
-        if not isinstance(val, bool):
-            reasons.append(f"Non-boolean value for dispatch.forbid_raw_provider_uuids ({val!r}).")
-        elif val is False and cur_disp.get("forbid_raw_provider_uuids") is True:
-            reasons.append("Disables dispatch.forbid_raw_provider_uuids.")
-    elif cur_disp.get("forbid_raw_provider_uuids") is True:
-        reasons.append("Drops dispatch.forbid_raw_provider_uuids from effective policy.")
-
-    if "allow_provider_uuid" in prop_disp:
-        val = prop_disp["allow_provider_uuid"]
-        if not isinstance(val, bool) or val is True:
-            reasons.append("Re-enables hardcoded provider_instance UUIDs via dispatch.allow_provider_uuid.")
-
-    for rule in prop_routing.get("rules") or []:
-        if not isinstance(rule, dict):
-            continue
-        for pat in rule.get("match") or []:
-            if _pattern_matches_protected_repo(str(pat)):
-                reasons.append(f"Routing rule pattern {pat!r} matches protected amplifier-core boundary.")
-                break
-
-    for key in ("auto_merge_repos", "allowed_repos"):
-        for repo in prop_merge.get(key) or []:
-            if _pattern_matches_protected_repo(str(repo)):
-                reasons.append(f"Merge scope {key} pattern {repo!r} matches protected amplifier-core boundary.")
-                break
-
-    return reasons
-
-
-def _build_canonical_policy_diff(
-    current_doc: dict[str, Any],
-    proposed_doc: dict[str, Any],
-    *,
-    policy_path_label: str = "relay-policy.toml",
-) -> tuple[str, str, str]:
-    """Return (safe_current_toml, safe_proposed_toml, unified_diff) from parsed policy docs."""
-    safe_current = _sanitize_policy_doc(current_doc, reject_secrets=False)
-    safe_proposed = _sanitize_policy_doc(proposed_doc, reject_secrets=True)
-    safe_current_toml = _render_canonical_toml(safe_current)
-    safe_proposed_toml = _render_canonical_toml(safe_proposed)
-    diff_lines = list(
-        difflib.unified_diff(
-            safe_current_toml.splitlines(keepends=True),
-            safe_proposed_toml.splitlines(keepends=True),
-            fromfile=f"a/{policy_path_label}",
-            tofile=f"b/{policy_path_label}",
-        )
-    )
-    return safe_current_toml, safe_proposed_toml, "".join(diff_lines)
-
-
-def _compute_proposal_digest(
-    base_sha256: str,
-    diff_text: str,
-    *,
-    proposed_toml: str,
-    requires_human_owner: bool = False,
-) -> str:
-    owner_flag = "1" if requires_human_owner else "0"
-    proposed_sha256 = hashlib.sha256(proposed_toml.encode("utf-8")).hexdigest()
-    return hashlib.sha256(
-        f"{base_sha256}\n{proposed_sha256}\n{owner_flag}\n{diff_text}".encode("utf-8")
-    ).hexdigest()
-
-
-def create_policy_proposal(
-    current_toml: str,
-    *,
-    title: str,
-    proposer: str,
-    hypothesis: str,
-    proposed_toml: str,
-    rollback_trigger: str,
-    proposer_family: str = "",
-    policy_path_label: str = "relay-policy.toml",
-) -> dict[str, Any]:
-    """Stage a redacted policy change proposal artifact ready for Git PR submission.
-
-    Never mutates any live policy file or invokes Git directly.
-    """
-    clean_title = _sanitize_single_line(title, 160)
-    clean_proposer = _sanitize_single_line(proposer, 80)
-    clean_family = _sanitize_single_line(proposer_family, 64).lower()
-    clean_hyp = hypothesis.strip()
-    clean_rb = rollback_trigger.strip()
-
-    if len(clean_title) < 3:
-        raise ValueError("Policy proposal title must be at least 3 characters.")
-    if not clean_proposer:
-        raise ValueError("Policy proposal requires a non-empty proposer.")
-    if len(clean_hyp) < 10:
-        raise ValueError("Policy proposal requires a clear hypothesis (>= 10 chars).")
-    if len(clean_rb) < 5:
-        raise ValueError("Policy proposal requires a concrete rollback_trigger (>= 5 chars).")
-
-    try:
-        current_doc = tomllib.loads(current_toml) if current_toml.strip() else {}
-    except Exception as exc:
-        raise ValueError(f"Current policy TOML is invalid: {exc}") from exc
-    try:
-        proposed_doc = tomllib.loads(proposed_toml)
-    except Exception as exc:
-        raise ValueError(f"proposed_toml is not valid TOML: {exc}") from exc
-
-    constitutional_reasons = _detect_constitutional_changes(current_doc, proposed_doc)
-    requires_human_owner = len(constitutional_reasons) > 0
-    safe_current_toml, safe_proposed_toml, diff_text = _build_canonical_policy_diff(
-        current_doc,
-        proposed_doc,
-        policy_path_label=policy_path_label,
-    )
-    if not diff_text:
-        raise ValueError("proposed_toml produces an empty diff against the redacted current policy.")
-    base_sha256 = hashlib.sha256(safe_current_toml.encode("utf-8")).hexdigest()
-    diff_sha256 = _compute_proposal_digest(
-        base_sha256,
-        diff_text,
-        proposed_toml=safe_proposed_toml,
-        requires_human_owner=requires_human_owner,
-    )
-
-    now = datetime.now(timezone.utc)
-    proposal_id = f"pol-{now.strftime('%Y%m%d-%H%M%S')}-{diff_sha256[:8]}"
-
-    return {
-        "proposal_id": proposal_id,
-        "artifact_kind": "staged_policy_proposal",
-        "created_at": now.isoformat(),
-        "status": "staged_for_pr",
-        "title": clean_title,
-        "proposer": clean_proposer,
-        "proposer_family": clean_family,
-        "hypothesis": clean_hyp,
-        "rollback_trigger": clean_rb,
-        "policy_path_label": policy_path_label,
-        "base_sha256": base_sha256,
-        "diff": diff_text,
-        "diff_sha256": diff_sha256,
-        "proposed_toml": safe_proposed_toml,
-        "required_reviewers": ["cross-family-peer", "user-sentinel"],
-        "requires_human_owner": requires_human_owner,
-        "constitutional_reasons": constitutional_reasons,
-        "applied_locally": False,
-        "git_submitted": False,
-    }
-
-
-def _verify_proposal_against_current_toml(
-    proposal: dict[str, Any],
-    *,
-    current_toml: str,
-    base_sha: str,
-    diff_text: Any,
-    raw_prop_toml: Any,
-    req_owner: Any,
-    blocking: list[str],
-) -> bool:
-    """Recompute base digest, canonical sanitized diff, and constitutional status against current_toml."""
-    recomputed_const = False
-    try:
-        cur_doc = tomllib.loads(current_toml) if current_toml.strip() else {}
-        if isinstance(raw_prop_toml, str) and raw_prop_toml.strip():
-            prop_doc = tomllib.loads(raw_prop_toml)
-            label = str(proposal.get("policy_path_label") or "relay-policy.toml").strip() or "relay-policy.toml"
-            safe_cur_toml, safe_prop_toml, expected_diff = _build_canonical_policy_diff(
-                cur_doc,
-                prop_doc,
-                policy_path_label=label,
-            )
-            actual_base_sha = hashlib.sha256(safe_cur_toml.encode("utf-8")).hexdigest()
-            if _SHA256_RE.fullmatch(base_sha) and base_sha != actual_base_sha:
-                blocking.append(
-                    f"Proposal base_sha256 ({base_sha[:12]}) does not match current policy base ({actual_base_sha[:12]})."
-                )
-            if raw_prop_toml != safe_prop_toml:
-                blocking.append("Proposal proposed_toml does not match canonical sanitized policy TOML.")
-            if not expected_diff:
-                blocking.append("Regenerated canonical diff from current_toml and proposed_toml is empty.")
-            elif isinstance(diff_text, str) and diff_text != expected_diff:
-                blocking.append(
-                    "Proposal diff does not match regenerated canonical diff from current_toml and proposed_toml."
-                )
-            recomputed_const = len(_detect_constitutional_changes(cur_doc, prop_doc)) > 0
-            if isinstance(req_owner, bool) and recomputed_const and not req_owner:
-                blocking.append(
-                    "Proposal requires_human_owner=False conflicts with recomputed constitutional change check."
-                )
-        else:
-            safe_cur_toml = _render_canonical_toml(_sanitize_policy_doc(cur_doc, reject_secrets=False))
-            actual_base_sha = hashlib.sha256(safe_cur_toml.encode("utf-8")).hexdigest()
-            if _SHA256_RE.fullmatch(base_sha) and base_sha != actual_base_sha:
-                blocking.append(
-                    f"Proposal base_sha256 ({base_sha[:12]}) does not match current policy base ({actual_base_sha[:12]})."
-                )
-    except Exception as exc:
-        blocking.append(f"Failed to recompute proposal diff and constitutional check against current_toml: {exc}")
-    return recomputed_const
-
-
-def evaluate_policy_proposal(
-    proposal: dict[str, Any],
-    verdicts: Any,
-    *,
-    human_owner_approved: bool = False,
-    min_confidence: float = 0.75,
-    expected_base_sha256: str | None = None,
-    current_toml: str | None = None,
-) -> dict[str, Any]:
-    """Check whether a staged policy proposal satisfies peer + user-sentinel governance.
-
-    Always recomputes the proposal digest from `base_sha256`, `proposed_toml`,
-    `requires_human_owner`, and `diff` instead of trusting a caller-supplied `diff_sha256`.
-    When `current_toml` is provided, also regenerates the canonical sanitized diff from
-    `current_toml` and `proposed_toml`, rejects any mismatch against `proposal["diff"]`,
-    and recomputes constitutional checks.
-    """
-    base_sha = str(proposal.get("base_sha256") or "").strip().lower()
-    diff_text = proposal.get("diff")
-    raw_prop_toml = proposal.get("proposed_toml")
-    req_owner = proposal.get("requires_human_owner")
-    blocking: list[str] = []
-
-    if not _SHA256_RE.fullmatch(base_sha):
-        blocking.append("Proposal missing valid 64-hex base_sha256 digest.")
-    if not isinstance(diff_text, str) or not diff_text.strip():
-        blocking.append("Proposal missing non-empty diff text.")
-    if not isinstance(raw_prop_toml, str) or not raw_prop_toml.strip():
-        blocking.append("Proposal missing non-empty proposed_toml text.")
-    if not isinstance(req_owner, bool):
-        blocking.append("Proposal requires_human_owner flag must be a boolean.")
-    elif proposal.get("constitutional_reasons") and not req_owner:
-        blocking.append("Proposal sets requires_human_owner=False despite non-empty constitutional_reasons.")
-
-    effective_req_owner = bool(req_owner) if isinstance(req_owner, bool) else False
-    if current_toml is not None:
-        recomputed_const = _verify_proposal_against_current_toml(
-            proposal,
-            current_toml=current_toml,
-            base_sha=base_sha,
-            diff_text=diff_text,
-            raw_prop_toml=raw_prop_toml,
-            req_owner=req_owner,
-            blocking=blocking,
-        )
-        effective_req_owner = effective_req_owner or recomputed_const
-
-    recomputed_sha = (
-        _compute_proposal_digest(
-            base_sha,
-            diff_text,
-            proposed_toml=raw_prop_toml,
-            requires_human_owner=req_owner,
-        )
-        if not blocking
-        and isinstance(req_owner, bool)
-        and isinstance(diff_text, str)
-        and isinstance(raw_prop_toml, str)
-        else ""
-    )
-    claimed_sha = str(proposal.get("diff_sha256") or "").strip().lower()
-    if not blocking and claimed_sha and claimed_sha != recomputed_sha:
-        blocking.append(
-            "Proposal diff_sha256 does not match recomputed digest of base_sha256 + proposed_toml + requires_human_owner + diff."
-        )
-    if expected_base_sha256 is not None:
-        exp_base = expected_base_sha256.strip().lower()
-        if not blocking and base_sha != exp_base:
-            blocking.append(
-                f"Proposal base_sha256 ({base_sha[:12]}) does not match current policy base ({exp_base[:12]})."
-            )
-
-    if blocking:
-        return {
-            "approved": False,
-            "expected_sha": recomputed_sha,
-            "base_sha256": base_sha,
-            "approving_reviewers": [],
-            "approving_families": [],
-            "stale_reviewers": [],
-            "requires_human_owner": effective_req_owner,
-            "human_owner_approved": bool(human_owner_approved),
-            "blocking_reasons": blocking,
-        }
-
-    gate = evaluate_review_gate(
-        verdicts,
-        expected_sha=recomputed_sha,
-        required_approvals=2,
-        require_distinct_families=True,
-        required_reviewers=["user-sentinel"],
-        min_confidence=min_confidence,
-    )
-    blocking.extend(gate["blocking_reasons"])
-
-    proposer = str(proposal.get("proposer") or "").strip()
-    proposer_family = str(proposal.get("proposer_family") or "").strip().lower()
-
-    if isinstance(verdicts, list):
-        peer_ok = False
-        for item in verdicts:
-            try:
-                v = _validate_verdict(item)
-            except ValueError:
-                continue
-            if v.subject_sha != recomputed_sha or v.decision != "approve" or v.confidence < min_confidence:
-                continue
-            if v.reviewer == "user-sentinel" or v.reviewer == proposer:
-                continue
-            if proposer_family and v.model_family == proposer_family:
-                continue
-            peer_ok = True
-            break
-        if not peer_ok:
-            blocking.append(
-                "Policy proposals require an approving cross-family peer distinct from both proposer and user-sentinel."
-            )
-
-    if effective_req_owner and not human_owner_approved:
-        blocking.append("Constitutional policy change requires explicit human-owner approval.")
-
-    return {
-        **gate,
-        "approved": len(blocking) == 0,
-        "base_sha256": base_sha,
-        "requires_human_owner": effective_req_owner,
-        "human_owner_approved": bool(human_owner_approved),
-        "blocking_reasons": blocking,
     }
 
 
@@ -1797,7 +1201,7 @@ class DevRelayMCP:
     async def _handle_policy_get(self) -> dict[str, Any]:
         policy = _load_policy(self.policy_file)
         backend, project, fallback = self._resolve_work_plane_cfg(policy)
-        sanitized = _sanitize_policy_doc(policy, reject_secrets=False)
+        sanitized = _sanitize_policy_doc(policy)
         disp = sanitized.get("dispatch") or {}
         safe_policy = {
             "work_plane": {"backend": backend, "project": project, "fallback_to_json": fallback},
@@ -2082,26 +1486,6 @@ class DevRelayMCP:
         }
         return _tool_ok(res)
 
-    async def _handle_policy_propose(self, args: dict[str, Any]) -> dict[str, Any]:
-        current_toml = self.policy_file.read_text(encoding="utf-8") if self.policy_file.is_file() else ""
-        try:
-            proposal = create_policy_proposal(
-                current_toml,
-                title=str(args.get("title") or ""),
-                proposer=str(args.get("proposer") or ""),
-                proposer_family=str(args.get("proposer_family") or ""),
-                hypothesis=str(args.get("hypothesis") or ""),
-                proposed_toml=str(args.get("proposed_toml") or ""),
-                rollback_trigger=str(args.get("rollback_trigger") or ""),
-                policy_path_label=self.policy_file.name,
-            )
-        except ValueError as err:
-            return _tool_error(str(err))
-        prop_path = self.relay_dir / "policy-proposals" / f"{proposal['proposal_id']}.json"
-        _atomic_write_text(prop_path, json.dumps(proposal, indent=2) + "\n", 0o600)
-        proposal["proposal_path"] = str(prop_path)
-        return _tool_ok(proposal)
-
     async def call_tool(self, http: aiohttp.ClientSession, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "dev_relay_policy_get":
             return await self._handle_policy_get()
@@ -2113,8 +1497,6 @@ class DevRelayMCP:
             return await self._handle_submit(http, args)
         if name == "dev_relay_evaluate_verdicts":
             return await self._handle_evaluate_verdicts(args)
-        if name == "dev_relay_policy_propose":
-            return await self._handle_policy_propose(args)
         raise UnknownToolError(name)
 
     async def handle_mcp(self, request: web.Request) -> web.Response:

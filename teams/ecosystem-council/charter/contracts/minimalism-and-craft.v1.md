@@ -1,7 +1,7 @@
 # Minimalism and Craft (v1)
 
 For every engineering worker, reviewer, and `simplifier-craft` sweep across the
-`amplifier-ring` repositories. Defines how the team fights entropy, keeps the
+council's repositories. Defines how the team fights entropy, keeps the
 codebase easy to understand, and keeps fixes reusable across the ecosystem.
 
 **Example:** Field Support works around a broken Windows diagnostic by chaining
@@ -14,6 +14,9 @@ six-step workaround in the same PR.
 - **Prefer deletion over layering.** Reduce cognitive load by removing dead
   code, duplicate paths, redundant configuration, obstructive recovery
   machinery, and speculative abstractions rather than wrapping them.
+- **See it, fix it.** Over-engineering, unnecessary rails, duplicate paths and
+  artificial limits (including arbitrary list-length caps) are simplified or
+  deleted, not worked around.
 - **Prune tests that stop paying rent.** Keep fast, high-signal tests that
   catch real regressions; delete or consolidate scaffolding tests that only
   slow down validation and releases without protecting behavior.
@@ -25,7 +28,7 @@ six-step workaround in the same PR.
   `constellation`, `amplifier-unified`) via configuration rather than hardcoding
   one-off logic inside a single role.
 - **Protect core and provider boundaries.** Never modify `amplifier-core`
-  without explicit human-owner authorization; solve product-ring problems
+  without explicit human-owner authorization; solve ecosystem problems
   outside Core. Keep provider- and model-specific capabilities and limits in
   provider modules, plumbed generically with safe fallbacks elsewhere.
 - **Maintain continuous craft and AppSec hygiene.** Run daily sweeps for

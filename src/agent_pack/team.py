@@ -315,7 +315,11 @@ def render_role_instructions(
     *,
     include_charter: bool = True,
 ) -> str:
-    """Render a role's Markdown instructions with optional Charter Vision & owned contracts."""
+    """Render a role's instructions with the shared Charter Vision.
+
+    Contracts are the reviewable specification in Git; they are named, not pasted
+    into the prompt.
+    """
     if role_slug not in team.roles:
         raise ValueError(f"Unknown role {role_slug!r} in team {team.id!r}")
     role = team.roles[role_slug]
@@ -331,10 +335,8 @@ def render_role_instructions(
     if include_charter:
         vision_text = substitute_vars(team.charter.vision_path.read_text(encoding="utf-8").strip(), vars_map)
         chunks.append(f"---\n\n## Charter Vision\n\n{vision_text}")
-        for contract_name in role.charter_contracts:
-            c_path = team.charter.contracts[contract_name]
-            c_text = substitute_vars(c_path.read_text(encoding="utf-8").strip(), vars_map)
-            chunks.append(f"---\n\n## Governing Contract: `{contract_name}`\n\n{c_text}")
+        if role.charter_contracts:
+            chunks.append(f"Your contracts: {', '.join(f'`{name}`' for name in role.charter_contracts)}.")
 
     return "\n\n".join(chunks).strip() + "\n"
 
