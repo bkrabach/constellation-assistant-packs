@@ -834,7 +834,7 @@ class ParityCliAndHygieneTests(unittest.TestCase):
                     if os.name == "posix" and sid == "linux-x86_64" and j.id in {"J2", "J4"}:
                         continue
                     ev = {"runner": "external-ci", "disallowed_blob": {"secret": "drop-me"}}
-                    if j.probe_for_surface(sid) == "sandbox-journey":
+                    if j.probe_for_surface(sid) == "sandbox-journey" or (j.probe_for_surface(sid) == "dtu-cli" and j.id != "J2"):
                         ev["clean_room_verified"] = True
                     ext_sandbox_and_ui.append(
                         {
@@ -953,7 +953,7 @@ class ParityCliAndHygieneTests(unittest.TestCase):
                 if spec.surfaces[sid].tier != "tier-1":
                     continue
                 ev: dict[str, object] = {"runner": "external-ci"}
-                if j.probe_for_surface(sid) == "sandbox-journey":
+                if j.probe_for_surface(sid) == "sandbox-journey" or (j.probe_for_surface(sid) == "dtu-cli" and j.id != "J2"):
                     ev["clean_room_verified"] = True
                 all_tier1_items.append(
                     {
@@ -1662,7 +1662,7 @@ class ParityCliAndHygieneTests(unittest.TestCase):
                 if spec.surfaces[sid].tier != "tier-1":
                     continue
                 ev: dict[str, object] = {"runner": "ci", "version": "0.145.32"}
-                if j.probe_for_surface(sid) == "sandbox-journey":
+                if j.probe_for_surface(sid) == "sandbox-journey" or (j.probe_for_surface(sid) == "dtu-cli" and j.id != "J2"):
                     ev["clean_room_verified"] = True
                 all_tier1_items.append(
                     {
@@ -1784,7 +1784,7 @@ class ParityCliAndHygieneTests(unittest.TestCase):
                 if spec.surfaces[sid].tier != "tier-1":
                     continue
                 ev: dict[str, object] = {"runner": "ci", "version": "0.145.32"}
-                if j.probe_for_surface(sid) == "sandbox-journey":
+                if j.probe_for_surface(sid) == "sandbox-journey" or (j.probe_for_surface(sid) == "dtu-cli" and j.id != "J2"):
                     ev["clean_room_verified"] = True
                 full_cells.append(make_cell(j, spec.surfaces[sid], "PASS", "verified", ev, source="external"))
         base_report = evaluate_parity_results(
@@ -1857,7 +1857,7 @@ class ParityCliAndHygieneTests(unittest.TestCase):
             self.assertEqual(v_inj["decision"], "block")
             self.assertNotIn("injected-value", json.dumps(v_inj["blocking_findings"]))
 
-            # 6) Sandbox PASS stripped of clean_room_verified (even if source is spoofed to "probe") -> caught by check_parity_gate!
+            # 6) Sandbox PASS/INTENTIONAL_IDIOM and J1/dtu-cli PASS/INTENTIONAL_IDIOM stripped of clean_room_verified -> caught!
             no_cr = json.loads(json.dumps(base_doc))
             for cell in no_cr["results"]:
                 if cell["probe_kind"] == "sandbox-journey":
@@ -1867,6 +1867,58 @@ class ParityCliAndHygieneTests(unittest.TestCase):
             v_nocr = _check("no-clean-room", no_cr)
             self.assertEqual(v_nocr["decision"], "block")
             self.assertTrue(v_nocr["integrity_errors"])
+
+            # Sandbox INTENTIONAL_IDIOM without clean_room_verified=true cannot satisfy coverage in gate or evaluate_parity_results.
+            idiom_no_cr = json.loads(json.dumps(base_doc))
+            j1 = spec.journey_by_id("J1")
+            assert j1 is not None
+            linux_surface = spec.surfaces["linux-x86_64"]
+            headless_surface = spec.surfaces["headless-cli"]
+            linux_idiom = j1.allowed_os_idioms[2]
+            for cell in idiom_no_cr["results"]:
+                if cell["journey_id"] == "J1" and cell["surface_id"] == "linux-x86_64":
+                    cell["status"] = "INTENTIONAL_IDIOM"
+                    cell["evidence"]["idiom"] = linux_idiom
+                    cell["evidence"]["clean_room_verified"] = False
+            v_idiom_nocr = _check("idiom-no-clean-room", idiom_no_cr)
+            self.assertEqual(v_idiom_nocr["decision"], "block")
+            self.assertTrue(v_idiom_nocr["integrity_errors"])
+
+            eval_idiom_nocr = evaluate_parity_results(
+                spec,
+                [
+                    make_cell(
+                        j1,
+                        linux_surface,
+                        "INTENTIONAL_IDIOM",
+                        "Allowed OS idiom without clean-room receipt",
+                        {"version": "0.145.32", "idiom": linux_idiom, "clean_room_verified": False},
+                        source="external",
+                    ),
+                    make_cell(
+                        j1,
+                        headless_surface,
+                        "PASS",
+                        "Headless J1 without clean-room receipt",
+                        {"version": "0.145.32"},
+                        source="external",
+                    ),
+                ],
+                expected_version="0.145.32",
+                require_complete_tier1_coverage=True,
+            )
+            self.assertEqual(eval_idiom_nocr.release_gate_decision, "block")
+            by_key = {(c.journey_id, c.surface_id): c for c in eval_idiom_nocr.results}
+            self.assertEqual(by_key[("J1", "linux-x86_64")].status, "UNAVAILABLE")
+            self.assertEqual(by_key[("J1", "headless-cli")].status, "UNAVAILABLE")
+
+            dtu_j1_no_cr = json.loads(json.dumps(base_doc))
+            for cell in dtu_j1_no_cr["results"]:
+                if cell["journey_id"] == "J1" and cell["surface_id"] == "headless-cli":
+                    cell["evidence"].pop("clean_room_verified", None)
+            v_dtu_nocr = _check("dtu-j1-no-clean-room", dtu_j1_no_cr)
+            self.assertEqual(v_dtu_nocr["decision"], "block")
+            self.assertTrue(v_dtu_nocr["integrity_errors"])
 
             # 7) Freshness: stale (>24h), missing, unparseable, naive, or future generated_at -> unverified (block under strict).
             for name, ts in (

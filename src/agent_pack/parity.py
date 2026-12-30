@@ -1782,15 +1782,19 @@ def evaluate_parity_results(
             expected_version=expected_version,
         )
 
+        probe_kind_for_cell = journey.probe_for_surface(surface.id)
+        requires_clean_room = probe_kind_for_cell == "sandbox-journey" or (
+            probe_kind_for_cell == "dtu-cli" and journey.id != "J2"
+        )
         if (
             source == "external"
-            and status == "PASS"
-            and journey.probe_for_surface(surface.id) == "sandbox-journey"
+            and status in {"PASS", "INTENTIONAL_IDIOM"}
+            and requires_clean_room
             and sanitized_evidence.get("clean_room_verified") is not True
         ):
             status = "UNAVAILABLE"
             detail = sanitize_text(
-                f"External PASS for sandbox-journey ({journey.id}, {surface.id}) requires evidence.clean_room_verified=true",
+                f"External {probe_kind_for_cell} result for ({journey.id}, {surface.id}) requires evidence.clean_room_verified=true",
                 limit=_MAX_DETAIL_LEN,
             )
 
@@ -2384,13 +2388,17 @@ def _parse_report_cells_for_gate(
                 integrity_errors.append(
                     f"Tier-1 probe cell ({journey.id}, {surface.id}) missing version evidence for {expected_version}"
                 )
+        probe_kind_for_gate = journey.probe_for_surface(surface.id)
+        requires_clean_room = probe_kind_for_gate == "sandbox-journey" or (
+            probe_kind_for_gate == "dtu-cli" and journey.id != "J2"
+        )
         if (
-            status == "PASS"
-            and journey.probe_for_surface(surface.id) == "sandbox-journey"
+            status in {"PASS", "INTENTIONAL_IDIOM"}
+            and requires_clean_room
             and ev_clean.get("clean_room_verified") is not True
         ):
             integrity_errors.append(
-                f"sandbox-journey PASS for ({journey.id}, {surface.id}) requires evidence.clean_room_verified=true"
+                f"{probe_kind_for_gate} {status} for ({journey.id}, {surface.id}) requires evidence.clean_room_verified=true"
             )
 
         # Always construct via make_cell(journey, surface, ...) so relabelled surface_tier / release_gate are ignored.
