@@ -358,6 +358,17 @@ class J3ProducerTests(unittest.TestCase):
                 self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
                 self.assertIn("2 terminal events", cell["detail"])
 
+        # Appending a second truncated check's `started` event must never reuse the earlier `finished`.
+        second_started = json.dumps({"kind": "started", "data": {"target": "https://other.example.test"}}) + "\n"
+        cell = _cell(self._convert(done + second_started))
+        self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
+        self.assertIn("2 started events", cell["detail"])
+
+        # A `started` event appearing after a terminal event is also incoherent.
+        cell = _cell(self._convert(terminal(done) + second_started))
+        self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
+        self.assertIn("after its terminal event", cell["detail"])
+
     def test_only_evidence_files_in_the_check_directory_count(self) -> None:
         outside = tempfile.TemporaryDirectory()
         self.addCleanup(outside.cleanup)
@@ -428,6 +439,16 @@ class J3ProducerTests(unittest.TestCase):
         )
         self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
         self.assertIn("exited 1", cell["detail"])
+
+        # Live runs must reject a mismatched observed target instead of overwriting it.
+        exit_code = 0
+        cell = _cell(
+            produce_j3_reality_check_receipt(
+                self.spec, "web", expected_version=VERSION, target="https://different.example.test", runner=runner
+            )
+        )
+        self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
+        self.assertIn("does not match", cell["detail"])
 
     def test_live_run_failures_are_unavailable_and_native_surfaces_refuse_urls(self) -> None:
         def missing(argv, timeout_s):

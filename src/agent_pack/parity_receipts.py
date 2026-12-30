@@ -531,12 +531,12 @@ def _j3_from_check(
 def _check_from_events(log: str) -> dict[str, Any]:
     """Reduce `check-software` JSONL to its outcome.
 
-    Exactly one terminal event is accepted: none means the check was killed, several contradict each other.
+    Requires one coherent started->terminal sequence: missing terminal means truncated/killed, multiple started
+    or terminal events (or started after terminal) indicate concatenated/ambiguous runs and never pass.
     """
-    target: Any = None
-    directory: Any = None
-    terminals: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    for line in log.splitlines():
+    started_events: list[tuple[int, dict[str, Any]]] = []
+    terminals: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    for idx, line in enumerate(log.splitlines()):
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
@@ -545,14 +545,20 @@ def _check_from_events(log: str) -> dict[str, Any]:
             continue
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
         if event.get("kind") == "started":
-            target, directory = data.get("target"), data.get("directory")
+            started_events.append((idx, data))
         elif event.get("kind") in ("finished", "failed"):
-            terminals.append((event, data))
+            terminals.append((idx, event, data))
+    if len(started_events) > 1:
+        return {"error": f"Reality Check log has {len(started_events)} started events; expected one coherent check"}
+    target = started_events[0][1].get("target") if started_events else None
+    directory = started_events[0][1].get("directory") if started_events else None
     if not terminals:
         return {"error": "Reality Check log has no finished or failed event (truncated or killed)", "target": target}
     if len(terminals) > 1:
         return {"error": f"Reality Check log has {len(terminals)} terminal events; a check ends once", "target": target}
-    event, data = terminals[0]
+    term_idx, event, data = terminals[0]
+    if started_events and started_events[0][0] > term_idx:
+        return {"error": "Reality Check log has a started event after its terminal event", "target": target}
     if event["kind"] == "failed":
         error = f"Reality Check failed ({data.get('code')}): {data.get('message')}"
         return {"error": error, "time": event.get("time"), "target": target}
@@ -621,7 +627,14 @@ def produce_j3_reality_check_receipt(
                 check = {"error": f"Reality Check could not execute ({type(exc).__name__})", "target": target}
             else:
                 check = _check_from_events(stdout)
-                check["target"] = target
+                observed_target = check.get("target")
+                if observed_target is None:
+                    check["target"] = target
+                elif not isinstance(observed_target, str) or observed_target.strip() != target.strip():
+                    check.setdefault(
+                        "error",
+                        "Reality Check observed target does not match the requested target",
+                    )
                 if isinstance(check.get("directory"), str):
                     check_dir = Path(check["directory"])
                 if check.get("error") and "no finished or failed" in check["error"]:
