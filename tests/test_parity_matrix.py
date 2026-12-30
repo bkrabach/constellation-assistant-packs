@@ -1960,6 +1960,8 @@ class ParityCliAndHygieneTests(unittest.TestCase):
         scan_paths = [
             PARITY_SPEC_PATH,
             REPO_ROOT / "src" / "agent_pack" / "parity.py",
+            REPO_ROOT / "src" / "agent_pack" / "parity_receipts.py",
+            REPO_ROOT / "tests" / "test_parity_receipts.py",
             Path(__file__).resolve(),
         ]
         for path in scan_paths:
