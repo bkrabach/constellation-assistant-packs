@@ -1022,13 +1022,16 @@ def _receipt_options(command):
 
 def _emit_receipt(receipt: dict, output: Path | None, receipts_dir: Path | None) -> None:
     """Write and print a receipt; exit 0 PASS, 1 FAIL/DRIFT, 2 UNAVAILABLE."""
-    from .parity_receipts import receipt_filename, write_receipt
+    from .parity_receipts import write_receipt
 
-    for dest in (output, receipts_dir / receipt_filename(receipt) if receipts_dir else None):
+    cell = receipt["results"][0]
+    # One file per cell, so a rerun replaces the previous result.
+    per_cell = receipts_dir / f"{cell['journey_id'].lower()}-{cell['surface_id']}.json" if receipts_dir else None
+    for dest in (output, per_cell):
         if dest is not None:
             write_receipt(receipt, dest)
     click.echo(json.dumps(receipt, indent=2))
-    status = receipt["results"][0]["status"]
+    status = cell["status"]
     if status != "PASS":
         raise click.exceptions.Exit(2 if status == "UNAVAILABLE" else 1)
 
@@ -1061,12 +1064,14 @@ def parity_produce_j1(
     sandbox_bin: str,
     timeout_s: float,
 ) -> None:
-    """Produce a J1 clean-room sandbox receipt (guest is always destroyed)."""
+    """Produce a J1 clean-room sandbox receipt (guest cleanup attempted; unconfirmed cleanup prevents PASS)."""
     from .parity import load_parity_spec
     from .parity_receipts import produce_j1_sandbox_receipt
 
-    # Turn SIGTERM into an exception so guest cleanup still runs.
-    signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
+    # Turn SIGTERM/SIGHUP into an exception so guest cleanup is still attempted.
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda signum, _frame: sys.exit(128 + signum))
     try:
         receipt = produce_j1_sandbox_receipt(
             load_parity_spec(spec_path),
@@ -1090,12 +1095,7 @@ def parity_produce_j1(
 @click.option(
     "--from-jsonl",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Convert completed check-software JSONL without re-running the model.",
-)
-@click.option(
-    "--from-report",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Convert a check's report.md (needs its sibling check.json).",
+    help="Convert a finished check's events.jsonl (in its check directory) without re-running the model.",
 )
 @click.option("--print-request", is_flag=True, help="Only print the check-software request to use.")
 @click.option("--checks-directory", type=click.Path(file_okay=False, path_type=Path), help="reality-check storage.")
@@ -1109,7 +1109,6 @@ def parity_produce_j3(
     receipts_dir: Path | None,
     target: str | None,
     from_jsonl: Path | None,
-    from_report: Path | None,
     print_request: bool,
     checks_directory: Path | None,
     reality_check_bin: str,
@@ -1122,7 +1121,7 @@ def parity_produce_j3(
     try:
         spec = load_parity_spec(spec_path)
         if print_request:
-            click.echo(build_j3_request(spec, surface_id, expected_version=expected_version))
+            click.echo(build_j3_request(spec, surface_id))
             return
         receipt = produce_j3_reality_check_receipt(
             spec,
@@ -1130,7 +1129,6 @@ def parity_produce_j3(
             expected_version=expected_version,
             target=target,
             from_jsonl=from_jsonl,
-            from_report=from_report,
             checks_directory=checks_directory,
             reality_check_bin=reality_check_bin,
             timeout_s=timeout_s,

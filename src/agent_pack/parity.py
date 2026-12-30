@@ -61,7 +61,7 @@ ALLOWED_EVIDENCE_KEYS = frozenset(
         "duration_ms",
         "exit_code",
         "artifact_count",
-        "target_url",
+        "model_assessed",
         "viewport",
         "os",
         "arch",

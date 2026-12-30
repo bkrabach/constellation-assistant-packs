@@ -48,8 +48,7 @@ SANDBOX_OWNER = "agent-pack-parity"
 _MAX_RECEIPT_BYTES = 1024 * 1024
 _MAX_RECEIPT_FILES = 200
 _MAX_CHECK_LOG_BYTES = 50 * 1024 * 1024
-_MAX_J1_TIMEOUT_S = 3600.0
-_MAX_J3_TIMEOUT_S = 3600.0
+_MAX_PRODUCER_TIMEOUT_S = 3600.0
 
 # One line, binding the verdict to a journey, surface, and the version the check actually observed.
 _VERDICT_RE = re.compile(
@@ -57,7 +56,7 @@ _VERDICT_RE = re.compile(
     r"[ \t]+result=(pass|fail|not-checked)[ \t]+version=([A-Za-z0-9._+-]+)[`*. \t]*$",
     re.MULTILINE,
 )
-_EVIDENCE_REF_RE = re.compile(r"evidence/[A-Za-z0-9._-]+")
+_EVIDENCE_REF_RE = re.compile(r"evidence/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]*\.[A-Za-z0-9]+")
 
 
 def _read_regular_file(path: Path, max_bytes: int) -> bytes:
@@ -132,12 +131,6 @@ def write_receipt(receipt: dict[str, Any], dest: Path) -> Path:
     return dest
 
 
-def receipt_filename(receipt: dict[str, Any]) -> str:
-    """One file per cell, so a rerun replaces the previous result."""
-    cell = receipt["results"][0]
-    return f"{cell['journey_id'].lower()}-{cell['surface_id']}.json"
-
-
 def _version_verdict(observed: str | None, expected: str, what: str) -> tuple[str, str]:
     if not observed:
         return "UNAVAILABLE", f"{what} passed but reported no observed version (expected {expected})"
@@ -150,20 +143,24 @@ def _version_verdict(observed: str | None, expected: str, what: str) -> tuple[st
 
 
 def _sandbox_json(
-    exec_fn: CommandRunner, argv: list[str], timeout_s: float
-) -> tuple[Any, str | None]:
-    """Run a sandbox-computer command; return (parsed stdout JSON, sanitized error)."""
+    exec_fn: CommandRunner, argv: list[str], timeout_s: float, *, ok_codes: tuple[int, ...] = (0,)
+) -> tuple[Any, str | None, int | None]:
+    """Run a sandbox-computer command; return (parsed stdout JSON, sanitized error, exit status).
+
+    An exit status outside `ok_codes` is an error even when stdout parses.
+    """
     try:
         rc, stdout, stderr = exec_fn(argv, timeout_s)
     except subprocess.TimeoutExpired:
-        return None, f"timed out after {timeout_s:g}s"
+        return None, f"timed out after {timeout_s:g}s", None
     except (OSError, UnicodeDecodeError) as exc:
-        return None, f"could not execute ({type(exc).__name__})"
-    try:
-        # `exec` exits 1 with a normal JSON result when the guest command fails.
-        return json.loads(stdout), None
-    except (ValueError, RecursionError):
-        return None, _extract_sanitized_error(stdout, stderr, default=f"exit code {rc}")
+        return None, f"could not execute ({type(exc).__name__})", None
+    if rc in ok_codes:
+        try:
+            return json.loads(stdout), None, rc
+        except (ValueError, RecursionError):
+            pass
+    return None, _extract_sanitized_error(stdout, stderr, default=f"exit code {rc}"), rc
 
 
 def _eligible_baselines(baselines: Any, surface: ParitySurface, engine: str, wanted: str | None) -> list[dict[str, Any]]:
@@ -191,7 +188,7 @@ def _destroy_guest(exec_fn: CommandRunner, sandbox_bin: str, operation_id: str, 
     """Destroy the guest owned by `operation_id`; return a warning if disposal cannot be confirmed."""
     if not instance_id:
         # Acquire may have timed out or failed after creating the clone.
-        listed, err = _sandbox_json(exec_fn, [sandbox_bin, "instances"], 60.0)
+        listed, err, _ = _sandbox_json(exec_fn, [sandbox_bin, "instances"], 60.0)
         if err or not isinstance(listed, list):
             return f"could not list instances to clean up operation {operation_id}"
         instance_id = next(
@@ -199,12 +196,12 @@ def _destroy_guest(exec_fn: CommandRunner, sandbox_bin: str, operation_id: str, 
         )
         if not instance_id:
             return None
-    value, err = _sandbox_json(
+    value, err, _ = _sandbox_json(
         exec_fn,
         [sandbox_bin, "destroy", "--instance-id", str(instance_id), "--owner", SANDBOX_OWNER, "--force"],
         120.0,
     )
-    if err or not isinstance(value, dict) or value.get("state") != "destroyed":
+    if err or not isinstance(value, dict) or (value.get("id"), value.get("state")) != (instance_id, "destroyed"):
         return f"run: sandbox-computer destroy --instance-id {instance_id} --owner {SANDBOX_OWNER}"
     return None
 
@@ -236,7 +233,7 @@ def _run_clean_room(
     def cell(status: str, detail: str, **extra: Any) -> ParityCellResult:
         return make_cell(journey, surface, status, detail, {**evidence, **extra}, source="external")
 
-    listed, err = _sandbox_json(exec_fn, [sandbox_bin, "baselines"], 60.0)
+    listed, err, _ = _sandbox_json(exec_fn, [sandbox_bin, "baselines"], 60.0)
     if err:
         return cell("UNAVAILABLE", f"sandbox-computer baselines failed: {err}")
     eligible = _eligible_baselines(listed, surface, engine, baseline)
@@ -254,7 +251,7 @@ def _run_clean_room(
     instance_id: str | None = None
     warning: str | None = None
     try:
-        value, err = _sandbox_json(
+        value, err, _ = _sandbox_json(
             exec_fn,
             [
                 sandbox_bin, "acquire",
@@ -267,11 +264,20 @@ def _run_clean_room(
             ],
             300.0,
         )
-        if err or not isinstance(value, dict) or not value.get("id"):
-            result = cell("UNAVAILABLE", f"Could not acquire clean-room guest: {err or 'no instance returned'}")
-        else:
+        value = value if isinstance(value, dict) else {}
+        # Only an instance proven to be ours is targeted directly; otherwise cleanup looks it up by operation id.
+        if value.get("operation_id") == operation_id and value.get("owner") == SANDBOX_OWNER and value.get("id"):
             instance_id = str(value["id"])
-            run, err = _sandbox_json(
+        if (
+            instance_id is None
+            or value.get("baseline_id") != chosen.get("id")
+            or value.get("baseline_revision") != chosen.get("revision")
+            or value.get("state") != "running"
+        ):
+            why = err or "returned instance does not match the requested operation, owner, baseline, revision, and running state"
+            result = cell("UNAVAILABLE", f"Could not acquire clean-room guest: {why}")
+        else:
+            run, err, rc = _sandbox_json(
                 exec_fn,
                 [
                     sandbox_bin, "exec",
@@ -281,10 +287,16 @@ def _run_clean_room(
                     "--", *verify_argv,
                 ],
                 timeout_s + 30.0,
+                ok_codes=(0, 1),  # `exec` exits 1 when the guest command fails
             )
-            code = run.get("exit_code") if isinstance(run, dict) else None
+            run = run if isinstance(run, dict) else {}
+            code = run.get("exit_code")
             if err or not isinstance(code, int) or run.get("timed_out"):
                 result = cell("UNAVAILABLE", f"Guest verification did not complete: {err or 'no exit status'}")
+            elif run.get("instance_id") != instance_id:
+                result = cell("UNAVAILABLE", "Guest verification result is not from the acquired instance")
+            elif rc != (1 if code else 0):
+                result = cell("UNAVAILABLE", f"Guest verification exit status is inconsistent (command {rc}, guest {code})")
             elif code != 0:
                 msg = _extract_sanitized_error(run.get("stdout") or "", run.get("stderr") or "", default="no output")
                 result = cell("FAIL", f"Guest verification exited {code}: {msg}", exit_code=code)
@@ -362,6 +374,8 @@ def produce_j1_sandbox_receipt(
 ) -> dict[str, Any]:
     """Run (or ingest) a J1 clean-room verification and return a receipt.
 
+    Guest cleanup is attempted on every exit path; unconfirmed destruction prevents PASS.
+
     `verify_argv` runs inside the guest, never on the host. It must exit 0 on success and print the
     installed version (for example the output of `amplifier-unified --version`) as its last version line.
     """
@@ -369,8 +383,8 @@ def produce_j1_sandbox_receipt(
     expected = _require_version(expected_version)
     if network not in {"none", "internet-only"}:
         raise ValueError("network must be 'none' or 'internet-only'")
-    if not 0 < timeout_s <= _MAX_J1_TIMEOUT_S:
-        raise ValueError(f"timeout_s must be in (0, {_MAX_J1_TIMEOUT_S:g}]")
+    if not 0 < timeout_s <= _MAX_PRODUCER_TIMEOUT_S:
+        raise ValueError(f"timeout_s must be in (0, {_MAX_PRODUCER_TIMEOUT_S:g}]")
     if windows_export is not None:
         # Keep the export's own timestamp so re-ingesting an old export cannot refresh it.
         cell, observed_at = _ingest_windows_export((journey, surface), windows_export, expected_version=expected)
@@ -401,20 +415,22 @@ def produce_j1_sandbox_receipt(
 # --- J3: Reality Check ------------------------------------------------------
 
 
-def build_j3_request(spec: ParitySpec, surface_id: str, *, expected_version: str) -> str:
-    """Build the `reality-check check-software --request` text whose report this module can convert."""
+def build_j3_request(spec: ParitySpec, surface_id: str) -> str:
+    """Build the `reality-check check-software --request` text whose report this module can convert.
+
+    It never states the expected version, so the observed version cannot be an echo of the request.
+    """
     journey, surface = _cell_for(spec, "J3", surface_id, "reality-check")
-    expected = _require_version(expected_version)
     invariants = "\n".join(f"- {item}" for item in journey.shared_invariants)
     idioms = "\n".join(f"- {item}" for item in journey.allowed_os_idioms) or "- none"
     return (
-        f"Check the '{journey.title}' journey on {surface.name} only. Expected release version: {expected}.\n"
+        f"Check the '{journey.title}' journey on {surface.name} only.\n"
         f"Every one of these must hold:\n{invariants}\n"
         f"These platform differences are intentional and are not failures:\n{idioms}\n"
         "First observe the version the running software reports. If you cannot reach or use this exact platform, "
         "or cannot exercise an item, the result is not-checked.\n"
         "End the report with exactly one line in this form (result is pass only when every item passed with "
-        "recorded evidence; version is the one you observed, or unknown):\n"
+        "recorded evidence, each file cited as evidence/<name>; version is the one you observed, or unknown):\n"
         f"PARITY-VERDICT: journey={journey.id} surface={surface.id} "
         "result=<pass|fail|not-checked> version=<observed>"
     )
@@ -443,11 +459,34 @@ def _verdict_from_report(
     return status, detail, observed
 
 
+def _target_refusal(surface: ParitySurface, target: Any) -> str | None:
+    """Why `target` cannot stand for `surface`, for live runs and imported checks alike."""
+    if not isinstance(target, str) or not target.strip():
+        return "Check names no target, so the surface it exercised is unknown"
+    if surface.os == "web":
+        try:
+            _validate_http_url(target)
+        except ValueError as exc:
+            return str(exc)
+    elif "://" in target:
+        return f"A URL only exercises the web client, not the native {surface.id} surface"
+    return None
+
+
+def _count_evidence_files(refs: set[str], check_dir: Path | None) -> int:
+    """How many cited paths are regular files inside `check_dir`, with no symlink or `..` in the way."""
+    if check_dir is None or not check_dir.is_dir():
+        return 0
+    root = check_dir.resolve()
+    return sum(1 for ref in refs if (root / ref).is_file() and (root / ref).resolve() == root / ref)
+
+
 def _j3_from_check(
     spec_cell: tuple[ParityJourney, ParitySurface],
     check: dict[str, Any],
     *,
     expected_version: str,
+    check_dir: Path | None,
     tool_version: str | None = None,
     exit_code: int | None = None,
     fallback_time: datetime,
@@ -457,32 +496,46 @@ def _j3_from_check(
     observed_at = _parse_iso_utc(check.get("time"))
     report = check.get("report") if isinstance(check.get("report"), str) else ""
     observed: str | None = None
-    if check.get("error"):
-        status, detail = "UNAVAILABLE", str(check["error"])
+    refs = set(_EVIDENCE_REF_RE.findall(report))
+    verified = _count_evidence_files(refs, check_dir)
+    refusal = check.get("error") or _target_refusal(surface, check.get("target"))
+    if refusal:
+        status, detail = "UNAVAILABLE", str(refusal)
     else:
         status, detail, observed = _verdict_from_report(
             spec_cell, report, check_status=str(check.get("status")), expected_version=expected_version
         )
         if status == "PASS" and observed_at is None:
             status, detail = "UNAVAILABLE", "Check has no completion timestamp, so freshness cannot be established"
+        elif status == "PASS" and exit_code not in (None, 0):
+            status, detail = "UNAVAILABLE", f"Report claims pass but reality-check exited {exit_code}"
+        elif status == "PASS" and verified != len(refs):
+            status, detail = "UNAVAILABLE", (
+                f"Only {verified} of {len(refs)} cited evidence files exist in the check directory "
+                "(convert the events.jsonl inside it)"
+            )
     elapsed = check.get("elapsed_seconds")
-    target = check.get("target")
     evidence = {
         "runner": "reality-check",
         "tool_version": tool_version,
         "version": observed,
-        "target_url": target if isinstance(target, str) else None,
+        "model_assessed": True,
         "exit_code": exit_code,
         "duration_ms": int(elapsed * 1000) if isinstance(elapsed, (int, float)) else None,
-        "artifact_count": len(set(_EVIDENCE_REF_RE.findall(report))),
+        "artifact_count": verified,
     }
     evidence = {k: v for k, v in evidence.items() if v is not None}
     return make_cell(journey, surface, status, detail, evidence, source="external"), observed_at or fallback_time
 
 
 def _check_from_events(log: str) -> dict[str, Any]:
-    """Reduce `check-software` JSONL to its outcome; a log without a terminal event was killed."""
+    """Reduce `check-software` JSONL to its outcome.
+
+    Exactly one terminal event is accepted: none means the check was killed, several contradict each other.
+    """
     target: Any = None
+    directory: Any = None
+    terminals: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for line in log.splitlines():
         try:
             event = json.loads(line)
@@ -492,16 +545,18 @@ def _check_from_events(log: str) -> dict[str, Any]:
             continue
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
         if event.get("kind") == "started":
-            target = data.get("target")
-        elif event.get("kind") == "failed":
-            return {
-                "error": f"Reality Check failed ({data.get('code')}): {data.get('message')}",
-                "time": event.get("time"),
-                "target": target,
-            }
-        elif event.get("kind") == "finished":
-            return {**data, "time": event.get("time"), "target": target}
-    return {"error": "Reality Check log has no finished or failed event (truncated or killed)", "target": target}
+            target, directory = data.get("target"), data.get("directory")
+        elif event.get("kind") in ("finished", "failed"):
+            terminals.append((event, data))
+    if not terminals:
+        return {"error": "Reality Check log has no finished or failed event (truncated or killed)", "target": target}
+    if len(terminals) > 1:
+        return {"error": f"Reality Check log has {len(terminals)} terminal events; a check ends once", "target": target}
+    event, data = terminals[0]
+    if event["kind"] == "failed":
+        error = f"Reality Check failed ({data.get('code')}): {data.get('message')}"
+        return {"error": error, "time": event.get("time"), "target": target}
+    return {"directory": directory, **data, "time": event.get("time"), "target": target}
 
 
 def produce_j3_reality_check_receipt(
@@ -511,7 +566,6 @@ def produce_j3_reality_check_receipt(
     expected_version: str,
     target: str | None = None,
     from_jsonl: Path | None = None,
-    from_report: Path | None = None,
     checks_directory: Path | None = None,
     reality_check_bin: str = "reality-check",
     timeout_s: float = 1800.0,
@@ -520,44 +574,29 @@ def produce_j3_reality_check_receipt(
 ) -> dict[str, Any]:
     """Run `reality-check check-software` for J3, or convert a completed one, into a receipt.
 
-    Conversion keeps the check's own completion time, so an old check never becomes fresh again.
+    Conversion keeps the check's own completion time, so an old check never becomes fresh again. PASS needs
+    every cited evidence file on disk: beside an imported `events.jsonl`, or in the live check's directory.
     """
     journey, surface = _cell_for(spec, "J3", surface_id, "reality-check")
     expected = _require_version(expected_version)
-    if sum(x is not None for x in (target, from_jsonl, from_report)) != 1:
-        raise ValueError("Supply exactly one of target, from_jsonl, or from_report")
-    if not 0 < timeout_s <= _MAX_J3_TIMEOUT_S:
-        raise ValueError(f"timeout_s must be in (0, {_MAX_J3_TIMEOUT_S:g}]")
+    if (target is None) == (from_jsonl is None):
+        raise ValueError("Supply exactly one of target or from_jsonl")
+    if not 0 < timeout_s <= _MAX_PRODUCER_TIMEOUT_S:
+        raise ValueError(f"timeout_s must be in (0, {_MAX_PRODUCER_TIMEOUT_S:g}]")
     current = now or datetime.now(timezone.utc)
     tool_version: str | None = None
     exit_code: int | None = None
+    check_dir: Path | None = None
 
     if from_jsonl is not None:
         log = _read_regular_file(from_jsonl, _MAX_CHECK_LOG_BYTES).decode("utf-8", errors="replace")
         check = _check_from_events(log)
-    elif from_report is not None:
-        report = _read_regular_file(from_report, _MAX_RECEIPT_BYTES).decode("utf-8", errors="replace")
-        try:
-            record = _json_object(
-                _read_regular_file(from_report.parent / "check.json", _MAX_RECEIPT_BYTES), "check.json"
-            )
-        except ValueError:
-            record = {}
-        check = {
-            "report": report,
-            "status": record.get("status"),
-            "time": record.get("ended_at"),
-            "target": record.get("target"),
-        }
+        check_dir = from_jsonl.parent
     else:
         assert target is not None
-        refusal: str | None = None
         if target.strip().startswith("-"):
             raise ValueError("target must not start with '-'")
-        if surface.os == "web":
-            target = _validate_http_url(target)
-        elif "://" in target:
-            refusal = f"A URL only exercises the web client, not the native {surface.id} surface"
+        refusal = _target_refusal(surface, target)
         if refusal is None:
             status, detail, tool_version = _probe_reality_check_manifest(reality_check_bin, 30.0, runner)
             refusal = detail if status else None
@@ -566,7 +605,7 @@ def produce_j3_reality_check_receipt(
         else:
             argv = [
                 reality_check_bin, "check-software",
-                "--request", build_j3_request(spec, surface_id, expected_version=expected),
+                "--request", build_j3_request(spec, surface_id),
                 "--target", target,
                 "--ask-first", "never",
                 "--timeout-seconds", str(max(1, int(timeout_s))),
@@ -583,6 +622,8 @@ def produce_j3_reality_check_receipt(
             else:
                 check = _check_from_events(stdout)
                 check["target"] = target
+                if isinstance(check.get("directory"), str):
+                    check_dir = Path(check["directory"])
                 if check.get("error") and "no finished or failed" in check["error"]:
                     check["error"] = "Reality Check ended without a result: " + _extract_sanitized_error(
                         "", stderr, default=f"exit code {exit_code}"
@@ -594,6 +635,7 @@ def produce_j3_reality_check_receipt(
         (journey, surface),
         check,
         expected_version=expected,
+        check_dir=check_dir,
         tool_version=tool_version,
         exit_code=exit_code,
         fallback_time=current,
@@ -614,12 +656,14 @@ def load_receipts_dir(
 ) -> tuple[list[ParityCellResult], list[str]]:
     """Load fresh, matching `*.json` receipts; return (cells, warnings about every file skipped).
 
-    For one cell, the newest receipt with a verdict wins; `UNAVAILABLE` never hides an older verdict.
+    For one cell, the newest valid receipt wins, whatever its status.
     """
     max_age = _validate_max_age_hours(max_age_hours)
     root = receipts_dir.expanduser()
-    if ".." in root.parts or root.is_symlink():
-        raise ValueError("receipts_dir must not be a symlink or contain '..'")
+    # Root-owned parent links (such as macOS /var) are the operating system's own; any other link is refused.
+    linked = root.is_symlink() or any(p.is_symlink() and p.lstat().st_uid != 0 for p in root.absolute().parents)
+    if ".." in root.parts or linked:
+        raise ValueError("receipts_dir must not contain '..' or pass through a symlink")
     if not root.exists():
         return [], ["Receipts directory does not exist yet"]
     if not root.is_dir():
@@ -630,7 +674,7 @@ def load_receipts_dir(
 
     want = _normalize_version(expected_version)
     warnings: list[str] = []
-    found: dict[tuple[str, str], tuple[tuple[bool, datetime], ParityCellResult]] = {}
+    found: dict[tuple[str, str], tuple[datetime, ParityCellResult]] = {}
     for path in paths:
         try:
             payload = _json_object(_read_regular_file(path, _MAX_RECEIPT_BYTES), "receipt")
@@ -640,8 +684,8 @@ def load_receipts_dir(
             if not fresh:
                 raise ValueError(reason or "stale receipt")
             got = _normalize_version(payload.get("expected_version"))
-            if want and got and got != want:
-                raise ValueError(f"expected_version {got} != run {want}")
+            if want and got != want:
+                raise ValueError(f"expected_version {got or 'missing'} != run {want}")
             # No version injection: a receipt's PASS must carry the version it actually observed.
             cells = _parse_external_payload(payload, path.name, spec, inject_version=False)
         except ValueError as exc:
@@ -651,7 +695,6 @@ def load_receipts_dir(
         assert generated_at is not None
         for cell in cells:
             key = (cell.journey_id, cell.surface_id)
-            rank = (cell.status != "UNAVAILABLE", generated_at)
-            if key not in found or rank >= found[key][0]:
-                found[key] = (rank, cell)
+            if key not in found or generated_at >= found[key][0]:
+                found[key] = (generated_at, cell)
     return [cell for _, cell in found.values()], warnings

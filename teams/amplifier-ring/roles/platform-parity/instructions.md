@@ -23,8 +23,8 @@ workers whenever a target regresses.
   alone.
 - **Produce J1/J3 receipts, then merge them.** Use
   `agent-pack parity produce-j1` (clean-room sandbox guest) and
-  `agent-pack parity produce-j3` (`reality-check`, or `--from-jsonl` for a
-  finished check) with `--receipts-dir <dir>`, then
+  `agent-pack parity produce-j3` (`reality-check`, or `--from-jsonl` with a
+  finished check's `events.jsonl`) with `--receipts-dir <dir>`, then
   `agent-pack parity run ... --receipts-dir <dir>`. An `UNAVAILABLE` receipt
   states what is missing; fix that rather than hand-writing a verdict.
 - **Classify findings precisely.** Report every cell as `PASS`, `FAIL`, `DRIFT`,
