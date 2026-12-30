@@ -83,11 +83,25 @@ import json, os, subprocess, sys, time
 from pathlib import Path
 # An Amplifier attachment has no --home; its fake keeps state next to itself.
 home = Path(sys.argv[sys.argv.index("--home") + 1]) if "--home" in sys.argv else Path(__file__).with_name("runtime")
+seen_calls = set()
 (home / "argv.json").write_text(json.dumps(sys.argv[1:]))
 behavior = json.loads((home / "behavior.json").read_text())
 (home / "pid").write_text(str(os.getpid()))
 def send(message):
     print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+def update(**fields):
+    send({"method": "session/update", "params": {"sessionId": "s1", "update": fields}})
+def say(text, **ids):
+    update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": text}, **ids)
+def stream(steps):
+    # Like the Amplifier host: text without messageId, then [toolCallId, status] updates.
+    for step in steps:
+        if isinstance(step, str):
+            say(step)
+            continue
+        kind = "tool_call_update" if step[0] in seen_calls else "tool_call"
+        seen_calls.add(step[0])
+        update(sessionUpdate=kind, toolCallId=step[0], title="delegate", status=step[1])
 mode, cwd = "ask", None
 for line in sys.stdin:
     message = json.loads(line)
@@ -107,7 +121,8 @@ for line in sys.stdin:
         (home / "cancelled").touch()
         if behavior.get("ignore_cancel"):
             continue
-        message, result = {"id": prompt_id}, {"stopReason": "cancelled"}
+        stream(behavior.get("cancel_stream", []))
+        message, result = {"id": prompt_id}, {"stopReason": behavior.get("cancel_reason", "cancelled")}
     elif method == "session/set_mode":
         mode = params["modeId"]
     elif method == "session/prompt":
@@ -118,6 +133,7 @@ for line in sys.stdin:
         if behavior.get("shell"):
             subprocess.run(behavior["shell"], shell=True, cwd=cwd, check=True, capture_output=True)
         if behavior.get("hang"):
+            stream(behavior.get("stream", []))
             prompt_id = message["id"]
             continue
         if behavior.get("sleep"):
@@ -126,20 +142,8 @@ for line in sys.stdin:
         if behavior.get("crash"):
             sys.stderr.write("provider exploded")
             sys.exit(7)
-        def update(**fields):
-            send({"method": "session/update", "params": {"sessionId": "s1", "update": fields}})
-        def say(text, **ids):
-            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": text}, **ids)
         if "stream" in behavior:
-            # Like the Amplifier host: text without messageId, then [toolCallId, status] updates.
-            seen_calls = set()
-            for step in behavior["stream"]:
-                if isinstance(step, str):
-                    say(step)
-                    continue
-                kind = "tool_call_update" if step[0] in seen_calls else "tool_call"
-                seen_calls.add(step[0])
-                update(sessionUpdate=kind, toolCallId=step[0], title="delegate", status=step[1])
+            stream(behavior["stream"])
         else:
             say(behavior.get("reply", "Done. Tests pass.").replace("$KEY", os.environ.get("AGENT_MODEL_API_KEY", "")),
                 messageId="m1")
@@ -667,6 +671,30 @@ class WorkerTests(unittest.TestCase):
         self.assert_left_live(record)
         self.assertIn("1 tool call(s) unfinished", record["reason"])
 
+    def test_timed_out_or_cancelled_turn_with_an_unfinished_tool_keeps_the_checkout(self) -> None:
+        running = [["call-1", "in_progress"]]
+        for name, behavior in (
+            ("cancel leaves the tool running", {"hang": True}),
+            ("end_turn races the timeout", {"hang": True, "cancel_reason": "end_turn"}),
+            ("turn reports cancelled", {"stop_reason": "cancelled"}),
+        ):
+            with self.subTest(name):
+                self.queue({})
+                self.behave(no_modes=True, shell="echo partial > partial.txt", stream=running, **behavior)
+                with mock.patch.object(worker, "preserve_work") as preserve:
+                    record = self.amplifier_once(turn_timeout_s=2)
+                preserve.assert_not_called()
+                self.assert_left_live(record)
+                self.assertIn("1 tool call(s) unfinished", record["reason"])
+
+    def test_cancel_that_finishes_every_tool_releases_the_item(self) -> None:
+        self.queue({})
+        self.behave(no_modes=True, hang=True, stream=[["call-1", "in_progress"]],
+                    cancel_stream=[["call-1", "failed"]])
+        record = self.amplifier_once(turn_timeout_s=2)
+        self.assertEqual((record["outcome"], record["item_state"]), ("failed", "open"))
+        self.assert_clean()
+
     def test_finished_tool_calls_do_not_hold_the_item(self) -> None:
         self.queue({})
         self.behave(no_modes=True, shell="echo fix > fix.txt", stream=[
@@ -683,6 +711,10 @@ class WorkerTests(unittest.TestCase):
         for name, stream in (
             ("after a tool call", [narration, *done, "BLOCKED: missing credentials"]),
             ("split by a late tool update", [narration, *done, "BLOCKED: missing", done[1], " credentials"]),
+            ("marker split by a tool update", [narration, done[0], "BLOCK", done[1], "ED: missing credentials"]),
+            ("before the truncation boundary", [*done, "BLOCKED: missing credentials\n" + "x" * 25_000]),
+            ("later chunks truncate it", [*done, "BLOCKED: missing credentials\n", "x" * 25_000]),
+            ("past the truncation boundary", [*done, "x" * 25_000 + "\nBLOC", "KED: missing credentials"]),
         ):
             with self.subTest(name):
                 self.queue({})

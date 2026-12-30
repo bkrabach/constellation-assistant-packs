@@ -456,7 +456,7 @@ def run_acp_turn(
     cfg: WorkerConfig, route: Route, cwd: Path, prompt: str,
     progress: dict, custody: subprocess.Popen | None = None,
 ) -> dict:
-    """Run one prompt over ACP stdio; return the last message, all text and the stop reason.
+    """Run one prompt over ACP stdio; return the last message, any blocker and the stop reason.
 
     ``progress["prompted"]`` is set once the prompt is sent: failures before that
     are the environment's, not the item's.
@@ -464,8 +464,8 @@ def run_acp_turn(
     Closing an Amplifier attachment does not stop its session. An interrupted
     Amplifier turn is therefore cancelled and confirmed, or raises ``Unconfirmed``.
 
-    Amplifier also reports ``end_turn`` while delegated or background tools are
-    still running, so a tool call without a final status raises ``Unconfirmed``.
+    Amplifier also ends turns (``end_turn`` or ``cancelled``) while tools may
+    still be running, so a tool call without a final status raises ``Unconfirmed``.
     (``_amplifier/retire`` cannot answer this: the host reports ``busy`` for any
     recently used session.)
     """
@@ -481,6 +481,8 @@ def run_acp_turn(
     deadline = time.monotonic() + cfg.turn_timeout_s
     lines: queue.Queue[str] = queue.Queue()
     messages: dict[str, str] = {}
+    line_heads: dict[str, str] = {}  # per message: the start of its unfinished line
+    blocker: dict[str, str] = {}  # first BLOCKED:/NEEDS_HUMAN: text, kept across truncation
     tools: dict[str, str] = {}
     denied = segment = 0
     with tempfile.TemporaryFile("w+", errors="replace") as errors:
@@ -535,12 +537,19 @@ def run_acp_turn(
                 if message["method"] == "session/update":
                     update = message["params"]["update"]
                     if update.get("sessionUpdate") == "agent_message_chunk":
-                        # Amplifier sends no messageId: a tool call ends the current message.
+                        # Amplifier sends no messageId: a new tool call ends the current message.
                         message_id = update.get("messageId") or f"segment-{segment}"
                         chunk = update.get("content", {}).get("text", "")
                         messages[message_id] = (messages.get(message_id, "") + chunk)[-MAX_REPLY_CHARS:]
+                        # Look for a blocker as text arrives, before truncation can drop it.
+                        line = line_heads.get(message_id, "") + chunk
+                        if not blocker and (found := BLOCKED_RE.search(line)):
+                            blocker[message_id] = line[found.start() :][:MAX_REPLY_CHARS]
+                        elif message_id in blocker:
+                            blocker[message_id] = (blocker[message_id] + chunk)[:MAX_REPLY_CHARS]
+                        line_heads[message_id] = line[line.rfind("\n") + 1 :][:200]
                     elif update.get("sessionUpdate") in ("tool_call", "tool_call_update"):
-                        segment += 1
+                        segment += update["sessionUpdate"] == "tool_call"  # a status update splits nothing
                         call_id = update["toolCallId"]
                         tools[call_id] = update.get("status") or tools.get(call_id, "pending")
                 elif "id" in message:
@@ -554,13 +563,23 @@ def run_acp_turn(
                     else:
                         send({"id": message["id"], "error": {"code": -32601, "message": "not supported"}})
 
+        def require_quiet(session_id: str) -> None:
+            """A tool call without a final status may still be writing to the checkout."""
+            running = sum(status not in ("completed", "failed") for status in tools.values())
+            if running:
+                raise Unconfirmed(
+                    f"Amplifier session {session_id} may still be running "
+                    f"({running} tool call(s) unfinished when its turn ended)"
+                )
+
         def cancel(session_id: str) -> None:
-            """Stop the Amplifier turn; return only once the host reports that it ended."""
+            """Stop the Amplifier turn; return only once it ended with no tool unfinished."""
             try:
                 send({"method": "session/cancel", "params": {"sessionId": session_id}})
                 receive(4, "session/cancel", time.monotonic() + CANCEL_WAIT_S, interruptible=False)
             except (OSError, ValueError, KeyError, AttributeError, TypeError, WorkerError) as exc:
                 raise Unconfirmed(f"Amplifier session {session_id} may still be running ({exc})") from exc
+            require_quiet(session_id)
 
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
@@ -580,12 +599,8 @@ def run_acp_turn(
                 if amplifier:
                     cancel(session_id)  # raises Unconfirmed unless the turn is known to have ended
                 raise
-            running = sum(status not in ("completed", "failed") for status in tools.values())
-            if amplifier and running and result.get("stopReason") != "cancelled":
-                raise Unconfirmed(
-                    f"Amplifier session {session_id} may still be running "
-                    f"({running} tool call(s) unfinished when its turn ended)"
-                )
+            if amplifier:
+                require_quiet(session_id)
         except (OSError, KeyError, AttributeError, TypeError) as exc:
             raise WorkerError(f"ACP exchange failed: {type(exc).__name__}: {exc}") from exc
         finally:
@@ -598,7 +613,7 @@ def run_acp_turn(
     reply = next(reversed(messages.values()), "")
     return {
         "reply": redact(reply, key).strip(),
-        "text": redact("\n".join(messages.values()), key).strip(),
+        "blocker": redact(next(iter(blocker.values()), ""), key).strip(),
         "stop_reason": result.get("stopReason"),
         "denied": denied,
     }
@@ -906,10 +921,8 @@ def _work_item(
     reply, saved = turn["reply"], record.get("branch")
     record.update(stop_reason=turn["stop_reason"], permissions_denied=turn["denied"], summary=reply[:600])
     note = f"\nWork saved to local branch {saved}." if saved else ""
-    # Searched in all text: a background tool update can split the final message.
-    marker = BLOCKED_RE.search(turn["text"])
-    if marker:
-        return "blocked", turn["text"][marker.start() :].strip()[:800] + note
+    if turn["blocker"]:
+        return "blocked", turn["blocker"][:800] + note
     if route.backend == "amplifier" and turn["stop_reason"] == "cancelled":
         return "blocked", f"NEEDS_HUMAN: the Amplifier session was stopped.{note}"
     if turn["stop_reason"] != "end_turn" or not reply:
