@@ -169,6 +169,13 @@ class J1ProducerTests(unittest.TestCase):
             self._produce(fake)
         self.assertEqual(fake.verbs()[-1], "destroy")
 
+        # No receipt survives an interrupt, so an unconfirmed destroy must still be reported.
+        fake = Interrupted(state="running")
+        with self.assertLogs("agent_pack.parity_receipts", "WARNING") as logs:
+            with self.assertRaises(KeyboardInterrupt):
+                self._produce(fake)
+        self.assertIn("destroy --instance-id sb-1", logs.output[0])
+
     def test_version_must_be_observed_and_cleanup_confirmed(self) -> None:
         cell = _cell(self._produce(FakeSandbox(stdout="installed ok\n")))
         self.assertEqual((cell["status"], cell["evidence"]["clean_room_verified"]), ("UNAVAILABLE", False))

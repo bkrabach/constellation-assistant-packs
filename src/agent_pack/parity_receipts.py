@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -300,6 +301,9 @@ def _run_clean_room(
                 )
     finally:
         warning = _destroy_guest(exec_fn, sandbox_bin, operation_id, instance_id)
+        if warning:
+            # An interrupt leaves no receipt, so report a possible orphan guest here too (stderr).
+            logging.getLogger(__name__).warning("Guest cleanup unconfirmed; %s", warning)
     if warning:
         status = "FAIL" if result.status == "FAIL" else "UNAVAILABLE"
         return cell(status, f"Guest cleanup unconfirmed; {warning}. Verdict was {result.status}")
