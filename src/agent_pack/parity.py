@@ -5,12 +5,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import tomllib
 from typing import Any, Callable
+import urllib.error
+from urllib.parse import urlsplit
+import urllib.request
 
 VALID_TIERS = frozenset({"tier-1", "preview"})
 VALID_PROBE_KINDS = frozenset({"reach-diagnostics", "sandbox-journey", "reality-check", "dtu-cli"})
@@ -23,6 +28,8 @@ MAX_TIMEOUT_S = 300.0
 _MAX_DETAIL_LEN = 240
 _MAX_EVIDENCE_STR_LEN = 120
 _MAX_SANITIZE_INPUT_LEN = 4096
+_MAX_HTTP_BODY_BYTES = 65536
+_MAX_URL_LEN = 512
 
 ALLOWED_EVIDENCE_KEYS = frozenset(
     {
@@ -41,6 +48,13 @@ ALLOWED_EVIDENCE_KEYS = frozenset(
         "runner",
         "backend",
         "version",
+        "tool_version",
+        "universes_count",
+        "unreadable_count",
+        "engine_installed",
+        "engine_compatible",
+        "accelerator_accessible",
+        "clean_room_verified",
         "duration_ms",
         "exit_code",
         "artifact_count",
@@ -57,6 +71,14 @@ _SURFACE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,40}$")
 _JOURNEY_ID_RE = re.compile(r"^[A-Z][A-Z0-9_-]{1,20}$")
 _JOURNEY_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,60}$")
 _SAFE_DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+_SEMVER_RE = re.compile(r"\bv?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b")
+
+_SANDBOX_BACKEND_ENGINE_MAP = {
+    "qemu-kvm": "qemu",
+    "qemu": "qemu",
+    "tart": "tart",
+    "windows-sandbox": "windows-sandbox",
+}
 
 _OS_ALIASES = {
     "darwin": "macos",
@@ -225,6 +247,7 @@ class ParityReport:
 
 
 CommandRunner = Callable[[list[str], float], tuple[int, str, str]]
+HttpHealthFetcher = Callable[[str, float], tuple[int, str]]
 ProbeAdapter = Callable[[ParityJourney, ParitySurface, str | None], ParityCellResult]
 
 
@@ -865,6 +888,520 @@ def _evaluate_reach_payload(
     )
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(req.full_url, code, f"HTTP redirects disabled ({msg})", headers, fp)
+
+
+def _validate_http_url(target: str) -> str:
+    """Validate an HTTP(S) base or health URL without credentials, query, fragment, or option-like prefix."""
+    cleaned = target.strip()
+    if not cleaned or len(cleaned) > _MAX_URL_LEN or cleaned.startswith("-"):
+        raise ValueError(f"Invalid HTTP(S) target URL {sanitize_text(target, limit=80)!r}")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("Invalid HTTP(S) target URL: contains whitespace or control characters")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError(f"Unsupported URL scheme {parsed.scheme!r}; expected http or https")
+    if not parsed.hostname:
+        raise ValueError("Invalid HTTP(S) target URL: missing hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid HTTP(S) target URL: embedded credentials are not allowed")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Invalid HTTP(S) target URL: query parameters and fragments are not allowed")
+    _ = parsed.port  # Validates port range (1..65535) if present.
+    return cleaned
+
+
+def _health_endpoint_for_url(base_url: str) -> str:
+    parsed = urlsplit(base_url)
+    if parsed.path.rstrip("/").endswith("/api/health"):
+        return base_url
+    return f"{base_url.rstrip('/')}/api/health"
+
+
+def _default_http_health_fetcher(url: str, timeout_s: float) -> tuple[int, str]:
+    """Fetch a bounded JSON health response without proxies or redirects."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            status_code = int(getattr(resp, "status", 200))
+            body = resp.read(_MAX_HTTP_BODY_BYTES).decode("utf-8", errors="replace")
+            return status_code, body
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read(4096).decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        return int(exc.code), body
+
+
+def _run_probe_cmd(
+    argv: list[str],
+    timeout_s: float,
+    runner: CommandRunner | None,
+    *,
+    label: str,
+) -> tuple[str | None, str | None, tuple[int, str, str] | None]:
+    """Run an argv-only command and return (error_status, error_detail, (rc, stdout, stderr))."""
+    exec_fn = runner or _default_command_runner
+    try:
+        result = exec_fn(argv, timeout_s)
+    except FileNotFoundError:
+        return "UNAVAILABLE", f"{label} binary {argv[0]!r} could not be executed", None
+    except subprocess.TimeoutExpired:
+        return "FAIL", f"{label} command timed out after {timeout_s:g}s", None
+    except (PermissionError, OSError, UnicodeDecodeError) as exc:
+        return (
+            "FAIL",
+            f"{label} execution error ({type(exc).__name__}): {sanitize_text(str(exc), limit=160)}",
+            None,
+        )
+    return None, None, result
+
+
+def _resolve_probe_binary(bin_name: str, runner: CommandRunner | None) -> str | None:
+    if runner is not None:
+        return bin_name
+    return shutil.which(bin_name)
+
+
+def _extract_cli_version(stdout: str) -> str | None:
+    match = _SEMVER_RE.search(stdout or "")
+    return match.group(1) if match else None
+
+
+def run_dtu_cli_probe(
+    journey: ParityJourney,
+    surface: ParitySurface,
+    target: str | None,
+    *,
+    unified_bin: str = "amplifier-unified",
+    dtu_bin: str = "digital-twin-universe",
+    expected_version: str | None = None,
+    timeout_s: float = 30.0,
+    runner: CommandRunner | None = None,
+) -> ParityCellResult:
+    """Verify local headless CLI binary version and Digital Twin Universe readiness via argv."""
+    valid_timeout = _validate_timeout(timeout_s)
+    if not target:
+        return make_cell(journey, surface, "UNAVAILABLE", f"No target mapped for surface {surface.id!r}")
+    try:
+        clean_target = _validate_reach_target(target)
+    except ValueError as exc:
+        return make_cell(journey, surface, "FAIL", str(exc))
+    if clean_target.lower() != "local":
+        return make_cell(
+            journey,
+            surface,
+            "UNAVAILABLE",
+            f"Remote dtu-cli target cannot be probed locally for {surface.id!r}; supply --results-file",
+            {"runner": "dtu-cli"},
+        )
+
+    resolved_unified = _resolve_probe_binary(unified_bin, runner)
+    if not resolved_unified:
+        return make_cell(journey, surface, "UNAVAILABLE", f"CLI binary {unified_bin!r} is not installed or not in PATH")
+    resolved_dtu = _resolve_probe_binary(dtu_bin, runner)
+    if not resolved_dtu:
+        return make_cell(journey, surface, "UNAVAILABLE", f"DTU binary {dtu_bin!r} is not installed or not in PATH")
+
+    err_status, err_detail, ver_out = _run_probe_cmd([resolved_unified, "--version"], valid_timeout, runner, label="CLI")
+    if err_status or ver_out is None:
+        return make_cell(journey, surface, err_status or "FAIL", err_detail or "CLI probe failed", {"runner": "dtu-cli"})
+    rc, stdout, stderr = ver_out
+    if rc != 0:
+        msg = _extract_sanitized_error(stdout, stderr, default=f"exit code {rc}")
+        return make_cell(journey, surface, "FAIL", f"CLI --version failed (rc={rc}): {msg}", {"runner": "dtu-cli", "exit_code": rc})
+    cli_version = _extract_cli_version(stdout)
+    if not cli_version:
+        return make_cell(journey, surface, "FAIL", "CLI --version output did not contain a parseable version", {"runner": "dtu-cli"})
+
+    err_status, err_detail, dtu_out = _run_probe_cmd([resolved_dtu, "list"], valid_timeout, runner, label="DTU")
+    if err_status or dtu_out is None:
+        return make_cell(
+            journey,
+            surface,
+            err_status or "FAIL",
+            err_detail or "DTU probe failed",
+            {"runner": "dtu-cli", "version": cli_version, "host_version": cli_version},
+        )
+    dtu_rc, dtu_stdout, dtu_stderr = dtu_out
+    if dtu_rc != 0:
+        msg = _extract_sanitized_error(dtu_stdout, dtu_stderr, default=f"exit code {dtu_rc}")
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            f"DTU list failed (rc={dtu_rc}): {msg}",
+            {"runner": "dtu-cli", "version": cli_version, "host_version": cli_version, "exit_code": dtu_rc},
+        )
+    try:
+        dtu_payload = json.loads(dtu_stdout)
+    except json.JSONDecodeError as exc:
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            f"DTU list returned invalid JSON: {sanitize_text(exc.msg, limit=120)}",
+            {"runner": "dtu-cli", "version": cli_version, "host_version": cli_version},
+        )
+    if not isinstance(dtu_payload, dict) or not isinstance(dtu_payload.get("universes"), list):
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            "DTU list JSON missing required 'universes' array",
+            {"runner": "dtu-cli", "version": cli_version, "host_version": cli_version},
+        )
+    unreadable = dtu_payload.get("unreadable") if isinstance(dtu_payload.get("unreadable"), list) else []
+    evidence: dict[str, Any] = {
+        "runner": "dtu-cli",
+        "version": cli_version,
+        "host_version": cli_version,
+        "universes_count": len(dtu_payload["universes"]),
+        "unreadable_count": len(unreadable),
+        "status": "ok" if not unreadable else "degraded",
+    }
+    if unreadable:
+        return make_cell(journey, surface, "FAIL", f"DTU environment reported {len(unreadable)} unreadable universe(s)", evidence)
+
+    expected_norm = _normalize_version(expected_version)
+    if expected_norm and _normalize_version(cli_version) != expected_norm:
+        return make_cell(
+            journey,
+            surface,
+            "DRIFT",
+            f"Observed CLI version {cli_version} != expected {expected_version}",
+            evidence,
+        )
+    return make_cell(
+        journey,
+        surface,
+        "PASS",
+        f"CLI {cli_version} and DTU ready ({len(dtu_payload['universes'])} universe(s))",
+        evidence,
+    )
+
+
+def _probe_reality_check_manifest(
+    rc_bin: str,
+    timeout_s: float,
+    runner: CommandRunner | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Return (error_status, error_detail, tool_version) from `reality-check manifest`."""
+    resolved = _resolve_probe_binary(rc_bin, runner)
+    if not resolved:
+        return "UNAVAILABLE", f"Reality Check binary {rc_bin!r} is not installed or not in PATH", None
+    err_status, err_detail, cmd_out = _run_probe_cmd([resolved, "manifest"], timeout_s, runner, label="Reality Check")
+    if err_status or cmd_out is None:
+        return err_status or "FAIL", err_detail or "Reality Check manifest failed", None
+    rc, stdout, stderr = cmd_out
+    if rc != 0:
+        msg = _extract_sanitized_error(stdout, stderr, default=f"exit code {rc}")
+        return "FAIL", f"Reality Check manifest failed (rc={rc}): {msg}", None
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return "FAIL", f"Reality Check manifest returned invalid JSON: {sanitize_text(exc.msg, limit=120)}", None
+    if not isinstance(payload, dict) or payload.get("name") != "reality-check":
+        return "FAIL", "Reality Check manifest JSON missing name='reality-check'", None
+    return None, None, _opt_str(payload.get("version"))
+
+
+def run_reality_check_probe(
+    journey: ParityJourney,
+    surface: ParitySurface,
+    target: str | None,
+    *,
+    reality_check_bin: str = "reality-check",
+    expected_version: str | None = None,
+    timeout_s: float = 30.0,
+    runner: CommandRunner | None = None,
+    http_fetcher: HttpHealthFetcher | None = None,
+) -> ParityCellResult:
+    """Verify `reality-check` readiness and (for web surfaces) live `/api/health` + version parity."""
+    valid_timeout = _validate_timeout(timeout_s)
+    if not target:
+        return make_cell(journey, surface, "UNAVAILABLE", f"No target mapped for surface {surface.id!r}")
+    if target.strip().startswith("-"):
+        return make_cell(journey, surface, "FAIL", f"Invalid reality-check target {sanitize_text(target, limit=80)!r}")
+
+    clean_url: str | None = None
+    if surface.os == "web":
+        try:
+            clean_url = _validate_http_url(target)
+        except ValueError as exc:
+            return make_cell(journey, surface, "FAIL", str(exc), {"runner": "reality-check"})
+    else:
+        try:
+            _validate_reach_target(target)
+        except ValueError as exc:
+            return make_cell(journey, surface, "FAIL", str(exc), {"runner": "reality-check"})
+
+    err_status, err_detail, rc_version = _probe_reality_check_manifest(reality_check_bin, valid_timeout, runner)
+    if err_status:
+        return make_cell(journey, surface, err_status, err_detail or "Reality Check unavailable", {"runner": "reality-check"})
+
+    base_ev: dict[str, Any] = {"runner": "reality-check", "tool_version": rc_version}
+    if surface.os != "web" or clean_url is None:
+        base_ev["status"] = "ready"
+        return make_cell(
+            journey,
+            surface,
+            "UNAVAILABLE",
+            f"Reality Check {rc_version or 'ok'} installed; interactive UI journey {journey.slug} on {surface.id} requires a verified --results-file receipt",
+            base_ev,
+        )
+
+    health_url = _health_endpoint_for_url(clean_url)
+    fetch_fn = http_fetcher or _default_http_health_fetcher
+    try:
+        http_status, body = fetch_fn(health_url, valid_timeout)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            f"Web health probe timed out after {valid_timeout:g}s",
+            {**base_ev, "health_reachable": False},
+        )
+    except (urllib.error.URLError, OSError, UnicodeDecodeError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            f"Web health probe failed: {sanitize_text(str(reason), limit=160)}",
+            {**base_ev, "health_reachable": False},
+        )
+
+    if http_status != 200:
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            f"Web health endpoint returned HTTP {http_status}",
+            {**base_ev, "health_reachable": False, "http_status": http_status},
+        )
+    try:
+        health_doc = json.loads(body)
+    except json.JSONDecodeError as exc:
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            f"Web health endpoint returned invalid JSON: {sanitize_text(exc.msg, limit=120)}",
+            {**base_ev, "health_reachable": False, "http_status": http_status},
+        )
+    if not isinstance(health_doc, dict):
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            "Web health JSON root must be an object",
+            {**base_ev, "health_reachable": False, "http_status": http_status},
+        )
+
+    ok_flag = health_doc.get("ok") is True
+    health_status = (_opt_str(health_doc.get("status")) or ("ok" if ok_flag else "")).lower()
+    host_version = _opt_str(health_doc.get("version"))
+    evidence = {
+        **base_ev,
+        "health_reachable": True,
+        "health_status": health_status or None,
+        "http_status": http_status,
+        "host_version": host_version,
+        "version": host_version,
+    }
+    if not (ok_flag or health_status == "ok"):
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            f"Web health payload reported unhealthy status={health_status or 'missing'}",
+            evidence,
+        )
+
+    expected_norm = _normalize_version(expected_version)
+    if expected_norm and _normalize_version(host_version) != expected_norm:
+        return make_cell(
+            journey,
+            surface,
+            "DRIFT",
+            f"Observed web host version {host_version or 'missing'} != expected {expected_version}",
+            evidence,
+        )
+
+    if journey.slug == "auth-health-storage":
+        return make_cell(
+            journey,
+            surface,
+            "PASS",
+            f"Web health OK ({host_version or 'ok'}, HTTP {http_status}) with reality-check {rc_version or 'ok'}",
+            evidence,
+        )
+    return make_cell(
+        journey,
+        surface,
+        "UNAVAILABLE",
+        f"Reality Check {rc_version or 'ok'} and web health OK ({host_version or 'ok'}), but interactive journey {journey.slug} requires a verified --results-file receipt",
+        evidence,
+    )
+
+
+def run_sandbox_journey_probe(
+    journey: ParityJourney,
+    surface: ParitySurface,
+    target: str | None,
+    *,
+    sandbox_bin: str = "sandbox-computer",
+    expected_version: str | None = None,
+    timeout_s: float = 30.0,
+    runner: CommandRunner | None = None,
+) -> ParityCellResult:
+    """Query `sandbox-computer engines` for hypervisor readiness without fabricating clean-room J1 PASS."""
+    valid_timeout = _validate_timeout(timeout_s)
+    expected_engine = _SANDBOX_BACKEND_ENGINE_MAP.get(surface.sandbox_backend)
+    if not expected_engine:
+        return make_cell(
+            journey,
+            surface,
+            "UNAVAILABLE",
+            f"Surface {surface.id!r} has no supported sandbox backend ({surface.sandbox_backend!r})",
+            {"runner": "sandbox-computer", "clean_room_verified": False},
+        )
+    if not target:
+        return make_cell(
+            journey,
+            surface,
+            "UNAVAILABLE",
+            f"No target mapped for surface {surface.id!r}",
+            {"runner": "sandbox-computer", "backend": expected_engine, "clean_room_verified": False},
+        )
+    try:
+        clean_target = _validate_reach_target(target)
+    except ValueError as exc:
+        return make_cell(journey, surface, "FAIL", str(exc), {"runner": "sandbox-computer", "backend": expected_engine})
+    if clean_target.lower() != "local":
+        return make_cell(
+            journey,
+            surface,
+            "UNAVAILABLE",
+            f"Remote sandbox target cannot be probed locally for {surface.id!r}; supply a verified --results-file receipt",
+            {"runner": "sandbox-computer", "backend": expected_engine, "clean_room_verified": False},
+        )
+
+    resolved_bin = _resolve_probe_binary(sandbox_bin, runner)
+    if not resolved_bin:
+        return make_cell(
+            journey,
+            surface,
+            "UNAVAILABLE",
+            f"Sandbox binary {sandbox_bin!r} is not installed or not in PATH",
+            {"runner": "sandbox-computer", "backend": expected_engine, "clean_room_verified": False},
+        )
+
+    err_status, err_detail, cmd_out = _run_probe_cmd([resolved_bin, "engines"], valid_timeout, runner, label="Sandbox")
+    if err_status or cmd_out is None:
+        return make_cell(
+            journey,
+            surface,
+            err_status or "FAIL",
+            err_detail or "Sandbox engine check failed",
+            {"runner": "sandbox-computer", "backend": expected_engine, "clean_room_verified": False},
+        )
+    rc, stdout, stderr = cmd_out
+    if rc != 0:
+        msg = _extract_sanitized_error(stdout, stderr, default=f"exit code {rc}")
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            f"sandbox-computer engines failed (rc={rc}): {msg}",
+            {"runner": "sandbox-computer", "backend": expected_engine, "exit_code": rc, "clean_room_verified": False},
+        )
+    try:
+        engines = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            f"sandbox-computer engines returned invalid JSON: {sanitize_text(exc.msg, limit=120)}",
+            {"runner": "sandbox-computer", "backend": expected_engine, "clean_room_verified": False},
+        )
+    if not isinstance(engines, list):
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            "sandbox-computer engines JSON root must be a list",
+            {"runner": "sandbox-computer", "backend": expected_engine, "clean_room_verified": False},
+        )
+
+    matched = next((e for e in engines if isinstance(e, dict) and e.get("name") == expected_engine), None)
+    if matched is None:
+        return make_cell(
+            journey,
+            surface,
+            "UNAVAILABLE",
+            f"Sandbox engine {expected_engine!r} not reported by sandbox-computer",
+            {"runner": "sandbox-computer", "backend": expected_engine, "clean_room_verified": False},
+        )
+
+    installed = matched.get("installed") is True
+    compatible = matched.get("host_compatible") is True
+    accel = matched.get("accelerator_accessible") is True
+    eng_version = _opt_str(matched.get("version"))
+    evidence = {
+        "runner": "sandbox-computer",
+        "backend": expected_engine,
+        "tool_version": eng_version,
+        "engine_installed": installed,
+        "engine_compatible": compatible,
+        "accelerator_accessible": accel,
+        "clean_room_verified": False,
+    }
+    if not compatible:
+        return make_cell(
+            journey,
+            surface,
+            "UNAVAILABLE",
+            f"Sandbox engine {expected_engine!r} is not host-compatible here; supply a verified --results-file receipt from a native host",
+            evidence,
+        )
+    if not installed or not accel:
+        return make_cell(
+            journey,
+            surface,
+            "FAIL",
+            f"Sandbox engine {expected_engine!r} unhealthy on compatible host (installed={installed}, accelerator_accessible={accel})",
+            evidence,
+        )
+    if journey.slug == "sandbox-engine-readiness" and journey.release_gate == "advisory" and not _normalize_version(expected_version):
+        return make_cell(
+            journey,
+            surface,
+            "PASS",
+            f"Sandbox engine {expected_engine} ({eng_version or 'ok'}) ready (accelerator_accessible=True)",
+            evidence,
+        )
+    return make_cell(
+        journey,
+        surface,
+        "UNAVAILABLE",
+        f"Sandbox engine {expected_engine} ({eng_version or 'ok'}) ready, but clean-room {journey.slug} requires a verified --results-file receipt",
+        evidence,
+    )
+
+
 def _norm_phrase(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[-_]+", " ", (text or "").strip().lower())).strip()
 
@@ -1112,10 +1649,15 @@ def run_parity_matrix(
     probe_adapters: dict[str, ProbeAdapter] | None = None,
     external_results: list[ParityCellResult] | tuple[ParityCellResult, ...] | None = None,
     reach_bin: str = "amplifier-reach",
+    unified_bin: str = "amplifier-unified",
+    dtu_bin: str = "digital-twin-universe",
+    reality_check_bin: str = "reality-check",
+    sandbox_bin: str = "sandbox-computer",
     expected_version: str | None = None,
     timeout_s: float = 30.0,
     require_complete_tier1_coverage: bool = False,
     runner: CommandRunner | None = None,
+    http_fetcher: HttpHealthFetcher | None = None,
 ) -> ParityReport:
     """Run the parity matrix across selected journeys and surfaces using pluggable probes."""
     valid_timeout = _validate_timeout(timeout_s)
@@ -1181,6 +1723,35 @@ def run_parity_matrix(
             s,
             tgt,
             reach_bin=reach_bin,
+            expected_version=expected_version,
+            timeout_s=valid_timeout,
+            runner=runner,
+        ),
+        "dtu-cli": lambda j, s, tgt: run_dtu_cli_probe(
+            j,
+            s,
+            tgt,
+            unified_bin=unified_bin,
+            dtu_bin=dtu_bin,
+            expected_version=expected_version,
+            timeout_s=valid_timeout,
+            runner=runner,
+        ),
+        "reality-check": lambda j, s, tgt: run_reality_check_probe(
+            j,
+            s,
+            tgt,
+            reality_check_bin=reality_check_bin,
+            expected_version=expected_version,
+            timeout_s=valid_timeout,
+            runner=runner,
+            http_fetcher=http_fetcher,
+        ),
+        "sandbox-journey": lambda j, s, tgt: run_sandbox_journey_probe(
+            j,
+            s,
+            tgt,
+            sandbox_bin=sandbox_bin,
             expected_version=expected_version,
             timeout_s=valid_timeout,
             runner=runner,
@@ -1360,3 +1931,175 @@ def render_parity_markdown(report: ParityReport) -> str:
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def sanitize_report_tag(raw_tag: str | None) -> str:
+    """Normalize a release version or artifact tag into a safe filename component."""
+    if raw_tag is None or not str(raw_tag).strip():
+        return "unversioned"
+    norm = _normalize_version(str(raw_tag))
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", norm).strip(".-")
+    if not cleaned:
+        raise ValueError(f"Invalid parity report tag {raw_tag!r}")
+    return cleaned[:64]
+
+
+def _atomic_write_text(dest: Path, content: str) -> None:
+    """Atomically write UTF-8 text to `dest` with 0600 permissions on POSIX."""
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(dest.parent),
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            if os.name == "posix":
+                os.chmod(tmp_path, 0o600)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def write_parity_report_artifacts(
+    report: ParityReport,
+    output_dir: Path,
+    *,
+    tag: str | None = None,
+) -> tuple[Path, Path]:
+    """Atomically write `parity-<tag>.json` and `parity-<tag>.md` into `output_dir`."""
+    safe_tag = sanitize_report_tag(tag if tag is not None else report.expected_version)
+    out_root = output_dir.expanduser().resolve()
+    out_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    json_path = (out_root / f"parity-{safe_tag}.json").resolve()
+    md_path = (out_root / f"parity-{safe_tag}.md").resolve()
+    if json_path.parent != out_root or md_path.parent != out_root:
+        raise ValueError(f"Artifact path escapes output directory for tag {safe_tag!r}")
+    _atomic_write_text(json_path, json.dumps(parity_report_dict(report), indent=2) + "\n")
+    _atomic_write_text(md_path, render_parity_markdown(report))
+    return json_path, md_path
+
+
+def check_parity_gate(
+    report_path: Path,
+    *,
+    expected_version: str | None = None,
+    strict_coverage: bool = False,
+) -> dict[str, Any]:
+    """Validate a saved parity JSON artifact against an exact release version and coverage gate."""
+    resolved = report_path.expanduser().resolve()
+    try:
+        raw_text = resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Could not read parity report {resolved}: {exc}") from exc
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in parity report {resolved}: {exc.msg}") from exc
+    if not isinstance(payload, dict) or not _is_schema_one(payload.get("schema_version")):
+        raise ValueError(f"Unsupported parity report schema in {resolved}; expected schema_version = 1")
+
+    report_decision = payload.get("release_gate_decision")
+    if not isinstance(report_decision, str) or report_decision not in VALID_RELEASE_DECISIONS:
+        raise ValueError(f"Invalid release_gate_decision {report_decision!r} in {resolved}")
+    coverage_complete = payload.get("coverage_complete")
+    if not isinstance(coverage_complete, bool):
+        raise ValueError(f"Invalid coverage_complete flag in {resolved}")
+
+    results = payload.get("results")
+    blocking = payload.get("blocking_findings")
+    unverified = payload.get("unverified_tier1_recommended")
+    if not isinstance(results, list) or not isinstance(blocking, list) or not isinstance(unverified, list):
+        raise ValueError(f"Parity report {resolved} missing required list sections")
+
+    report_ver = payload.get("expected_version")
+    if report_ver is not None and not isinstance(report_ver, str):
+        raise ValueError(f"Invalid expected_version in {resolved}")
+
+    decision = report_decision
+    reasons: list[str] = []
+    version_matches = True
+    want_norm = _normalize_version(expected_version)
+    got_norm = _normalize_version(report_ver)
+    if want_norm:
+        if not got_norm:
+            version_matches = False
+            decision = "block"
+            reasons.append(f"Report is missing expected_version (cannot verify release {expected_version})")
+        elif got_norm != want_norm:
+            version_matches = False
+            decision = "block"
+            reasons.append(f"Report expected_version {report_ver} != requested {expected_version}")
+
+    # Cross-check cell-level integrity so a manually edited summary cannot bypass failures, drift, or missing coverage.
+    cell_blocking = 0
+    cell_unverified = 0
+    if not results and decision == "allow":
+        decision = "block"
+        reasons.append("Report contains no evaluated cells")
+    for cell in results:
+        if not isinstance(cell, dict):
+            decision = "block"
+            reasons.append("Report contains malformed result entry")
+            continue
+        is_tier1_rec = cell.get("surface_tier") == "tier-1" and cell.get("release_gate") == "recommended"
+        if is_tier1_rec and cell.get("status") in {"FAIL", "DRIFT"}:
+            cell_blocking += 1
+        elif is_tier1_rec and cell.get("status") == "UNAVAILABLE":
+            cell_unverified += 1
+        if want_norm and is_tier1_rec and cell.get("status") in {"PASS", "INTENTIONAL_IDIOM"}:
+            ev = cell.get("evidence") if isinstance(cell.get("evidence"), dict) else {}
+            cver = _normalize_version(ev.get("version") or ev.get("host_version"))
+            if cell.get("source") == "external" and cver != want_norm:
+                decision = "block"
+                reasons.append(
+                    f"External cell ({cell.get('journey_id')}, {cell.get('surface_id')}) version does not match {expected_version}"
+                )
+            elif cver and cver != want_norm:
+                decision = "block"
+                reasons.append(
+                    f"Cell ({cell.get('journey_id')}, {cell.get('surface_id')}) version {cver} does not match {expected_version}"
+                )
+
+    unverified_count = max(len(unverified), cell_unverified)
+    if blocking or cell_blocking:
+        decision = "block"
+        reasons.append(f"{max(len(blocking), cell_blocking)} blocking tier-1 finding(s)")
+    elif decision == "allow" and (not coverage_complete or unverified_count > 0):
+        decision = "block"
+        reasons.append("Report claims allow despite incomplete tier-1 coverage")
+    elif strict_coverage and (not coverage_complete or unverified_count > 0 or decision != "allow"):
+        decision = "block"
+        reasons.append(f"Strict coverage gate requires complete tier-1 coverage ({unverified_count} unverified)")
+    elif decision == "unverified":
+        reasons.append(f"Tier-1 recommended coverage incomplete ({unverified_count} unverified cell(s))")
+
+    return {
+        "ok": decision == "allow",
+        "decision": decision,
+        "report_decision": report_decision,
+        "report_path": str(resolved),
+        "spec_id": payload.get("spec_id"),
+        "generated_at": payload.get("generated_at"),
+        "report_expected_version": report_ver,
+        "requested_expected_version": expected_version,
+        "version_matches": version_matches,
+        "coverage_complete": coverage_complete and unverified_count == 0,
+        "blocking_count": max(len(blocking), cell_blocking),
+        "unverified_count": unverified_count,
+        "blocking_findings": blocking,
+        "unverified_tier1_recommended": unverified,
+        "reason": "; ".join(reasons) if reasons else "All tier-1 recommended parity checks passed",
+    }
