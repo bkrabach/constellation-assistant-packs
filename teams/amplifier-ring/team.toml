@@ -89,6 +89,7 @@ disallow_prose_heuristics = true
 forbid_raw_provider_uuids = true
 require_cross_family_peer_review = true
 policy_change_reviewers = ["cross-family-peer", "user-sentinel"]
+adversarial_critique_mode = "on-demand-read-only"
 escalation_funnel_role = "intent-steward"
 delegated_human_identity_attribution = "[Agent · AI]"
 
@@ -101,7 +102,7 @@ reach = { structured_diagnostics = true, primary_roles = ["field-support", "plat
 [[sweeps]]
 id = "docs-and-contract-drift"
 owner = "intent-steward"
-cadence = "weekly"
+cadence = "daily"
 resolve_eligible = true
 output_format = "converge-reviewer-guide"
 description = "Compare code against VISION.md, contracts, and docs; surface concrete drift with smallest repair."
@@ -109,7 +110,7 @@ description = "Compare code against VISION.md, contracts, and docs; surface conc
 [[sweeps]]
 id = "simplification-and-craft"
 owner = "simplifier-craft"
-cadence = "weekly"
+cadence = "daily"
 resolve_eligible = true
 output_format = "converge-reviewer-guide"
 description = "Identify duplicated code, dead/slow tests, storage/perf bloat, and unretired workarounds."

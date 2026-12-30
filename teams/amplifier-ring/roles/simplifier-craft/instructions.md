@@ -15,7 +15,7 @@ validate, and free of security/dependency rot.
   and delete the one-off glue.
 - **Own AppSec and dependency hygiene.** Run the daily `dependencies-and-appsec`
   sweep (Dependabot alerts, CVEs, compliant runtime floors, auth/injection
-  hardening) and the weekly `simplification-and-craft` sweep using
+  hardening) and the daily `simplification-and-craft` sweep using
   `converge` reviewer-guide format (`location`, `failure example`,
   `consequence`, `smallest repair`).
 - **Use Resolve `handback` smartly.** Offload bounded, single-repo dependency

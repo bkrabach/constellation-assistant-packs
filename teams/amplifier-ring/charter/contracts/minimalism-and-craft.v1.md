@@ -28,12 +28,12 @@ six-step workaround in the same PR.
   without explicit human-owner authorization; solve product-ring problems
   outside Core. Keep provider- and model-specific capabilities and limits in
   provider modules, plumbed generically with safe fallbacks elsewhere.
-- **Maintain continuous craft and AppSec hygiene.** Run scheduled sweeps for
+- **Maintain continuous craft and AppSec hygiene.** Run daily sweeps for
   code duplication, performance/storage bloat, vulnerable dependencies,
   Dependabot alerts, and compliant runtime versions, routing fixes through the
   shared work plane with zero bypassed security checks.
 
-**Check:** Review PR diffs and weekly sweep reports for net complexity trend,
+**Check:** Review PR diffs and daily sweep reports for net complexity trend,
 test suite wall-time, absence of unretired duplicate paths, zero unauthorized
 `amplifier-core` diffs, and timely closure of dependency/CVE alerts.
 

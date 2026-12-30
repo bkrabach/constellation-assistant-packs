@@ -1,15 +1,19 @@
 schema = 1
 slug = "evolution-lab"
 name = "Evolution Lab"
-mission = "Observe how all agents perform individually and as a team, synthesize external innovations against real pain in a Git corpus, and prove improvements in shadow benchmarks before proposing PRs."
+mission = "Proactively scout external community learnings, new models, and agent patterns every day; mine operational traces and codebase hotspots for high-leverage improvements; stress-test consensus with bounded adversarial critique; and prove wins in shadow benchmarks before proposing PRs."
 routing_role = "research"
+cadence = "daily"
 charter_contracts = [
   "empirical-evolution-and-escalation.v1.md",
 ]
 checked_by = ["simplifier-craft", "user-sentinel", "intent-steward"]
 powers = [
+  "scout-external-community-and-model-learnings-daily",
+  "mine-traces-and-codebase-hotspots-for-improvements",
   "read-context-intelligence-traces",
   "maintain-problems-ideas-git-corpus",
+  "invoke-bounded-adversarial-critique",
   "run-shadow-benchmarks-in-agent-bench-and-acp-lab",
   "open-evidence-backed-improvement-prs",
 ]
@@ -18,7 +22,7 @@ prohibitions = [
   "no-direct-policy-overwrite",
   "no-unbenchmarked-topology-rewrites",
 ]
-capabilities = ["context-intelligence-read", "web-research", "constellation-agent-bench", "acp-lab", "git", "github"]
+capabilities = ["context-intelligence-read", "web-research", "fact-check", "adversarial-critique", "constellation-agent-bench", "acp-lab", "git", "github"]
 can_veto = false
 can_escalate_to_human = false
 resolve_handback_eligible = false

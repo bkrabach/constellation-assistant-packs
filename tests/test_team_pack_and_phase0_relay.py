@@ -88,7 +88,7 @@ class AmplifierRingTeamPackTests(unittest.TestCase):
             self.assertIn("**Check:**", body, name)
             self.assertIn("**Left open:**", body, name)
 
-        # Four periodic reconciliation sweeps are wired to valid roles.
+        # Four daily reconciliation sweeps are wired to valid roles.
         sweep_ids = {s["id"] for s in team.sweeps}
         self.assertEqual(
             sweep_ids,
@@ -118,6 +118,32 @@ class AmplifierRingTeamPackTests(unittest.TestCase):
         summary = team_summary_dict(team)
         self.assertEqual(len(summary["roles"]), 7)
         self.assertEqual(len(summary["sweeps"]), 4)
+
+    def test_daily_sweeps_proactive_evolution_lab_and_adversarial_critique(self) -> None:
+        team = load_team_pack(TEAM_DIR)
+
+        for sweep in team.sweeps:
+            self.assertEqual(sweep.get("cadence"), "daily", f"Sweep {sweep['id']!r} should run daily")
+
+        evo = team.roles["evolution-lab"]
+        self.assertEqual(evo.raw.get("cadence"), "daily")
+        self.assertIn("scout-external-community-and-model-learnings-daily", evo.powers)
+        self.assertIn("mine-traces-and-codebase-hotspots-for-improvements", evo.powers)
+        self.assertIn("invoke-bounded-adversarial-critique", evo.powers)
+        self.assertEqual(team.governance.get("adversarial_critique_mode"), "on-demand-read-only")
+
+        rendered_evo = render_role_instructions(team, "evolution-lab")
+        self.assertIn("deep-research", rendered_evo)
+        self.assertIn("fact-check", rendered_evo)
+        self.assertIn("adversarial/devil's-advocate", rendered_evo)
+
+        for path in TEAM_DIR.rglob("*"):
+            if path.is_file():
+                self.assertNotRegex(
+                    path.read_text(encoding="utf-8"),
+                    r"\bweekly\b",
+                    f"Unexpected weekly cadence reference in {path}",
+                )
 
     def test_public_team_pack_uses_generic_role_slugs_and_no_private_host_or_channel_ids(self) -> None:
         team = load_team_pack(TEAM_DIR)

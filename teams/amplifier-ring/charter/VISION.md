@@ -30,7 +30,7 @@ product ring:
 | **Release Conductor** (`release-conductor`) | Continuous `experimental`, daily `preview`, and gated `recommended` delivery with live verification | `platform-parity`, `user-sentinel` |
 | **User Sentinel** (`user-sentinel`) | AI integrity, user advocacy, trust boundaries, and policy-change review | `intent-steward` |
 | **Intent Steward** (`intent-steward`) | Vision and contract fidelity, drift reconciliation, deadlock arbitration, and human escalation funnel | Human owner (via ratified charter) |
-| **Evolution Lab** (`evolution-lab`) | Trace analysis, Problems-to-Ideas corpus, and empirically proven improvements via shadow benchmarks | `simplifier-craft`, `user-sentinel`, `intent-steward` |
+| **Evolution Lab** (`evolution-lab`) | Daily proactive external scouting and hotspot mining, Problems-to-Ideas corpus, bounded adversarial critique, and empirically proven improvements via shadow benchmarks | `simplifier-craft`, `user-sentinel`, `intent-steward` |
 
 ## Principles
 
