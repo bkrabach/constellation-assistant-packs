@@ -71,5 +71,8 @@ agent-pack upgrade --instance <slug>          # Safely upgrade core binaries wit
 agent-pack team validate <team-dir>           # Validate a Team Pack manifest, Charter, roles, and parity spec
 agent-pack parity validate <spec.toml>        # Validate a cross-environment parity journey spec
 agent-pack parity show <spec.toml>            # Show declared surfaces, tiers, and canonical journeys
-agent-pack parity run <spec.toml> [options]   # Run parity probes / --results-file verdicts and evaluate release gate
+agent-pack parity run <spec.toml> [options]   # Run parity probes / --results-file verdicts, optionally write --output-dir artifacts
+agent-pack parity check-gate <spec.toml> <report.json> --expected-version <ver>  # Re-verify a saved report against spec, version, and freshness
 ```
+
+> **Parity report artifacts & gate honesty:** `agent-pack parity run --output-dir <dir>` atomically writes `0600` `parity-<tag>.json` and `parity-<tag>.md` artifacts. `agent-pack parity check-gate` binds the report to the canonical `<spec.toml>`, re-evaluates every cell via the spec (catching deleted cells, relabelled tiers/gates, unknown statuses, version mismatches, and stale `generated_at` timestamps beyond `--max-age-hours`, default `24`), and exits `0` (`allow`), `1` (`block`), or `2` (`unverified`). Unsigned local JSON reports cannot prevent deliberate full fabrication without external cryptographic signing or attestation.

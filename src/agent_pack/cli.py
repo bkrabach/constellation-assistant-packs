@@ -981,24 +981,37 @@ def parity_run(
 
 
 @parity.command("check-gate")
+@click.argument("spec_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument("report_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--expected-version", default=None, help="Exact release version the parity report must match.")
-@click.option("--strict-coverage", is_flag=True, help="Block if tier-1 recommended coverage is incomplete.")
+@click.option("--expected-version", required=True, help="Exact release version the parity report must match.")
+@click.option(
+    "--max-age-hours",
+    default=24.0,
+    type=float,
+    show_default=True,
+    help="Maximum allowed report age in hours (finite, > 0).",
+)
+@click.option("--strict-coverage", is_flag=True, help="Block if tier-1 recommended coverage is incomplete or report is stale.")
 @click.option("--json", "as_json", is_flag=True, help="Emit structured JSON gate verdict.")
 def parity_check_gate(
+    spec_path: Path,
     report_path: Path,
-    expected_version: str | None,
+    expected_version: str,
+    max_age_hours: float,
     strict_coverage: bool,
     as_json: bool,
 ) -> None:
-    """Validate a saved parity report JSON against an exact release version and gate policy."""
-    from .parity import check_parity_gate
+    """Validate a saved parity report JSON strictly against a canonical parity spec, version, and freshness policy."""
+    from .parity import check_parity_gate, load_parity_spec
 
     try:
+        spec = load_parity_spec(spec_path)
         verdict = check_parity_gate(
+            spec,
             report_path,
             expected_version=expected_version,
             strict_coverage=strict_coverage,
+            max_age_hours=max_age_hours,
         )
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
