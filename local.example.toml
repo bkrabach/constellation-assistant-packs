@@ -86,6 +86,10 @@ port = 47926
 port = 47910
 node_bin = ""   # Optional explicit node binary path; defaults to PATH lookup
 workiq_js = ""  # Optional explicit @microsoft/workiq/bin/workiq.js path
+# Optional multi-token TOML/JSON config (mode 0600) passed to workiq-mcp-bridge via
+# `--tokens-file` instead of the default single `--token-file` (for example, to serve
+# read-only scoped tokens alongside the instance's own full-access token):
+# tokens_file = "~/Library/Application Support/WorkIQBridge/tokens.toml"
 
 [integrations.reach_browser_config]
 port = 7334

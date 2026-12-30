@@ -10,15 +10,19 @@ from __future__ import annotations
 
 import importlib.metadata as importlib_metadata
 import json
+import os
 from pathlib import Path
 import plistlib
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tomllib
 from typing import Any, Callable
 
 from . import upgrade as upgrade_mod
-from .apply import _global_node_config, enabled_node_dependent_sidecars
+from .apply import _global_node_config, enabled_node_dependent_sidecars, resolve_workiq_tokens_file
 from .node_runtime import (
     COMPLIANT_NODE_FLOORS as COMPLIANT_NODE_FLOORS,
     _is_absolute_path,
@@ -59,7 +63,179 @@ def _extract_command_and_args(argv: list[str]) -> tuple[str | None, list[str]]:
     return cmd, args
 
 
-def _check_macos_workiq_plist(slug: str, managed_plist: Path) -> dict[str, Any]:
+def _extract_flag_value(argv: list[str], flag: str) -> str | None:
+    prefix = f"{flag}="
+    for i, raw in enumerate(argv):
+        tok = str(raw)
+        if tok == flag and i + 1 < len(argv):
+            return str(argv[i + 1])
+        if tok.startswith(prefix):
+            return tok[len(prefix):]
+    return None
+
+
+def _has_flag(argv: list[str], flag: str) -> bool:
+    prefix = f"{flag}="
+    return any(str(raw) == flag or str(raw).startswith(prefix) for raw in argv)
+
+
+def _check_workiq_tokens_args(
+    slug: str,
+    service_label: str,
+    argv: list[str],
+    expected_tokens_file: Path,
+) -> dict[str, Any] | None:
+    if _has_flag(argv, "--token-file"):
+        return {
+            "name": "workiq_service",
+            "ok": False,
+            "optional": False,
+            "detail": f"{service_label} still passes --token-file while tokens_file is configured",
+            "remedy": f"Run `agent-pack apply --instance {slug}` to regenerate {service_label} with --tokens-file.",
+        }
+    actual = _extract_flag_value(argv, "--tokens-file")
+    if actual != str(expected_tokens_file):
+        return {
+            "name": "workiq_service",
+            "ok": False,
+            "optional": False,
+            "detail": f"{service_label} does not pass --tokens-file {expected_tokens_file} (found {actual or 'none'})",
+            "remedy": f"Run `agent-pack apply --instance {slug}` to regenerate {service_label}.",
+        }
+    return None
+
+
+def _parse_systemd_exec_start(unit_path: Path) -> list[str] | None:
+    try:
+        for line in unit_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("ExecStart="):
+                return shlex.split(stripped[len("ExecStart="):])
+    except Exception:
+        return None
+    return None
+
+
+def _validate_tokens_config_contents(tokens_path: Path) -> str | None:
+    """Return an error summary if `tokens_path` is unreadable or invalid TOML/JSON (never echoes secrets)."""
+    try:
+        raw_text = tokens_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"Could not read WorkIQ tokens_file {tokens_path}: {exc}"
+    if not raw_text.strip():
+        return f"WorkIQ tokens_file is empty: {tokens_path}"
+    suffix = tokens_path.suffix.lower()
+    data: Any
+    if suffix == ".toml":
+        try:
+            data = tomllib.loads(raw_text)
+        except tomllib.TOMLDecodeError as exc:
+            return f"WorkIQ tokens_file is not valid TOML ({tokens_path.name}): {exc}"
+    elif suffix == ".json":
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            return f"WorkIQ tokens_file is not valid JSON ({tokens_path.name}): {exc}"
+    else:
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError:
+            try:
+                data = tomllib.loads(raw_text)
+            except tomllib.TOMLDecodeError as exc:
+                return f"WorkIQ tokens_file must be valid TOML or JSON ({tokens_path.name}): {exc}"
+    tokens_node = data.get("tokens") if isinstance(data, dict) and "tokens" in data else data
+    if not isinstance(tokens_node, (dict, list)) or not tokens_node:
+        return f"WorkIQ tokens_file must define a non-empty 'tokens' table or list ({tokens_path.name})"
+    return None
+
+
+def check_workiq_tokens_file(
+    local: LocalConfig,
+    *,
+    platform_override: str | None = None,
+) -> dict[str, Any] | None:
+    """Validate optional `[integrations.workiq_config].tokens_file` existence, mode, and syntax."""
+    if not local.integration_enabled("workiq"):
+        return None
+    ucfg = local.integration_config("workiq")
+    if "tokens_file" not in ucfg or ucfg["tokens_file"] is None:
+        return None
+    plat = detect_platform(platform_override)
+    try:
+        tokens_path = resolve_workiq_tokens_file(ucfg, plat)
+    except ValueError as exc:
+        return {
+            "name": "workiq_tokens_file",
+            "ok": False,
+            "optional": False,
+            "detail": str(exc),
+            "remedy": (
+                "Set [integrations.workiq_config].tokens_file in local.toml to an absolute path "
+                f"(or remove it to use the default single token file), then run `agent-pack apply --instance {local.slug}`."
+            ),
+        }
+    assert tokens_path is not None
+    if tokens_path.is_dir():
+        return {
+            "name": "workiq_tokens_file",
+            "ok": False,
+            "optional": False,
+            "detail": f"Configured WorkIQ tokens_file is a directory, not a file: {tokens_path}",
+            "remedy": "Point [integrations.workiq_config].tokens_file in local.toml at a TOML/JSON token config file.",
+        }
+    if not tokens_path.is_file():
+        return {
+            "name": "workiq_tokens_file",
+            "ok": False,
+            "optional": False,
+            "detail": f"Configured WorkIQ tokens_file does not exist: {tokens_path}",
+            "remedy": f"Create {tokens_path} (mode 0600) or update [integrations.workiq_config].tokens_file in local.toml.",
+        }
+    mode: int | None = None
+    if os.name == "posix" and plat != "windows":
+        try:
+            mode = stat.S_IMODE(tokens_path.stat().st_mode)
+        except OSError as exc:
+            return {
+                "name": "workiq_tokens_file",
+                "ok": False,
+                "optional": False,
+                "detail": f"Could not stat WorkIQ tokens_file {tokens_path}: {exc}",
+                "remedy": f"Check permissions on {tokens_path} and re-run `agent-pack verify --instance {local.slug}`.",
+            }
+        if mode & 0o077:
+            return {
+                "name": "workiq_tokens_file",
+                "ok": False,
+                "optional": False,
+                "detail": f"WorkIQ tokens_file {tokens_path} has overly permissive mode {mode:04o} (expected 0600)",
+                "remedy": f'Restrict permissions with `chmod 600 "{tokens_path}"`.',
+            }
+    content_err = _validate_tokens_config_contents(tokens_path)
+    if content_err is not None:
+        return {
+            "name": "workiq_tokens_file",
+            "ok": False,
+            "optional": False,
+            "detail": content_err,
+            "remedy": f"Fix the TOML/JSON token definitions in {tokens_path} (mode 0600).",
+        }
+    detail = f"{tokens_path} (valid, mode {mode:04o})" if mode is not None else f"{tokens_path} (valid)"
+    return {
+        "name": "workiq_tokens_file",
+        "ok": True,
+        "optional": False,
+        "detail": detail,
+    }
+
+
+def _check_macos_workiq_plist(
+    slug: str,
+    managed_plist: Path,
+    *,
+    expected_tokens_file: Path | None = None,
+) -> dict[str, Any]:
     if not managed_plist.is_file():
         return {
             "name": "workiq_service",
@@ -107,11 +283,46 @@ def _check_macos_workiq_plist(slug: str, managed_plist: Path) -> dict[str, Any]:
             ),
             "remedy": f"Run `agent-pack apply --instance {slug}` to switch WorkIQ to its native binary.",
         }
+    if expected_tokens_file is not None:
+        tok_err = _check_workiq_tokens_args(slug, managed_plist.name, argv, expected_tokens_file)
+        if tok_err is not None:
+            return tok_err
+        return {
+            "name": "workiq_service",
+            "ok": True,
+            "optional": True,
+            "detail": f"managed native binary ({cmd_path.name}, --tokens-file)",
+        }
     return {
         "name": "workiq_service",
         "ok": True,
         "optional": True,
         "detail": f"managed native binary ({cmd_path.name})",
+    }
+
+
+def _check_linux_workiq_unit(
+    slug: str,
+    unit_path: Path,
+    expected_tokens_file: Path,
+) -> dict[str, Any]:
+    argv = _parse_systemd_exec_start(unit_path)
+    if argv is None:
+        return {
+            "name": "workiq_service",
+            "ok": False,
+            "optional": False,
+            "detail": f"Could not parse ExecStart in {unit_path.name}",
+            "remedy": f"Run `agent-pack apply --instance {slug}` to regenerate {unit_path.name}.",
+        }
+    tok_err = _check_workiq_tokens_args(slug, unit_path.name, argv, expected_tokens_file)
+    if tok_err is not None:
+        return tok_err
+    return {
+        "name": "workiq_service",
+        "ok": True,
+        "optional": True,
+        "detail": "managed by agent-pack (--tokens-file)",
     }
 
 
@@ -125,8 +336,14 @@ def check_workiq_service(
     if not local.integration_enabled("workiq"):
         return None
     plat = detect_platform(platform_override)
-    managed = bool(local.integration_config("workiq").get("manage_service"))
+    wiq_cfg = local.integration_config("workiq")
+    managed = bool(wiq_cfg.get("manage_service"))
     svc_dir = service_dir or default_service_dir(plat)
+    expected_tokens_file: Path | None = None
+    try:
+        expected_tokens_file = resolve_workiq_tokens_file(wiq_cfg, plat)
+    except ValueError:
+        expected_tokens_file = None
 
     if plat == "macos":
         legacy_plist = svc_dir / "io.constellation.workiq-mcp-bridge.plist"
@@ -156,7 +373,11 @@ def check_workiq_service(
                     f"and run `agent-pack apply --instance {local.slug}` so WorkIQ runs via its native binary."
                 ),
             }
-        return _check_macos_workiq_plist(local.slug, svc_dir / f"io.constellation.{local.slug}-workiq-mcp-bridge.plist")
+        return _check_macos_workiq_plist(
+            local.slug,
+            svc_dir / f"io.constellation.{local.slug}-workiq-mcp-bridge.plist",
+            expected_tokens_file=expected_tokens_file,
+        )
 
     if not managed:
         return {
@@ -169,6 +390,10 @@ def check_workiq_service(
                 f"and run `agent-pack apply --instance {local.slug}`."
             ),
         }
+    if plat == "linux" and expected_tokens_file is not None:
+        unit_path = svc_dir / f"agent-pack-{local.slug}-workiq-mcp.service"
+        if unit_path.is_file():
+            return _check_linux_workiq_unit(local.slug, unit_path, expected_tokens_file)
     return {
         "name": "workiq_service",
         "ok": True,

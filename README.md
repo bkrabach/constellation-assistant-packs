@@ -41,7 +41,7 @@ Declarative agent compositions and automatic 30-minute sync for [Amplifier Const
 
 Your personal configuration lives outside the git checkout at `~/.config/agent-pack/<slug>/`:
 
-- **`local.toml`** (`0600`) — Your assistant's name, owner details, timezone, enabled integrations, ADO org, GitHub repo globs, and sync cadence (`interval_seconds = 1800` by default).
+- **`local.toml`** (`0600`) — Your assistant's name, owner details, timezone, enabled integrations, ADO org, GitHub repo globs, optional `[integrations.workiq_config].tokens_file` (multi-token/scoped WorkIQ bridge config passed via `--tokens-file`), and sync cadence (`interval_seconds = 1800` by default).
 - **`local-instructions.md`** (optional) — Personal preferences appended after the pack's instructions on every sync.
 
 ## How Automatic Updates Work

@@ -23,6 +23,7 @@ from .runtime_checks import (
     check_node_runtime,
     check_teams_workiq_adapter,
     check_workiq_service,
+    check_workiq_tokens_file,
 )
 from .upgrade import check_component_versions, read_slack_native_pinned_sha
 
@@ -967,6 +968,7 @@ def verify_instance(
 
     for raw_check in (
         check_workiq_service(local, platform_override=platform_override),
+        check_workiq_tokens_file(local, platform_override=platform_override),
         check_node_runtime(
             local,
             rendered,
