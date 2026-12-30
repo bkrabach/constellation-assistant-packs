@@ -1,7 +1,7 @@
 """Cross-environment parity journey spec loading, validation, and matrix execution."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import http.client
 import json
@@ -61,6 +61,7 @@ ALLOWED_EVIDENCE_KEYS = frozenset(
         "duration_ms",
         "exit_code",
         "artifact_count",
+        "model_assessed",
         "viewport",
         "os",
         "arch",
@@ -256,6 +257,7 @@ class ParityReport:
     unverified_tier1_recommended: tuple[dict[str, Any], ...]
     advisory_findings: tuple[dict[str, Any], ...]
     intentional_idioms: tuple[dict[str, Any], ...]
+    receipt_warnings: tuple[str, ...] = ()
 
 
 CommandRunner = Callable[[list[str], float], tuple[int, str, str]]
@@ -624,6 +626,13 @@ def load_external_results(results_path: Path, spec: ParitySpec) -> list[ParityCe
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON in results file {resolved}: {exc.msg}") from exc
 
+    return _parse_external_payload(payload, resolved, spec)
+
+
+def _parse_external_payload(
+    payload: Any, resolved: Path | str, spec: ParitySpec, *, inject_version: bool = True
+) -> list[ParityCellResult]:
+    """Validate a decoded results document and normalize its cells against `spec`."""
     file_expected_version: str | None = None
     if isinstance(payload, dict):
         raw_items = payload.get("results")
@@ -687,7 +696,7 @@ def load_external_results(results_path: Path, spec: ParitySpec) -> list[ParityCe
         ) or (
             isinstance(ev_dict.get("host_version"), str) and bool(ev_dict["host_version"].strip())
         )
-        if file_expected_version and not has_cell_version:
+        if inject_version and file_expected_version and not has_cell_version:
             ev_dict["version"] = file_expected_version
 
         loaded.append(
@@ -1968,8 +1977,14 @@ def run_parity_matrix(
     require_complete_tier1_coverage: bool = False,
     runner: CommandRunner | None = None,
     http_fetcher: HttpHealthFetcher | None = None,
+    receipts_dir: Path | None = None,
+    receipts_max_age_hours: float = DEFAULT_MAX_REPORT_AGE_HOURS,
 ) -> ParityReport:
-    """Run the parity matrix across selected journeys and surfaces using pluggable probes."""
+    """Run the parity matrix across selected journeys and surfaces using pluggable probes.
+
+    `receipts_dir` receipts only fill cells: explicit `external_results` win over them, and they never
+    replace a mapped live probe or mask a failed live precheck.
+    """
     valid_timeout = _validate_timeout(timeout_s)
     targets = dict(target_map or {})
     for sid in targets:
@@ -2028,6 +2043,20 @@ def run_parity_matrix(
             ext.evidence,
             source="external",
         )
+
+    receipt_warnings: list[str] = []
+    if receipts_dir is not None:
+        from .parity_receipts import load_receipts_dir
+
+        receipts, receipt_warnings = load_receipts_dir(
+            receipts_dir, spec, expected_version=expected_version, max_age_hours=receipts_max_age_hours
+        )
+        for cell in receipts:
+            journey = spec.journey_by_id(cell.journey_id)
+            assert journey is not None
+            if cell.surface_id in targets and _is_direct_live_probe_cell(journey, spec.surfaces[cell.surface_id]):
+                continue
+            external_by_key.setdefault((cell.journey_id, cell.surface_id), cell)
 
     adapters: dict[str, ProbeAdapter] = {
         "reach-diagnostics": lambda j, s, tgt: run_reach_diagnostics_probe(
@@ -2093,7 +2122,7 @@ def run_parity_matrix(
                 continue
             results.append(_invoke_probe_adapter(adapters, journey, surface, targets.get(sid)))
 
-    return evaluate_parity_results(
+    report = evaluate_parity_results(
         spec,
         results,
         surfaces=tuple(selected_surfaces),
@@ -2101,6 +2130,7 @@ def run_parity_matrix(
         expected_version=expected_version,
         require_complete_tier1_coverage=require_complete_tier1_coverage,
     )
+    return replace(report, receipt_warnings=tuple(receipt_warnings))
 
 
 def parity_report_dict(report: ParityReport) -> dict[str, Any]:
@@ -2110,7 +2140,7 @@ def parity_report_dict(report: ParityReport) -> dict[str, Any]:
         counts[cell.status] = counts.get(cell.status, 0) + 1
     counts["total"] = len(report.results)
 
-    return {
+    payload = {
         "schema_version": 1,
         "spec_id": report.spec_id,
         "spec_version": report.spec_version,
@@ -2144,6 +2174,9 @@ def parity_report_dict(report: ParityReport) -> dict[str, Any]:
             for c in report.results
         ],
     }
+    if report.receipt_warnings:
+        payload["receipt_warnings"] = list(report.receipt_warnings)
+    return payload
 
 
 def _md_escape(text: str) -> str:
@@ -2202,6 +2235,10 @@ def render_parity_markdown(report: ParityReport) -> str:
             tag = f"(`{item['probe_kind']}`)" if show_probe else f"[{item['status']}]"
             lines.append(f"- **{item['journey_id']} / `{item['surface_id']}`** {tag}: {_md_escape(item['detail'])}")
         lines.append("")
+
+    if report.receipt_warnings:
+        lines.extend(["## Skipped Receipts", ""])
+        lines.extend(f"- {_md_escape(warning)}" for warning in report.receipt_warnings)
 
     return "\n".join(lines).rstrip() + "\n"
 

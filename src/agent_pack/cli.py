@@ -4,9 +4,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 import webbrowser
@@ -888,6 +891,20 @@ def parity_show(spec_path: Path, as_json: bool) -> None:
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="Load external structured cell verdicts from JSON file(s) (repeatable; e.g. sandbox-journey, reality-check, dtu-cli).",
 )
+@click.option(
+    "--receipts-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    envvar="PARITY_RECEIPTS_DIR",
+    default=None,
+    help="Merge fresh *.json receipts from this directory (env: PARITY_RECEIPTS_DIR).",
+)
+@click.option(
+    "--receipts-max-age-hours",
+    default=24.0,
+    type=float,
+    show_default=True,
+    help="Skip receipts older than this (finite, > 0).",
+)
 @click.option("--surface", "surfaces", multiple=True, help="Restrict execution to specific surface ID(s).")
 @click.option("--journey", "journeys", multiple=True, help="Restrict execution to specific journey ID(s) or slug(s).")
 @click.option("--expected-version", default=None, help="Optional expected host version (flags version mismatch as DRIFT).")
@@ -917,6 +934,8 @@ def parity_run(
     spec_path: Path,
     target_entries: tuple[str, ...],
     results_files: tuple[Path, ...],
+    receipts_dir: Path | None,
+    receipts_max_age_hours: float,
     surfaces: tuple[str, ...],
     journeys: tuple[str, ...],
     expected_version: str | None,
@@ -965,6 +984,8 @@ def parity_run(
             expected_version=expected_version,
             timeout_s=timeout_s,
             require_complete_tier1_coverage=strict_coverage,
+            receipts_dir=receipts_dir,
+            receipts_max_age_hours=receipts_max_age_hours,
         )
         if output_dir is not None:
             write_parity_report_artifacts(report, output_dir)
@@ -978,6 +999,143 @@ def parity_run(
 
     if report.release_gate_decision == "block":
         raise click.exceptions.Exit(1)
+
+
+def _receipt_options(command):
+    """Options shared by the receipt producers."""
+    for option in reversed(
+        [
+            click.argument("spec_path", type=click.Path(exists=True, dir_okay=False, path_type=Path)),
+            click.option("--surface", "surface_id", required=True, help="Surface ID from the spec."),
+            click.option("--expected-version", required=True, help="Exact release version under test."),
+            click.option("--output", type=click.Path(dir_okay=False, path_type=Path), help="Receipt file to write."),
+            click.option(
+                "--receipts-dir",
+                type=click.Path(file_okay=False, path_type=Path),
+                help="Write <journey>-<surface>.json here (for `parity run --receipts-dir`).",
+            ),
+        ]
+    ):
+        command = option(command)
+    return command
+
+
+def _emit_receipt(receipt: dict, output: Path | None, receipts_dir: Path | None) -> None:
+    """Write and print a receipt; exit 0 PASS, 1 FAIL/DRIFT, 2 UNAVAILABLE."""
+    from .parity_receipts import write_receipt
+
+    cell = receipt["results"][0]
+    # One file per cell, so a rerun replaces the previous result.
+    per_cell = receipts_dir / f"{cell['journey_id'].lower()}-{cell['surface_id']}.json" if receipts_dir else None
+    for dest in (output, per_cell):
+        if dest is not None:
+            write_receipt(receipt, dest)
+    click.echo(json.dumps(receipt, indent=2))
+    status = cell["status"]
+    if status != "PASS":
+        raise click.exceptions.Exit(2 if status == "UNAVAILABLE" else 1)
+
+
+@parity.command("produce-j1")
+@_receipt_options
+@click.option(
+    "--verify-cmd",
+    help="Command run INSIDE the guest; must exit 0 and print the installed version. Quoted like a shell line.",
+)
+@click.option("--baseline", help="Sandbox baseline name (default: newest eligible clean baseline).")
+@click.option("--network", type=click.Choice(["none", "internet-only"]), default="none", show_default=True)
+@click.option(
+    "--windows-export",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="Ingest a `sandbox-computer windows-sandbox --action export` staging directory.",
+)
+@click.option("--sandbox-bin", default="sandbox-computer", show_default=True)
+@click.option("--timeout", "timeout_s", default=600.0, type=float, show_default=True, help="Guest command timeout.")
+def parity_produce_j1(
+    spec_path: Path,
+    surface_id: str,
+    expected_version: str,
+    output: Path | None,
+    receipts_dir: Path | None,
+    verify_cmd: str | None,
+    baseline: str | None,
+    network: str,
+    windows_export: Path | None,
+    sandbox_bin: str,
+    timeout_s: float,
+) -> None:
+    """Produce a J1 clean-room sandbox receipt (guest cleanup attempted; unconfirmed cleanup prevents PASS)."""
+    from .parity import load_parity_spec
+    from .parity_receipts import produce_j1_sandbox_receipt
+
+    # Turn SIGTERM/SIGHUP into an exception so guest cleanup is still attempted.
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda signum, _frame: sys.exit(128 + signum))
+    try:
+        receipt = produce_j1_sandbox_receipt(
+            load_parity_spec(spec_path),
+            surface_id,
+            expected_version=expected_version,
+            verify_argv=shlex.split(verify_cmd) if verify_cmd else None,
+            baseline=baseline,
+            network=network,
+            windows_export=windows_export,
+            sandbox_bin=sandbox_bin,
+            timeout_s=timeout_s,
+        )
+        _emit_receipt(receipt, output, receipts_dir)
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@parity.command("produce-j3")
+@_receipt_options
+@click.option("--target", help="Run a new check-software against this URL (web) or target description (native).")
+@click.option(
+    "--from-jsonl",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Convert a finished check's events.jsonl (in its check directory) without re-running the model.",
+)
+@click.option("--print-request", is_flag=True, help="Only print the check-software request to use.")
+@click.option("--checks-directory", type=click.Path(file_okay=False, path_type=Path), help="reality-check storage.")
+@click.option("--reality-check-bin", default="reality-check", show_default=True)
+@click.option("--timeout", "timeout_s", default=1800.0, type=float, show_default=True, help="Check timeout.")
+def parity_produce_j3(
+    spec_path: Path,
+    surface_id: str,
+    expected_version: str,
+    output: Path | None,
+    receipts_dir: Path | None,
+    target: str | None,
+    from_jsonl: Path | None,
+    print_request: bool,
+    checks_directory: Path | None,
+    reality_check_bin: str,
+    timeout_s: float,
+) -> None:
+    """Produce a J3 Reality Check receipt (model-backed only with --target)."""
+    from .parity import load_parity_spec
+    from .parity_receipts import build_j3_request, produce_j3_reality_check_receipt
+
+    try:
+        spec = load_parity_spec(spec_path)
+        if print_request:
+            click.echo(build_j3_request(spec, surface_id))
+            return
+        receipt = produce_j3_reality_check_receipt(
+            spec,
+            surface_id,
+            expected_version=expected_version,
+            target=target,
+            from_jsonl=from_jsonl,
+            checks_directory=checks_directory,
+            reality_check_bin=reality_check_bin,
+            timeout_s=timeout_s,
+        )
+        _emit_receipt(receipt, output, receipts_dir)
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @parity.command("check-gate")

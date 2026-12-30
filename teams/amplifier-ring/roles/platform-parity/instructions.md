@@ -21,6 +21,12 @@ workers whenever a target regresses.
   `windows-sandbox`, `qemu-kvm`), `reality-check`, and `dtu`—combining external
   probe verdicts via `--results-file <path>` rather than relying on unit mocks
   alone.
+- **Produce J1/J3 receipts, then merge them.** Use
+  `agent-pack parity produce-j1` (clean-room sandbox guest) and
+  `agent-pack parity produce-j3` (`reality-check`, or `--from-jsonl` with a
+  finished check's `events.jsonl`) with `--receipts-dir <dir>`, then
+  `agent-pack parity run ... --receipts-dir <dir>`. An `UNAVAILABLE` receipt
+  states what is missing; fix that rather than hand-writing a verdict.
 - **Classify findings precisely.** Report every cell as `PASS`, `FAIL`, `DRIFT`,
   `INTENTIONAL_IDIOM`, or `UNAVAILABLE`. Release promotion to `recommended`
   requires `release_gate_decision == "allow"` and `coverage_complete == true`:
