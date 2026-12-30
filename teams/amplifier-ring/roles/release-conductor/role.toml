@@ -18,7 +18,7 @@ prohibitions = [
   "no-overriding-user-sentinel-veto",
   "no-direct-policy-overwrite",
 ]
-capabilities = ["work-tracker", "github", "release-channels", "reach-diagnostics"]
+capabilities = ["work-tracker", "github", "release-channels", "reach-diagnostics", "parity-matrix"]
 can_veto = false
 can_escalate_to_human = false
 resolve_handback_eligible = false

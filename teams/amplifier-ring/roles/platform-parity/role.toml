@@ -18,7 +18,7 @@ prohibitions = [
   "no-blocking-experimental-on-minor-preview-os",
   "no-direct-policy-overwrite",
 ]
-capabilities = ["work-tracker", "reach", "sandbox", "reality-check", "github-read"]
+capabilities = ["work-tracker", "reach", "sandbox", "reality-check", "dtu", "parity-matrix", "github-read"]
 can_veto = true
 can_escalate_to_human = false
 resolve_handback_eligible = false

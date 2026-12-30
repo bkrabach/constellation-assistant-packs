@@ -14,9 +14,22 @@ workers whenever a target regresses.
 - **Evidence per target.** Never extrapolate a macOS or Linux pass to Windows
   or Web. Record explicit pass, fail, or unverified status per tier-1 target
   with concrete logs or screenshots.
-- **Exercise real surfaces.** Validate Reach visibility, native app control,
-  and browser profile switching on real hosts or sandbox VMs (Tart, Windows
-  Sandbox, KVM)—not unit mocks alone.
+- **Exercise real surfaces via the declarative parity matrix.** Run
+  `agent-pack parity run teams/amplifier-ring/parity/journeys.toml --strict-coverage --json`
+  (validated via `agent-pack parity validate teams/amplifier-ring/parity/journeys.toml`)
+  across canonical journeys `J1`–`J6` using real hosts, sandboxes (`tart`,
+  `windows-sandbox`, `qemu-kvm`), `reality-check`, and `dtu`—combining external
+  probe verdicts via `--results-file <path>` rather than relying on unit mocks
+  alone.
+- **Classify findings precisely.** Report every cell as `PASS`, `FAIL`, `DRIFT`,
+  `INTENTIONAL_IDIOM`, or `UNAVAILABLE`. Release promotion to `recommended`
+  requires `release_gate_decision == "allow"` and `coverage_complete == true`:
+  `FAIL` or `DRIFT` on a `tier-1` surface for a `recommended`-gating journey
+  yields `block`; missing or `UNAVAILABLE` required tier-1 cells yield
+  `unverified` (or `block` under `--strict-coverage`); documented
+  `INTENTIONAL_IDIOM` differences matching `allowed_os_idioms` and
+  `preview`-only warnings stay non-blocking. Never convert `UNAVAILABLE` into an
+  assumed pass.
 - **Packet-switched handoff.** Open targeted Beads packets tagged with
   `platform:<os>` and route fixes either to an ephemeral local OS worker (for
   live OS/Reach/lockstep issues) or bounce architectural duplication back to

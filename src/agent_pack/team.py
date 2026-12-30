@@ -8,6 +8,7 @@ import tomllib
 from typing import Any
 
 from .pack import substitute_vars
+from .parity import ParitySpec, load_parity_spec
 
 _ROLE_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,40}$")
 _BEADS_PROJECT_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}$")
@@ -55,6 +56,7 @@ class LoadedTeamPack:
     surfaces: dict[str, Any]
     sweeps: list[dict[str, Any]]
     roles: dict[str, TeamRole]
+    parity_spec: ParitySpec | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -270,6 +272,14 @@ def load_team_pack(team_dir: Path) -> LoadedTeamPack:
     _validate_work_plane_and_governance(work_plane, governance, roles)
     sweeps = _validate_sweeps(raw.get("sweeps"), roles)
 
+    parity_spec: ParitySpec | None = None
+    parity_rel = raw.get("parity_spec")
+    if parity_rel is not None:
+        if not isinstance(parity_rel, str) or not parity_rel.strip():
+            raise ValueError(f"parity_spec in {manifest_path} must be a non-empty relative path string")
+        parity_path = _resolve_within(resolved, parity_rel.strip(), "parity_spec")
+        parity_spec = load_parity_spec(parity_path)
+
     return LoadedTeamPack(
         id=team_id,
         name=team_name,
@@ -284,6 +294,7 @@ def load_team_pack(team_dir: Path) -> LoadedTeamPack:
         surfaces=dict(raw.get("surfaces") or {}),
         sweeps=sweeps,
         roles=roles,
+        parity_spec=parity_spec,
         raw=raw,
     )
 
@@ -330,7 +341,7 @@ def render_role_instructions(
 
 def team_summary_dict(team: LoadedTeamPack) -> dict[str, Any]:
     """Return a clean JSON-serializable summary of a loaded Team Pack."""
-    return {
+    summary: dict[str, Any] = {
         "id": team.id,
         "name": team.name,
         "version": team.version,
@@ -359,3 +370,11 @@ def team_summary_dict(team: LoadedTeamPack) -> dict[str, Any]:
             for r in team.roles.values()
         ],
     }
+    if team.parity_spec is not None:
+        summary["parity_spec"] = {
+            "id": team.parity_spec.id,
+            "path": str(team.parity_spec.spec_path.relative_to(team.team_dir)),
+            "surfaces": len(team.parity_spec.surfaces),
+            "journeys": len(team.parity_spec.journeys),
+        }
+    return summary

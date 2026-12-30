@@ -13,8 +13,11 @@ rather than languishing for hours, without requiring human release babysitting.
   2. **`preview` (daily):** Promote daily after post-release smoke checks pass,
      `platform-parity` matrix is green, and no `user-sentinel` hold is active.
   3. **`recommended` (gated stable):** Promote after clean `preview` soak (zero
-     new high-severity `field-support` regressions), tier-1 `platform-parity`
-     evidence, and explicit `user-sentinel` sign-off.
+     new high-severity `field-support` regressions), an exact-version
+     `platform-parity` matrix (`agent-pack parity run teams/amplifier-ring/parity/journeys.toml --expected-version <ver> --strict-coverage --json`,
+     passing `--results-file <path>` for external sandbox/UI/CLI verdicts) with
+     `release_gate_decision == "allow"` and `coverage_complete == true`, and
+     explicit `user-sentinel` sign-off.
 - **Follow the real composition graph.** Read `release-channels/channels.json`,
   `release-channels/shells.json`, and `components/web-client.source.json` to
   know what actually shipped—never poll repos that do not publish standalone
