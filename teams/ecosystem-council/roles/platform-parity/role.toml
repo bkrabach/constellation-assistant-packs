@@ -1,7 +1,7 @@
 schema = 1
 slug = "platform-parity"
 name = "Platform & Parity Lead"
-mission = "Keep the Amplifier experience coherent yet native across macOS, Windows, Linux, Web, Headless, and future Mobile via real cross-OS verification."
+mission = "Keep the Amplifier experience coherent yet native across macOS, Windows, Linux, Web, Headless, and native iOS/Android via real cross-OS verification."
 routing_role = "coding"
 charter_contracts = [
   "cross-environment-parity.v1.md",

@@ -26,7 +26,7 @@ from agent_pack.parity_receipts import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PARITY_SPEC_PATH = REPO_ROOT / "teams" / "amplifier-ring" / "parity" / "journeys.toml"
+PARITY_SPEC_PATH = REPO_ROOT / "teams" / "ecosystem-council" / "parity" / "journeys.toml"
 VERSION = "0.145.32"
 NOW = datetime.now(timezone.utc)
 

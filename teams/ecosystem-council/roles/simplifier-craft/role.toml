@@ -1,7 +1,7 @@
 schema = 1
 slug = "simplifier-craft"
 name = "Simplifier & Craft"
-mission = "Relentlessly reduce complexity, code bloat, slow/redundant tests, storage/perf drag, and AppSec/dependency debt across the ring."
+mission = "Relentlessly reduce complexity, code bloat, slow/redundant tests, storage/perf drag, and AppSec/dependency debt across the ecosystem."
 routing_role = "coding"
 charter_contracts = [
   "minimalism-and-craft.v1.md",
