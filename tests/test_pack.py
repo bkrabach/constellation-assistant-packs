@@ -59,7 +59,7 @@ class PackLayeringTests(unittest.TestCase):
             ("hardcoded Windows user path", re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+")),
             ("hardcoded corporate email", re.compile(r"[A-Za-z0-9._%+-]+@microsoft\.com", re.IGNORECASE)),
             ("hardcoded GUID / tenant ID", re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)),
-            ("hardcoded Slack workspace/user/channel ID", re.compile(r"\b[UDCG][A-Z0-9]{9,12}\b")),
+            ("hardcoded Slack workspace/user/channel ID", re.compile(r"\b(?!UNAVAILABLE\b)[UDCG][A-Z0-9]{9,12}\b")),
             ("hardcoded deployment URL", re.compile(r"\.(?:azurecontainerapps\.io|sharepoint\.com)\b", re.IGNORECASE)),
         )
         for path in REPO_ROOT.rglob("*"):

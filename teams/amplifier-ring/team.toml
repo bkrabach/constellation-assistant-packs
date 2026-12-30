@@ -3,6 +3,7 @@ id = "amplifier-ring"
 name = "Amplifier Product Ring Constellation"
 version = "0.1.0"
 charter = "charter"
+parity_spec = "parity/journeys.toml"
 
 repos = [
   "microsoft/amplifier-unified",

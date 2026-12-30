@@ -1,0 +1,266 @@
+schema = 1
+id = "amplifier-ring-parity"
+version = "0.1.0"
+description = "Cross-environment parity matrix separating shared invariants from intentional OS idioms across tier-1 and preview surfaces."
+
+[[surfaces]]
+id = "macos-arm64"
+name = "macOS (Apple Silicon)"
+os = "macos"
+arch = "arm64"
+tier = "tier-1"
+sandbox_backend = "tart"
+idioms = [
+  "menu-bar-status-item",
+  "cmd-shortcuts",
+  "keychain-credentials",
+  "dmg-or-pkg-updater",
+]
+
+[[surfaces]]
+id = "windows-x86_64"
+name = "Windows (x64)"
+os = "windows"
+arch = "x86_64"
+tier = "tier-1"
+sandbox_backend = "windows-sandbox"
+idioms = [
+  "system-tray-icon",
+  "ctrl-shortcuts",
+  "credential-manager",
+  "msix-or-exe-installer",
+]
+
+[[surfaces]]
+id = "linux-x86_64"
+name = "Linux (x64)"
+os = "linux"
+arch = "x86_64"
+tier = "tier-1"
+sandbox_backend = "qemu-kvm"
+idioms = [
+  "systemd-user-service",
+  "ctrl-shortcuts",
+  "webkitgtk-or-native-shell",
+  "deb-or-tarball-installer",
+]
+
+[[surfaces]]
+id = "web"
+name = "Web Client"
+os = "web"
+arch = "noarch"
+tier = "tier-1"
+sandbox_backend = "dtu-browser"
+idioms = [
+  "browser-tabs-and-shortcuts",
+  "https-origin-auth",
+  "no-native-tray",
+]
+
+[[surfaces]]
+id = "headless-cli"
+name = "Headless CLI / Host"
+os = "linux"
+arch = "x86_64"
+tier = "tier-1"
+sandbox_backend = "dtu-container"
+idioms = [
+  "stdout-json-and-exit-codes",
+  "systemd-or-cli-lifecycle",
+  "no-gui-chrome",
+]
+
+[[surfaces]]
+id = "macos-x86_64"
+name = "macOS (Intel x64)"
+os = "macos"
+arch = "x86_64"
+tier = "preview"
+sandbox_backend = "none"
+idioms = [
+  "menu-bar-status-item",
+  "cmd-shortcuts",
+  "keychain-credentials",
+]
+
+[[surfaces]]
+id = "windows-arm64"
+name = "Windows (ARM64)"
+os = "windows"
+arch = "arm64"
+tier = "preview"
+sandbox_backend = "windows-sandbox"
+idioms = [
+  "system-tray-icon",
+  "ctrl-shortcuts",
+  "credential-manager",
+]
+
+[[surfaces]]
+id = "linux-arm64"
+name = "Linux (ARM64)"
+os = "linux"
+arch = "arm64"
+tier = "preview"
+sandbox_backend = "qemu-kvm"
+idioms = [
+  "systemd-user-service",
+  "ctrl-shortcuts",
+]
+
+[[surfaces]]
+id = "responsive-mobile"
+name = "Responsive / Mobile Viewport"
+os = "web"
+arch = "noarch"
+tier = "preview"
+sandbox_backend = "dtu-browser"
+idioms = [
+  "narrow-viewport-drawer",
+  "touch-targets",
+  "no-hover-only-controls",
+]
+
+[[journeys]]
+id = "J1"
+slug = "install-upgrade-lifecycle"
+title = "Install, Upgrade, and Daemon/Tray Lifecycle"
+probe_kind = "sandbox-journey"
+release_gate = "recommended"
+surfaces = [
+  "macos-arm64",
+  "windows-x86_64",
+  "linux-x86_64",
+  "headless-cli",
+  "macos-x86_64",
+  "windows-arm64",
+  "linux-arm64",
+]
+shared_invariants = [
+  "Clean installation completes without manual workarounds.",
+  "In-place upgrade preserves user state, settings, and workspaces.",
+  "Host daemon starts cleanly and responds healthy on /api/health.",
+]
+allowed_os_idioms = [
+  "macOS uses app bundle, launchd user agent, and menu-bar status item.",
+  "Windows uses thin installer/updater, background service/process, and system tray icon.",
+  "Linux uses systemd user unit and desktop entry or tray indicator.",
+  "Headless CLI manages lifecycle via CLI/systemd with no tray or GUI window.",
+]
+
+[journeys.surface_probes]
+headless-cli = "dtu-cli"
+
+[[journeys]]
+id = "J2"
+slug = "auth-health-storage"
+title = "First-Run Auth, /api/health, and Storage Bounds"
+probe_kind = "reach-diagnostics"
+release_gate = "recommended"
+surfaces = [
+  "macos-arm64",
+  "windows-x86_64",
+  "linux-x86_64",
+  "web",
+  "headless-cli",
+]
+shared_invariants = [
+  "Host /api/health returns HTTP 200 ok with the expected release version.",
+  "Host service status reports running with no secret material in logs or diagnostics.",
+  "State, cache, and log directories remain bounded with private permissions.",
+]
+allowed_os_idioms = [
+  "Each OS uses its native credential storage and standard application data directories.",
+  "Web client relies on HTTPS origin authentication without a local host service.",
+]
+
+[journeys.surface_probes]
+web = "reality-check"
+headless-cli = "dtu-cli"
+
+[[journeys]]
+id = "J3"
+slug = "core-chat-canvas-media"
+title = "Core Chat, Canvas, and Media Attachments"
+probe_kind = "reality-check"
+release_gate = "recommended"
+surfaces = [
+  "macos-arm64",
+  "windows-x86_64",
+  "linux-x86_64",
+  "web",
+  "responsive-mobile",
+]
+shared_invariants = [
+  "Sending a chat turn streams a complete response without UI freezes or console errors.",
+  "Canvas renders interactive HTML, Markdown, and diagram artifacts cleanly.",
+  "Image and file attachments upload and preview inline without requiring downloads.",
+]
+allowed_os_idioms = [
+  "File attachment prompts use each platform's native file chooser dialog.",
+  "Webview engines (WKWebView, WebView2, WebKitGTK, browser) follow local font and scrollbar rendering.",
+]
+
+[[journeys]]
+id = "J4"
+slug = "reach-device-control"
+title = "Reach Local and Remote Device Control"
+probe_kind = "reach-diagnostics"
+release_gate = "recommended"
+surfaces = [
+  "macos-arm64",
+  "windows-x86_64",
+  "linux-x86_64",
+]
+shared_invariants = [
+  "Reach helper daemon is running, reachable, and reports structured diagnostics.",
+  "Silent system.diagnostics succeeds without stealing foreground focus or opening windows.",
+  "Desktop/browser target discovery and profile selection behave consistently.",
+]
+allowed_os_idioms = [
+  "macOS requires signed/notarized binary and TCC Accessibility/Screen Recording grants.",
+  "Windows respects active desktop session boundaries and silent background swap.",
+  "Linux adapts to X11 or Wayland compositor capabilities.",
+]
+
+[[journeys]]
+id = "J5"
+slug = "shortcuts-notifications-idioms"
+title = "Shortcuts, Notifications, and Native OS Idioms"
+probe_kind = "reality-check"
+release_gate = "advisory"
+surfaces = [
+  "macos-arm64",
+  "windows-x86_64",
+  "linux-x86_64",
+  "web",
+]
+shared_invariants = [
+  "Primary navigation, new-session, and stop shortcuts execute reliably.",
+  "Completion and approval notifications appear cleanly without disrupting active focus.",
+  "Window title, menus, and dialogs respect host light/dark theme settings.",
+]
+allowed_os_idioms = [
+  "macOS binds primary shortcuts to Cmd and uses native menu bar and Notification Center.",
+  "Windows and Linux bind primary shortcuts to Ctrl and use native desktop notifications.",
+  "Web follows browser shortcut reservations and Web Notification permissions.",
+]
+
+[[journeys]]
+id = "J6"
+slug = "responsive-mobile-readiness"
+title = "Responsive and Mobile-Width Readiness"
+probe_kind = "reality-check"
+release_gate = "advisory"
+surfaces = [
+  "web",
+  "responsive-mobile",
+]
+shared_invariants = [
+  "No unintended horizontal overflow or clipped primary actions at narrow mobile viewports.",
+  "Composer, message stream, and Canvas views remain legible and usable on small screens.",
+]
+allowed_os_idioms = [
+  "Narrow viewports collapse sidebars into slide-over drawers while desktop retains persistent panes.",
+]

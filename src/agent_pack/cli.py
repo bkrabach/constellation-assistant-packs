@@ -737,17 +737,29 @@ def team_validate(team_dir: Path, as_json: bool) -> None:
         raise click.exceptions.Exit(1)
     loaded = load_team_pack(team_dir)
     if as_json:
-        click.echo(json.dumps({
+        payload = {
             "ok": True,
             "id": loaded.id,
             "version": loaded.version,
             "roles": list(loaded.roles.keys()),
             "contracts": sorted(loaded.charter.contracts.keys()),
-        }, indent=2))
+        }
+        if loaded.parity_spec is not None:
+            payload["parity_spec"] = {
+                "id": loaded.parity_spec.id,
+                "surfaces": len(loaded.parity_spec.surfaces),
+                "journeys": len(loaded.parity_spec.journeys),
+            }
+        click.echo(json.dumps(payload, indent=2))
     else:
+        parity_note = (
+            f", {len(loaded.parity_spec.journeys)} parity journey(s)"
+            if loaded.parity_spec is not None
+            else ""
+        )
         click.echo(
             f"[OK] {loaded.id} v{loaded.version}: {len(loaded.roles)} role(s), "
-            f"{len(loaded.charter.contracts)} contract(s), {len(loaded.sweeps)} sweep(s)."
+            f"{len(loaded.charter.contracts)} contract(s), {len(loaded.sweeps)} sweep(s){parity_note}."
         )
 
 
@@ -789,3 +801,158 @@ def team_render(team_dir: Path, role_slug: str, no_charter: bool) -> None:
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(text, nl=False)
+
+
+@main.group()
+def parity() -> None:
+    """Validate, inspect, and execute Cross-Environment Parity matrices."""
+
+
+@parity.command("validate")
+@click.argument("spec_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON validation result.")
+def parity_validate(spec_path: Path, as_json: bool) -> None:
+    """Validate a declarative cross-environment parity journey spec."""
+    from .parity import load_parity_spec, validate_parity_spec
+
+    errors = validate_parity_spec(spec_path)
+    if errors:
+        if as_json:
+            click.echo(json.dumps({"ok": False, "spec_path": str(spec_path.resolve()), "errors": errors}, indent=2))
+        else:
+            for err in errors:
+                click.echo(f"  [FAIL] {err}")
+        raise click.exceptions.Exit(1)
+
+    loaded = load_parity_spec(spec_path)
+    tier1_count = sum(1 for s in loaded.surfaces.values() if s.tier == "tier-1")
+    preview_count = sum(1 for s in loaded.surfaces.values() if s.tier == "preview")
+    if as_json:
+        click.echo(json.dumps({
+            "ok": True,
+            "id": loaded.id,
+            "version": loaded.version,
+            "tier1_surfaces": tier1_count,
+            "preview_surfaces": preview_count,
+            "journeys": [j.id for j in loaded.journeys],
+        }, indent=2))
+    else:
+        click.echo(
+            f"[OK] {loaded.id} v{loaded.version}: {tier1_count} tier-1 + {preview_count} preview surface(s), "
+            f"{len(loaded.journeys)} journey(s)."
+        )
+
+
+@parity.command("show")
+@click.argument("spec_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON summary.")
+def parity_show(spec_path: Path, as_json: bool) -> None:
+    """Show surfaces, tiers, and canonical journeys declared in a parity spec."""
+    from .parity import load_parity_spec, parity_spec_summary_dict
+
+    try:
+        loaded = load_parity_spec(spec_path)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(parity_spec_summary_dict(loaded), indent=2))
+        return
+
+    click.echo(f"Spec:     {loaded.id} v{loaded.version}")
+    if loaded.description:
+        click.echo(f"Summary:  {loaded.description}")
+    click.echo("Surfaces:")
+    for s in loaded.surfaces.values():
+        click.echo(f"  - {s.id:20s} tier={s.tier:8s} os={s.os:8s} arch={s.arch:8s} backend={s.sandbox_backend}")
+    click.echo("Journeys:")
+    for j in loaded.journeys:
+        click.echo(
+            f"  - {j.id:4s} {j.slug:30s} gate={j.release_gate:11s} probe={j.probe_kind:18s} "
+            f"surfaces={len(j.surfaces)}"
+        )
+
+
+@parity.command("run")
+@click.argument("spec_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "--target-map",
+    "target_entries",
+    multiple=True,
+    help="Map a surface ID to a probe target as SURFACE=TARGET (repeatable, e.g. linux-x86_64=local).",
+)
+@click.option(
+    "--results-file",
+    "results_files",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Load external structured cell verdicts from JSON file(s) (repeatable; e.g. sandbox-journey, reality-check, dtu-cli).",
+)
+@click.option("--surface", "surfaces", multiple=True, help="Restrict execution to specific surface ID(s).")
+@click.option("--journey", "journeys", multiple=True, help="Restrict execution to specific journey ID(s) or slug(s).")
+@click.option("--expected-version", default=None, help="Optional expected host version (flags version mismatch as DRIFT).")
+@click.option("--reach-bin", default="amplifier-reach", show_default=True, help="Executable name or path for reach-diagnostics probes.")
+@click.option(
+    "--timeout",
+    "timeout_s",
+    default=30.0,
+    type=float,
+    show_default=True,
+    help="Per-probe command timeout in seconds (finite, 0 < timeout <= 300).",
+)
+@click.option("--strict-coverage", is_flag=True, help="Block release gate if any required tier-1 recommended cell is missing or UNAVAILABLE.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON report.")
+@click.option("--markdown", "as_markdown", is_flag=True, help="Emit concise Markdown parity matrix (default).")
+def parity_run(
+    spec_path: Path,
+    target_entries: tuple[str, ...],
+    results_files: tuple[Path, ...],
+    surfaces: tuple[str, ...],
+    journeys: tuple[str, ...],
+    expected_version: str | None,
+    reach_bin: str,
+    timeout_s: float,
+    strict_coverage: bool,
+    as_json: bool,
+    as_markdown: bool,
+) -> None:
+    """Execute the cross-environment parity matrix and emit a release-gate report."""
+    from .parity import (
+        load_external_results,
+        load_parity_spec,
+        parity_report_dict,
+        parse_target_map,
+        render_parity_markdown,
+        run_parity_matrix,
+    )
+
+    if as_json and as_markdown:
+        raise click.UsageError("Choose at most one of --json or --markdown.")
+
+    try:
+        spec = load_parity_spec(spec_path)
+        target_map = parse_target_map(target_entries)
+        external_results = []
+        for rf in results_files:
+            external_results.extend(load_external_results(rf, spec))
+        report = run_parity_matrix(
+            spec,
+            target_map=target_map,
+            surface_filter=surfaces or None,
+            journey_filter=journeys or None,
+            external_results=external_results or None,
+            reach_bin=reach_bin,
+            expected_version=expected_version,
+            timeout_s=timeout_s,
+            require_complete_tier1_coverage=strict_coverage,
+        )
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(parity_report_dict(report), indent=2))
+    else:
+        click.echo(render_parity_markdown(report), nl=False)
+
+    if report.release_gate_decision == "block":
+        raise click.exceptions.Exit(1)
