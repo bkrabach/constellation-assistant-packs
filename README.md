@@ -75,8 +75,38 @@ agent-pack parity run <spec.toml> [options]   # Run parity probes / --results-fi
 agent-pack parity check-gate <spec.toml> <report.json> --expected-version <ver>  # Re-verify a saved report against spec, version, and freshness
 agent-pack parity produce-j1 <spec.toml> --surface <id> --expected-version <ver>  # Clean-room sandbox receipt (guest cleanup attempted)
 agent-pack parity produce-j3 <spec.toml> --surface <id> --expected-version <ver>  # Reality Check receipt (run or convert a finished check)
+agent-pack worker validate-config <worker.toml>           # Check a worker config without claiming anything
+agent-pack worker run <worker.toml> [--once] [--max-items N]  # Claim and work ready items
 ```
 
 > **Receipts:** producers write `0600` JSON (`--output` / `--receipts-dir`) and exit `0` (`PASS`), `1` (`FAIL`/`DRIFT`), or `2` (`UNAVAILABLE`). J1 sets `clean_room_verified` only when `--verify-cmd` exits `0` inside a freshly acquired guest (or an intact `--windows-export`) and prints the expected version; guest cleanup is attempted, and unconfirmed destruction prevents `PASS`. J3 is model-assessed: it passes only on an explicit `PARITY-VERDICT` line (see `produce-j3 --print-request`) with the observed version, an exit `0` live run or a single terminal event, and every cited `evidence/` file present in the check directory (convert that directory's `events.jsonl`, which keeps its original timestamp). `parity run --receipts-dir <dir>` (or `PARITY_RECEIPTS_DIR`) merges fresh receipts for the same spec and version; the newest valid receipt per cell wins, they never override `--results-file` or a mapped live probe, and skipped files are listed under `receipt_warnings`.
 
 > **Parity report artifacts & gate honesty:** `agent-pack parity run --output-dir <dir>` atomically writes `0600` `parity-<tag>.json` and `parity-<tag>.md` artifacts. `agent-pack parity check-gate` binds the report to the canonical `<spec.toml>`, re-evaluates every cell via the spec (catching deleted cells, relabelled tiers/gates, unknown statuses, version mismatches, and stale `generated_at` timestamps beyond `--max-age-hours`, default `24`), and exits `0` (`allow`), `1` (`block`), or `2` (`unverified`). Unsigned local JSON reports cannot prevent deliberate full fabrication without external cryptographic signing or attestation.
+
+## Scoped Autonomous Worker
+
+`agent-pack worker run` claims one ready work-tracker item, runs one ACP turn with `agent-runtime` in a fresh local clone, saves any work to a new branch in the source repository, and settles the item.
+
+```toml
+project = "my_project"
+actor = "autonomous-worker"
+runtime_bin = "/path/to/agent-runtime"
+runtime_home = "/path/to/worker-runtime"          # holds runtime.json; outside its workspace
+worktree_root = "/path/to/worker-workspace/runs"  # inside the runtime.json workspace
+activity_feed_path = "activity.jsonl"             # optional, 0600
+# api_key_file = "model-key"                      # optional, 0600
+default_route = "main"
+
+[[routes]]
+name = "main"
+repo_path = "/path/to/project"                    # outside the runtime workspace
+mode = "auto"                                     # auto (sandbox writes) | ask | read_only
+```
+
+| Result of the turn | Item |
+| --- | --- |
+| Finished (`end_turn`) | resolved, naming the saved branch |
+| Reply has a line starting `BLOCKED:` / `NEEDS_HUMAN:`, no matching route, or a forbidden repository | blocked with the reason (`amplifier-work-tracker block --clear` to requeue) |
+| Crash, timeout or stop | released to ready; blocked after 3 failures in one worker process |
+
+`resolved` means the agent reported success. The worker does not review, test, push or merge the branch. With the runtime's default isolated command network the agent cannot push or open pull requests, and its commands see only its workspace and system programs. `amplifier-core` is always forbidden; `forbidden_repos` can only add to that list. A clone is used rather than `git worktree`, because the sandbox cannot read Git data outside its workspace.
