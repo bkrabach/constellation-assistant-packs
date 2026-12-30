@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ from .node_runtime import (
     MIN_NODE_MAJOR,
     ConfiguredNodeProbe,
     ResolvedNode,
+    _is_absolute_path,
     is_executable_file,
     is_valid_executable_path,
     probe_configured_node_version,
@@ -1453,6 +1455,43 @@ def enabled_node_dependent_sidecars(
     return required
 
 
+def resolve_workiq_tokens_file(ucfg: dict[str, Any], platform: str) -> Path | None:
+    """Validate and expand optional `[integrations.workiq_config].tokens_file`.
+
+    Returns `None` when omitted (preserving the default single `--token-file` path).
+    Raises `ValueError` for non-string, empty/whitespace, control-character, traversal,
+    or non-absolute paths.
+    """
+    if "tokens_file" not in ucfg or ucfg["tokens_file"] is None:
+        return None
+    raw = ucfg["tokens_file"]
+    if not isinstance(raw, str):
+        raise ValueError("[integrations.workiq_config].tokens_file must be a path string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(
+            "[integrations.workiq_config].tokens_file must not contain control characters or newlines"
+        )
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError(
+            "[integrations.workiq_config].tokens_file is set but empty; provide an absolute path or omit the key"
+        )
+    if platform == "windows" and '"' in stripped:
+        raise ValueError(
+            "[integrations.workiq_config].tokens_file must not contain double quotes on Windows"
+        )
+    if ".." in re.split(r"[/\\]", stripped):
+        raise ValueError(
+            f"[integrations.workiq_config].tokens_file must not contain '..' traversal segments: {raw!r}"
+        )
+    expanded = Path(stripped).expanduser()
+    if not _is_absolute_path(expanded, windows=(platform == "windows")):
+        raise ValueError(
+            f"[integrations.workiq_config].tokens_file must be an absolute path (or start with '~/'): {raw!r}"
+        )
+    return expanded
+
+
 @dataclass
 class _SidecarRuntimePreflight:
     wiq_managed: bool
@@ -1463,6 +1502,7 @@ class _SidecarRuntimePreflight:
     host_node_cache: dict[str, ResolvedNode | None]
     configured_node_cache: dict[str, ConfiguredNodeProbe]
     notes: list[str]
+    wiq_tokens_file: Path | None = None
 
 
 def _resolve_sidecar_node_bin(
@@ -1561,9 +1601,28 @@ def _preflight_sidecar_runtimes(
     wiq_js_path: Path | None = None
     wiq_native_bin: Path | None = None
     wiq_explicit_bin = False
+    wiq_tokens_file: Path | None = None
     if wiq_managed:
         wiq_spec = rendered.sidecars["workiq"]
         wiq_ucfg = wiq_spec["user_config"]
+        wiq_tokens_file = resolve_workiq_tokens_file(wiq_ucfg, platform)
+        if wiq_tokens_file is not None:
+            if wiq_tokens_file.is_dir():
+                raise ValueError(
+                    f"[integrations.workiq_config].tokens_file must point to a file, not a directory: {wiq_tokens_file}"
+                )
+            if not wiq_tokens_file.is_file():
+                notes.append(
+                    f"Configured [integrations.workiq_config].tokens_file ({wiq_tokens_file}) does not exist yet; "
+                    "create it (mode 0600) before starting the WorkIQ bridge."
+                )
+            elif os.name == "posix" and platform != "windows":
+                mode = stat.S_IMODE(wiq_tokens_file.stat().st_mode)
+                if mode & 0o077:
+                    notes.append(
+                        f"Configured [integrations.workiq_config].tokens_file ({wiq_tokens_file}) has overly permissive "
+                        f"mode {mode:04o}; restrict permissions with `chmod 600`."
+                    )
         wiq_js_path, wiq_native_bin, wiq_explicit_bin = _resolve_effective_workiq_native_bin(
             local, wiq_spec, platform, notes=notes
         )
@@ -1597,6 +1656,7 @@ def _preflight_sidecar_runtimes(
         host_node_cache=host_node_cache,
         configured_node_cache=configured_node_cache,
         notes=notes,
+        wiq_tokens_file=wiq_tokens_file,
     )
 
 
@@ -1638,13 +1698,19 @@ def _build_sidecar_defs(
         if vigil_secrets.is_dir():
             auth_bytes = (secrets_dir / auth_name).read_bytes()
             _private_write_bytes(vigil_secrets / auth_name, auth_bytes, 0o600)
+        wiq_tokens_file = preflight.wiq_tokens_file
+        token_args = (
+            ["--tokens-file", str(wiq_tokens_file)]
+            if wiq_tokens_file is not None
+            else ["--token-file", str(secrets_dir / tok_name)]
+        )
         if wiq_native_bin is not None:
             wiq_env = {"HOME": str(Path.home()), "PATH": _prepend_bin_to_path(str(wiq_native_bin), base_path, platform)}
             args = [
                 bridge_bin, "serve",
                 "--host", "127.0.0.1",
                 "--port", str(spec["port"]),
-                "--token-file", str(secrets_dir / tok_name),
+                *token_args,
                 "--command", str(wiq_native_bin),
                 "--arg", "mcp",
             ]
@@ -1655,7 +1721,7 @@ def _build_sidecar_defs(
                 bridge_bin, "serve",
                 "--host", "127.0.0.1",
                 "--port", str(spec["port"]),
-                "--token-file", str(secrets_dir / tok_name),
+                *token_args,
                 "--command", wiq_node,
                 "--arg", str(wiq_js_path),
                 "--arg", "mcp",
@@ -1783,6 +1849,16 @@ def _build_sidecar_defs(
             env["DEV_RELAY_POLICY_FILE"] = str(Path(str(ucfg["policy_file"])).expanduser())
         if ucfg.get("relay_dir"):
             env["DEV_RELAY_DIR"] = str(Path(str(ucfg["relay_dir"])).expanduser())
+        if ucfg.get("backend"):
+            env["DEV_RELAY_BACKEND"] = str(ucfg["backend"]).strip().lower()
+        if ucfg.get("beads_project"):
+            env["DEV_RELAY_BEADS_PROJECT"] = str(ucfg["beads_project"]).strip()
+        if ucfg.get("work_tracker_bin"):
+            env["DEV_RELAY_WORK_TRACKER_BIN"] = str(ucfg["work_tracker_bin"]).strip()
+        if ucfg.get("work_tracker_root"):
+            env["DEV_RELAY_WORK_TRACKER_ROOT"] = str(Path(str(ucfg["work_tracker_root"])).expanduser())
+        if ucfg.get("bd_bin"):
+            env["DEV_RELAY_BD_BIN"] = str(ucfg["bd_bin"]).strip()
         defs["dev_relay"] = ServiceDef(
             name=f"agent-pack-{local.slug}-dev-relay",
             macos_label=f"io.constellation.{local.slug}-dev-relay",

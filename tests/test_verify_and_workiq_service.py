@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import patch
 
 from agent_pack.apply import apply_instance
+from agent_pack.pack import load_local_config
+from agent_pack.runtime_checks import check_workiq_service
 from agent_pack.verify import _probe_mcp_endpoint, _probe_workiq_live_auth, verify_instance
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1256,6 +1258,482 @@ class VerifyAndWorkiqServiceTests(unittest.TestCase):
             self.assertFalse(by_js["node_runtime"].ok)
             self.assertIn("[integrations.workiq_config].node_bin", by_js["node_runtime"].detail)
             self.assertIn("/deleted/wiq/node", by_js["node_runtime"].detail)
+
+    def test_workiq_tokens_file_default_omitted_preserves_single_token_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home, vigil_home, cfg_root = root / "ai", root / "vigil", root / "cfg"
+            mac_svc, lin_svc, win_svc = root / "svc-mac", root / "svc-lin", root / "svc-win"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            (vigil_home / "secrets").mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text("[daemon]\ninterval = 3600\n", encoding="utf-8")
+
+            explicit_bin = root / "bin" / "workiq"
+            explicit_bin.parent.mkdir(parents=True)
+            explicit_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            explicit_bin.chmod(0o755)
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\nrepo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[integrations]\nworkiq = true\n\n'
+                f'[integrations.workiq_config]\nmanage_service = true\n'
+                f'workiq_bin = {json.dumps(str(explicit_bin))}\n',
+                encoding="utf-8",
+            )
+
+            expected_tok = str(ai_home / "secrets" / "workiq-bridge-token")
+            apply_instance(
+                "nova",
+                config_root=cfg_root,
+                service_dir=mac_svc,
+                manage_services=False,
+                use_live_cli=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+                platform_override="macos",
+            )
+            mac_argv = plistlib.loads((mac_svc / "io.constellation.nova-workiq-mcp-bridge.plist").read_bytes())["ProgramArguments"]
+            self.assertIn("--token-file", mac_argv)
+            self.assertEqual(mac_argv[mac_argv.index("--token-file") + 1], expected_tok)
+            self.assertNotIn("--tokens-file", mac_argv)
+
+            apply_instance(
+                "nova",
+                config_root=cfg_root,
+                service_dir=lin_svc,
+                manage_services=False,
+                use_live_cli=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+                platform_override="linux",
+            )
+            lin_unit = (lin_svc / "agent-pack-nova-workiq-mcp.service").read_text(encoding="utf-8")
+            self.assertIn("--token-file", lin_unit)
+            self.assertIn(expected_tok, lin_unit)
+            self.assertNotIn("--tokens-file", lin_unit)
+
+            explicit_win_bin = root / "bin" / "workiq.exe"
+            explicit_win_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            explicit_win_bin.chmod(0o755)
+            (inst_cfg / "local.toml").write_text(
+                (inst_cfg / "local.toml").read_text(encoding="utf-8").replace(
+                    json.dumps(str(explicit_bin)), json.dumps(str(explicit_win_bin))
+                ),
+                encoding="utf-8",
+            )
+            apply_instance(
+                "nova",
+                config_root=cfg_root,
+                service_dir=win_svc,
+                manage_services=False,
+                use_live_cli=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+                platform_override="windows",
+            )
+            win_cmd = (win_svc / "agent-pack-nova-workiq-mcp.cmd").read_text(encoding="utf-8")
+            self.assertIn('"--token-file"', win_cmd)
+            self.assertNotIn('"--tokens-file"', win_cmd)
+
+            rep = verify_instance(
+                "nova",
+                config_root=cfg_root,
+                check_acp=False,
+                check_mcp=False,
+                check_versions=False,
+                timeout_s=1.0,
+                platform_override="linux",
+            )
+            self.assertNotIn("workiq_tokens_file", {c.name for c in rep.checks})
+
+    def test_workiq_tokens_file_renders_across_platforms_and_verifies_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            ai_home, vigil_home, cfg_root = root / "ai", root / "vigil", root / "cfg"
+            mac_svc, lin_svc, win_svc = root / "svc-mac", root / "svc-lin", root / "svc-win"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "secrets").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            (vigil_home / "secrets").mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text("[daemon]\ninterval = 3600\n", encoding="utf-8")
+
+            # Pre-seed instance token/auth so we confirm apply preserves it rather than rotating.
+            (ai_home / "secrets" / "workiq-bridge-token").write_text("primary-secret-token\n", encoding="utf-8")
+            (ai_home / "secrets" / "workiq-bridge-token").chmod(0o600)
+            (ai_home / "secrets" / "workiq-bridge-auth").write_bytes(b"Bearer primary-secret-token")
+            (ai_home / "secrets" / "workiq-bridge-auth").chmod(0o600)
+
+            tokens_path = fake_home / "Application Support" / "WorkIQBridge" / "tokens.toml"
+            tokens_path.parent.mkdir(parents=True)
+            tokens_path.write_text(
+                '[tokens.primary]\n'
+                f'token_file = {json.dumps(str(ai_home / "secrets" / "workiq-bridge-token"))}\n'
+                'preset = "all"\n\n'
+                '[tokens.readonly]\n'
+                'token_file = "readonly-token"\n'
+                'allow_tools = ["read-only"]\n',
+                encoding="utf-8",
+            )
+            tokens_path.chmod(0o600)
+
+            explicit_bin = root / "bin" / "workiq"
+            explicit_bin.parent.mkdir(parents=True)
+            explicit_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            explicit_bin.chmod(0o755)
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\nrepo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[integrations]\nworkiq = true\n\n'
+                f'[integrations.workiq_config]\nmanage_service = true\n'
+                f'workiq_bin = {json.dumps(str(explicit_bin))}\n'
+                f'tokens_file = "~/Application Support/WorkIQBridge/tokens.toml"\n',
+                encoding="utf-8",
+            )
+
+            with patch.dict("os.environ", {"HOME": str(fake_home)}):
+                # 1. macOS LaunchAgent renders --tokens-file (expanded) and omits --token-file.
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=mac_svc,
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="macos",
+                )
+                mac_plist = mac_svc / "io.constellation.nova-workiq-mcp-bridge.plist"
+                mac_argv = plistlib.loads(mac_plist.read_bytes())["ProgramArguments"]
+                self.assertIn("--tokens-file", mac_argv)
+                self.assertEqual(mac_argv[mac_argv.index("--tokens-file") + 1], str(tokens_path))
+                self.assertNotIn("--token-file", mac_argv)
+                # Instance's own bearer auth is preserved and synced to Vigil.
+                self.assertEqual((ai_home / "secrets" / "workiq-bridge-auth").read_bytes(), b"Bearer primary-secret-token")
+                self.assertEqual((vigil_home / "secrets" / "workiq-bridge-auth").read_bytes(), b"Bearer primary-secret-token")
+
+                # 2. Linux systemd unit renders quoted --tokens-file and omits --token-file.
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=lin_svc,
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="linux",
+                )
+                lin_unit = (lin_svc / "agent-pack-nova-workiq-mcp.service").read_text(encoding="utf-8")
+                self.assertIn("--tokens-file", lin_unit)
+                self.assertIn(str(tokens_path), lin_unit)
+                self.assertNotIn("--token-file", lin_unit)
+
+                # 3. Windows .cmd script renders --tokens-file and omits --token-file.
+                explicit_win_bin = root / "bin" / "workiq.exe"
+                explicit_win_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+                explicit_win_bin.chmod(0o755)
+                orig_toml = (inst_cfg / "local.toml").read_text(encoding="utf-8")
+                (inst_cfg / "local.toml").write_text(
+                    orig_toml.replace(json.dumps(str(explicit_bin)), json.dumps(str(explicit_win_bin))),
+                    encoding="utf-8",
+                )
+                apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=win_svc,
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="windows",
+                )
+                (inst_cfg / "local.toml").write_text(orig_toml, encoding="utf-8")
+                win_cmd = (win_svc / "agent-pack-nova-workiq-mcp.cmd").read_text(encoding="utf-8")
+                self.assertIn('"--tokens-file"', win_cmd)
+                self.assertIn(f'"{tokens_path}"', win_cmd)
+                self.assertNotIn('"--token-file"', win_cmd)
+
+                # 4. check_workiq_service passes on both macOS and Linux, and flags stale --token-file.
+                local = load_local_config(inst_cfg / "local.toml")
+                mac_svc_res = check_workiq_service(local, service_dir=mac_svc, platform_override="macos")
+                assert mac_svc_res is not None
+                self.assertTrue(mac_svc_res["ok"])
+                self.assertIn("--tokens-file", mac_svc_res["detail"])
+
+                lin_svc_res = check_workiq_service(local, service_dir=lin_svc, platform_override="linux")
+                assert lin_svc_res is not None
+                self.assertTrue(lin_svc_res["ok"])
+                self.assertIn("--tokens-file", lin_svc_res["detail"])
+
+                # Simulate stale plist with --token-file -> check_workiq_service flags it clearly.
+                stale_plist = plistlib.loads(mac_plist.read_bytes())
+                stale_plist["ProgramArguments"] = [
+                    a if a != "--tokens-file" else "--token-file" for a in stale_plist["ProgramArguments"]
+                ]
+                mac_plist.write_bytes(plistlib.dumps(stale_plist))
+                stale_res = check_workiq_service(local, service_dir=mac_svc, platform_override="macos")
+                assert stale_res is not None
+                self.assertFalse(stale_res["ok"])
+                self.assertIn("--token-file", stale_res["detail"])
+
+                # 5. verify_instance passes workiq_tokens_file AND authenticates MCP probe with instance auth file.
+                seen_auth_headers: list[str] = []
+
+                class _FakeResp:
+                    status = 200
+
+                    def __init__(self, payload: dict) -> None:
+                        self._raw = json.dumps(payload).encode("utf-8")
+
+                    def read(self) -> bytes:
+                        return self._raw
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_a):
+                        return False
+
+                def _fake_urlopen(req, **_kw):
+                    if req.full_url.endswith("/mcp"):
+                        seen_auth_headers.append(req.headers.get("Authorization", ""))
+                        return _FakeResp({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "fetch"}]}})
+                    return _FakeResp({"status": "ok", "upstream_ready": True, "scoped_tokens_count": 1})
+
+                with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                    rep = verify_instance(
+                        "nova",
+                        config_root=cfg_root,
+                        check_acp=False,
+                        check_mcp=True,
+                        check_versions=False,
+                        timeout_s=1.0,
+                        platform_override="linux",
+                    )
+                by_name = {c.name: c for c in rep.checks}
+                self.assertTrue(by_name["workiq_tokens_file"].ok)
+                self.assertTrue(by_name["mcp:workiq"].ok)
+                self.assertEqual(seen_auth_headers, ["Bearer primary-secret-token"])
+
+    def test_workiq_tokens_file_validation_permissions_missing_and_syntax_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ai_home, vigil_home, cfg_root, svc_dir = root / "ai", root / "vigil", root / "cfg", root / "svc"
+            (ai_home / "engine").mkdir(parents=True)
+            (ai_home / "config.json").write_text(
+                json.dumps({"revision": 1, "config": {"instructions": "", "tool_connections": []}}),
+                encoding="utf-8",
+            )
+            (ai_home / "engine" / "runtime.json").write_text(json.dumps({"trusted_mcp_readonly_urls": []}), encoding="utf-8")
+            vigil_home.mkdir(parents=True)
+            (vigil_home / "vigil.toml").write_text("[daemon]\ninterval = 3600\n", encoding="utf-8")
+
+            explicit_bin = root / "bin" / "workiq"
+            explicit_bin.parent.mkdir(parents=True)
+            explicit_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            explicit_bin.chmod(0o755)
+
+            inst_cfg = cfg_root / "nova"
+            inst_cfg.mkdir(parents=True)
+            base_toml = (
+                f'pack = "packs/microsoft"\nrepo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[integrations]\nworkiq = true\n\n'
+                f'[integrations.workiq_config]\nmanage_service = true\n'
+                f'workiq_bin = {json.dumps(str(explicit_bin))}\n'
+            )
+
+            # 1. Invalid values (empty, whitespace, traversal, relative, control chars, directory) fail preflight & verify.
+            bad_dir = root / "tokens-dir"
+            bad_dir.mkdir()
+            for bad_val in ("", "   ", "relative/tokens.toml", "/tmp/../etc/tokens.toml", "/tmp/bad\ntokens.toml", str(bad_dir)):
+                (inst_cfg / "local.toml").write_text(
+                    base_toml + f"tokens_file = {json.dumps(bad_val)}\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    apply_instance(
+                        "nova",
+                        config_root=cfg_root,
+                        service_dir=svc_dir,
+                        manage_services=False,
+                        use_live_cli=False,
+                        run_npm=False,
+                        agent_pack_bin="/usr/local/bin/agent-pack",
+                        platform_override="linux",
+                    )
+                rep_bad = verify_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    check_acp=False,
+                    check_mcp=False,
+                    check_versions=False,
+                    timeout_s=1.0,
+                    platform_override="linux",
+                )
+                by_bad = {c.name: c for c in rep_bad.checks}
+                self.assertFalse(by_bad["workiq_tokens_file"].ok)
+                self.assertFalse(by_bad["workiq_tokens_file"].optional)
+
+            # 2. Missing tokens_file -> apply emits note, verify fails clearly.
+            missing_path = root / "missing-tokens.toml"
+            (inst_cfg / "local.toml").write_text(
+                base_toml + f"tokens_file = {json.dumps(str(missing_path))}\n",
+                encoding="utf-8",
+            )
+            res_missing = apply_instance(
+                "nova",
+                config_root=cfg_root,
+                service_dir=svc_dir,
+                manage_services=False,
+                use_live_cli=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+                platform_override="linux",
+            )
+            self.assertTrue(any("does not exist yet" in n for n in res_missing.notes))
+            rep_missing = verify_instance(
+                "nova",
+                config_root=cfg_root,
+                check_acp=False,
+                check_mcp=False,
+                check_versions=False,
+                timeout_s=1.0,
+                platform_override="linux",
+            )
+            by_missing = {c.name: c for c in rep_missing.checks}
+            self.assertFalse(by_missing["workiq_tokens_file"].ok)
+            self.assertIn("does not exist", by_missing["workiq_tokens_file"].detail)
+
+            # 3. World-readable tokens_file on POSIX -> apply notes warning, verify fails with chmod 600 remedy.
+            if os.name == "posix":
+                loose_path = root / "loose-tokens.toml"
+                loose_path.write_text('[tokens.primary]\ntoken_file = "tok"\npreset = "all"\n', encoding="utf-8")
+                loose_path.chmod(0o644)
+                (inst_cfg / "local.toml").write_text(
+                    base_toml + f"tokens_file = {json.dumps(str(loose_path))}\n",
+                    encoding="utf-8",
+                )
+                res_loose = apply_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    service_dir=svc_dir,
+                    manage_services=False,
+                    use_live_cli=False,
+                    run_npm=False,
+                    agent_pack_bin="/usr/local/bin/agent-pack",
+                    platform_override="linux",
+                )
+                self.assertTrue(any("overly permissive" in n for n in res_loose.notes))
+                rep_loose = verify_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    check_acp=False,
+                    check_mcp=False,
+                    check_versions=False,
+                    timeout_s=1.0,
+                    platform_override="linux",
+                )
+                by_loose = {c.name: c for c in rep_loose.checks}
+                self.assertFalse(by_loose["workiq_tokens_file"].ok)
+                self.assertIn("0644", by_loose["workiq_tokens_file"].detail)
+                self.assertIn("chmod 600", by_loose["workiq_tokens_file"].remedy)
+
+                # Tightening to 0600 makes verify pass immediately.
+                loose_path.chmod(0o600)
+                rep_tight = verify_instance(
+                    "nova",
+                    config_root=cfg_root,
+                    check_acp=False,
+                    check_mcp=False,
+                    check_versions=False,
+                    timeout_s=1.0,
+                    platform_override="linux",
+                )
+                by_tight = {c.name: c for c in rep_tight.checks}
+                self.assertTrue(by_tight["workiq_tokens_file"].ok)
+
+            # 4. Invalid TOML tokens_file -> verify fails cleanly without echoing raw contents.
+            broken_path = root / "broken-tokens.toml"
+            broken_path.write_text('not = [valid\nsecret = "SUPER_SECRET_DO_NOT_LEAK"\n', encoding="utf-8")
+            broken_path.chmod(0o600)
+            (inst_cfg / "local.toml").write_text(
+                base_toml + f"tokens_file = {json.dumps(str(broken_path))}\n",
+                encoding="utf-8",
+            )
+            rep_broken = verify_instance(
+                "nova",
+                config_root=cfg_root,
+                check_acp=False,
+                check_mcp=False,
+                check_versions=False,
+                timeout_s=1.0,
+                platform_override="linux",
+            )
+            by_broken = {c.name: c for c in rep_broken.checks}
+            self.assertFalse(by_broken["workiq_tokens_file"].ok)
+            self.assertIn("not valid TOML", by_broken["workiq_tokens_file"].detail)
+            self.assertNotIn("SUPER_SECRET_DO_NOT_LEAK", by_broken["workiq_tokens_file"].detail)
+
+            # 5. Node.js (workiq.js) fallback branch also renders --tokens-file cleanly when native binary absent.
+            node_bin = root / "node22" / "bin" / "node"
+            node_bin.parent.mkdir(parents=True)
+            node_bin.write_text("#!/bin/sh\necho v22.23.4\n", encoding="utf-8")
+            node_bin.chmod(0o755)
+            good_path = root / "good-tokens.toml"
+            good_path.write_text('[tokens.primary]\ntoken_file = "tok"\npreset = "all"\n', encoding="utf-8")
+            good_path.chmod(0o600)
+            (inst_cfg / "local.toml").write_text(
+                f'pack = "packs/microsoft"\nrepo_path = {json.dumps(str(REPO_ROOT))}\n\n'
+                f'[instance]\nslug = "nova"\nname = "Nova"\n'
+                f'agent_instance_home = {json.dumps(str(ai_home))}\n'
+                f'vigil_home = {json.dumps(str(vigil_home))}\n\n'
+                f'[owner]\nname = "Alex"\nemail = "alex@example.com"\ntimezone = "UTC"\n\n'
+                f'[tools]\nnode_bin = {json.dumps(str(node_bin))}\n\n'
+                f'[integrations]\nworkiq = true\n\n'
+                f'[integrations.workiq_config]\nmanage_service = true\n'
+                f'tokens_file = {json.dumps(str(good_path))}\n',
+                encoding="utf-8",
+            )
+            apply_instance(
+                "nova",
+                config_root=cfg_root,
+                service_dir=svc_dir,
+                manage_services=False,
+                use_live_cli=False,
+                run_npm=False,
+                agent_pack_bin="/usr/local/bin/agent-pack",
+                platform_override="macos",
+            )
+            node_argv = plistlib.loads((svc_dir / "io.constellation.nova-workiq-mcp-bridge.plist").read_bytes())["ProgramArguments"]
+            self.assertIn("--tokens-file", node_argv)
+            self.assertEqual(node_argv[node_argv.index("--tokens-file") + 1], str(good_path))
+            self.assertNotIn("--token-file", node_argv)
+            self.assertIn(str(node_bin), node_argv)
 
 
 if __name__ == "__main__":

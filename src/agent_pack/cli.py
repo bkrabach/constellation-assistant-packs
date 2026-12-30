@@ -713,3 +713,79 @@ def bootstrap(
                 click.echo(f"  {idx}. {step}")
     if not report.ok:
         raise SystemExit(1)
+
+
+@main.group()
+def team() -> None:
+    """Validate, inspect, and render declarative multi-agent Team Packs."""
+
+
+@team.command("validate")
+@click.argument("team_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON validation result.")
+def team_validate(team_dir: Path, as_json: bool) -> None:
+    """Validate a Team Pack manifest, Charter, and role references."""
+    from .team import load_team_pack, validate_team_pack
+
+    errors = validate_team_pack(team_dir)
+    if errors:
+        if as_json:
+            click.echo(json.dumps({"ok": False, "team_dir": str(team_dir.resolve()), "errors": errors}, indent=2))
+        else:
+            for err in errors:
+                click.echo(f"  [FAIL] {err}")
+        raise click.exceptions.Exit(1)
+    loaded = load_team_pack(team_dir)
+    if as_json:
+        click.echo(json.dumps({
+            "ok": True,
+            "id": loaded.id,
+            "version": loaded.version,
+            "roles": list(loaded.roles.keys()),
+            "contracts": sorted(loaded.charter.contracts.keys()),
+        }, indent=2))
+    else:
+        click.echo(
+            f"[OK] {loaded.id} v{loaded.version}: {len(loaded.roles)} role(s), "
+            f"{len(loaded.charter.contracts)} contract(s), {len(loaded.sweeps)} sweep(s)."
+        )
+
+
+@team.command("show")
+@click.argument("team_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON summary.")
+def team_show(team_dir: Path, as_json: bool) -> None:
+    """Display roles, charter contracts, work-plane config, and sweeps for a Team Pack."""
+    from .team import load_team_pack, team_summary_dict
+
+    try:
+        loaded = load_team_pack(team_dir)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps(team_summary_dict(loaded), indent=2))
+        return
+    click.echo(f"Team:       {loaded.name} ({loaded.id} v{loaded.version})")
+    wp = loaded.work_plane
+    click.echo(f"Work plane: {wp.get('backend', 'unspecified')} / project={wp.get('project', '-')} ({wp.get('model', '-')})")
+    click.echo(f"Contracts:  {', '.join(sorted(loaded.charter.contracts.keys()))}")
+    click.echo("Roles:")
+    for r in loaded.roles.values():
+        checks = ", ".join(r.checked_by) or "-"
+        click.echo(f"  - {r.slug:20s} role={r.routing_role:14s} checked_by=[{checks}]")
+
+
+@team.command("render")
+@click.argument("team_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--role", "role_slug", required=True, help="Role slug to render.")
+@click.option("--no-charter", is_flag=True, help="Render only the role instructions without Charter context.")
+def team_render(team_dir: Path, role_slug: str, no_charter: bool) -> None:
+    """Render one role's instructions (with Charter Vision and owned contracts)."""
+    from .team import load_team_pack, render_role_instructions
+
+    try:
+        loaded = load_team_pack(team_dir)
+        text = render_role_instructions(loaded, role_slug, include_charter=not no_charter)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(text, nl=False)
