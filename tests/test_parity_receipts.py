@@ -364,6 +364,11 @@ class J3ProducerTests(unittest.TestCase):
         self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
         self.assertIn("2 started events", cell["detail"])
 
+        # A terminal-only log with zero `started` events lacks provenance and must not pass.
+        cell = _cell(self._convert(terminal(done)))
+        self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
+        self.assertIn("0 started events", cell["detail"])
+
         # A `started` event appearing after a terminal event is also incoherent.
         cell = _cell(self._convert(terminal(done) + second_started))
         self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
@@ -440,7 +445,7 @@ class J3ProducerTests(unittest.TestCase):
         self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
         self.assertIn("exited 1", cell["detail"])
 
-        # Live runs must reject a mismatched observed target instead of overwriting it.
+        # Live runs must reject a mismatched or missing observed target instead of substituting it.
         exit_code = 0
         cell = _cell(
             produce_j3_reality_check_receipt(
@@ -449,6 +454,19 @@ class J3ProducerTests(unittest.TestCase):
         )
         self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
         self.assertIn("does not match", cell["detail"])
+
+        def missing_target_runner(argv, timeout_s):
+            if argv[1] == "manifest":
+                return 0, json.dumps({"name": "reality-check", "version": "0.11.6"}), ""
+            return 0, _log(_report(), target=None, directory=self.root), ""
+
+        cell = _cell(
+            produce_j3_reality_check_receipt(
+                self.spec, "web", expected_version=VERSION, target="https://app.example.test", runner=missing_target_runner
+            )
+        )
+        self.assertEqual(cell["status"], "UNAVAILABLE", cell["detail"])
+        self.assertIn("missing", cell["detail"])
 
     def test_live_run_failures_are_unavailable_and_native_surfaces_refuse_urls(self) -> None:
         def missing(argv, timeout_s):

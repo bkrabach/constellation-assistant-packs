@@ -548,16 +548,21 @@ def _check_from_events(log: str) -> dict[str, Any]:
             started_events.append((idx, data))
         elif event.get("kind") in ("finished", "failed"):
             terminals.append((idx, event, data))
-    if len(started_events) > 1:
-        return {"error": f"Reality Check log has {len(started_events)} started events; expected one coherent check"}
-    target = started_events[0][1].get("target") if started_events else None
-    directory = started_events[0][1].get("directory") if started_events else None
+    if len(started_events) != 1:
+        return {
+            "error": (
+                f"Reality Check log has {len(started_events)} started events; "
+                "expected one coherent started->terminal check"
+            )
+        }
+    target = started_events[0][1].get("target")
+    directory = started_events[0][1].get("directory")
     if not terminals:
         return {"error": "Reality Check log has no finished or failed event (truncated or killed)", "target": target}
     if len(terminals) > 1:
         return {"error": f"Reality Check log has {len(terminals)} terminal events; a check ends once", "target": target}
     term_idx, event, data = terminals[0]
-    if started_events and started_events[0][0] > term_idx:
+    if started_events[0][0] > term_idx:
         return {"error": "Reality Check log has a started event after its terminal event", "target": target}
     if event["kind"] == "failed":
         error = f"Reality Check failed ({data.get('code')}): {data.get('message')}"
@@ -628,12 +633,10 @@ def produce_j3_reality_check_receipt(
             else:
                 check = _check_from_events(stdout)
                 observed_target = check.get("target")
-                if observed_target is None:
-                    check["target"] = target
-                elif not isinstance(observed_target, str) or observed_target.strip() != target.strip():
+                if not isinstance(observed_target, str) or observed_target.strip() != target.strip():
                     check.setdefault(
                         "error",
-                        "Reality Check observed target does not match the requested target",
+                        "Reality Check observed target is missing or does not match the requested target",
                     )
                 if isinstance(check.get("directory"), str):
                     check_dir = Path(check["directory"])
