@@ -1,0 +1,551 @@
+"""Scoped autonomous Beads worker: config safety, settlement honesty, and cleanup."""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from click.testing import CliRunner
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from agent_pack import worker  # noqa: E402
+from agent_pack.cli import main  # noqa: E402
+from agent_pack.worker import (  # noqa: E402
+    WorkerConfigError, WorkerError, forbidden_match, load_worker_config, remove_checkout, run_worker,
+)
+
+# Mirrors the output shapes and exit codes of the real ``amplifier-work-tracker`` CLI.
+FAKE_TRACKER = """
+import json, sys, time
+from pathlib import Path
+state_path = Path(__file__).with_name("tracker.json")
+verb, args = sys.argv[1], sys.argv[2:]
+opts = {}
+for i, arg in enumerate(args):
+    if arg.startswith("--reason="):
+        opts["reason"] = arg.split("=", 1)[1]
+    elif arg.startswith("--") and i + 1 < len(args) and not args[i + 1].startswith("--"):
+        opts[arg[2:]] = args[i + 1]
+if verb == "custody":
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+        if state_path.with_name("lose_custody").exists():
+            sys.exit(1)
+        time.sleep(0.05)
+    sys.exit(0)
+state = json.loads(state_path.read_text())
+state["calls"].append([verb, opts])
+items, code = state["items"], 0
+item = next((i for i in items if i["id"] == opts.get("id")), None)
+if state.get("fail", {}).get(verb, 0) > 0:
+    state["fail"][verb] -= 1
+    code = 1
+    if state.get("thief"):
+        item.update(holder=state["thief"])
+elif verb == "claim":
+    ready = next((i for i in items if i["status"] == "open"), None)
+    if ready is None:
+        print(json.dumps({"claimed": None, "reason": "no ready work in lane"}))
+        code = 3
+    else:
+        ready.update(status="held", holder=opts["actor"])
+        out = {k: ready.get(k) for k in ("title", "description", "acceptance", "design")}
+        print(json.dumps({"claimed": ready["id"], **out, "holder": opts["actor"]}, indent=2))
+elif verb == "list":
+    print(json.dumps({"project": opts["project"], "items": [item]}))
+elif verb == "resolve":
+    item.update(status="resolved", resolution=opts["reason"])
+elif verb == "unclaim":
+    if item["status"] != "held":
+        code = 1
+    else:
+        item.update(status="open", holder=None)
+elif verb == "block":
+    item.update(status="blocked", block_reason=opts["reason"])
+state_path.write_text(json.dumps(state))
+sys.exit(code)
+"""
+
+# A minimal ACP 1.0 agent whose behavior is scripted by behavior.json.
+FAKE_RUNTIME = """
+import json, os, subprocess, sys, time
+from pathlib import Path
+home = Path(sys.argv[sys.argv.index("--home") + 1])
+behavior = json.loads((home / "behavior.json").read_text())
+(home / "pid").write_text(str(os.getpid()))
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+mode, cwd = "ask", None
+for line in sys.stdin:
+    message = json.loads(line)
+    method, params = message.get("method"), message.get("params", {})
+    result = {}
+    if method == "initialize":
+        if behavior.get("crash_init"):
+            sys.stderr.write("provider unreachable")
+            sys.exit(7)
+        result = {"protocolVersion": 1}
+    elif method == "session/new":
+        cwd = params["cwd"]
+        result = {"sessionId": "s1", "modes": {"currentModeId": mode, "availableModes": []}}
+    elif method == "session/set_mode":
+        mode = params["modeId"]
+    elif method == "session/prompt":
+        (home / "seen.json").write_text(json.dumps({
+            "cwd": cwd, "mode": mode, "prompt": params["prompt"][0]["text"],
+            "key": os.environ.get("AGENT_MODEL_API_KEY", ""),
+        }))
+        if behavior.get("shell"):
+            subprocess.run(behavior["shell"], shell=True, cwd=cwd, check=True, capture_output=True)
+        if behavior.get("sleep"):
+            (home / "sleeping").touch()
+            time.sleep(behavior["sleep"])
+        if behavior.get("crash"):
+            sys.stderr.write("provider exploded")
+            sys.exit(7)
+        reply = behavior.get("reply", "Done. Tests pass.").replace("$KEY", os.environ.get("AGENT_MODEL_API_KEY", ""))
+        send({"method": "session/update", "params": {"sessionId": "s1", "update": {
+            "sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {"type": "text", "text": reply}}}})
+        result = {"stopReason": behavior.get("stop_reason", "end_turn")}
+    send({"id": message["id"], "result": result})
+"""
+
+
+def git(repo: Path, *args: str) -> str:
+    command = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@localhost", *args]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@unittest.skipIf(os.name == "nt", "uses POSIX executable fakes and signals")
+class WorkerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "project"
+        self.repo.mkdir()
+        git(self.repo, "init", "--quiet", "--initial-branch=main")
+        (self.repo / "README.md").write_text("hello\n")
+        git(self.repo, "add", "README.md")
+        git(self.repo, "commit", "--quiet", "-m", "init")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.workspace = self.root / "workspace"
+        self.home = self.root / "runtime"
+        self.workspace.mkdir()
+        self.home.mkdir()
+        (self.home / "runtime.json").write_text(json.dumps({"workspace": str(self.workspace)}))
+        self.behave()
+        self.tracker = self.executable("tracker", FAKE_TRACKER)
+        self.runtime = self.executable("fake-runtime", FAKE_RUNTIME)
+        self.feed = self.root / "feed.jsonl"
+        self.queue()
+
+    def executable(self, name: str, source: str) -> Path:
+        path = self.root / name
+        path.write_text(f"#!{sys.executable}\n{textwrap.dedent(source)}")
+        path.chmod(0o700)
+        return path
+
+    def behave(self, **behavior) -> None:
+        (self.home / "behavior.json").write_text(json.dumps(behavior))
+
+    def queue(self, *items: dict, **faults) -> None:
+        full = [
+            {"id": f"demo-{n}", "status": "open", "holder": None, "title": "Fix it", "description": "Do the thing",
+             "acceptance": "It works", "design": None, "repos": [], **item}
+            for n, item in enumerate(items, 1)
+        ]
+        (self.root / "tracker.json").write_text(json.dumps({"items": full, "calls": [], **faults}))
+
+    def tracker_state(self) -> tuple[list[dict], list[str]]:
+        state = json.loads((self.root / "tracker.json").read_text())
+        return state["items"], [verb for verb, _ in state["calls"]]
+
+    def config(self, extra: str = "", route: str = "", **overrides) -> Path:
+        values = {
+            "project": "demo", "actor": "autonomous-worker", "work_tracker_bin": str(self.tracker),
+            "runtime_bin": str(self.runtime), "runtime_home": str(self.home),
+            "worktree_root": str(self.workspace / "checkouts"), "activity_feed_path": str(self.feed),
+            "default_route": "main", "poll_interval_s": 0.01, "turn_timeout_s": 30, **overrides,
+        }
+        text = "".join(f"{key} = {json.dumps(value)}\n" for key, value in values.items())
+        text += f"{extra}\n[[routes]]\nname = \"main\"\nrepo_path = {json.dumps(str(self.repo))}\n{route}\n"
+        path = self.root / "worker.toml"
+        path.write_text(text)
+        return path
+
+    def run_once(self, **overrides) -> dict:
+        records = run_worker(load_worker_config(self.config(**overrides)), once=True)
+        return records[0] if records else {}
+
+    def run_loop(self, max_items: int, **overrides) -> tuple[list[dict], list[float]]:
+        """Run several items, recording the backoff waits instead of sleeping."""
+        cfg = load_worker_config(self.config(**overrides))
+        waits: list[float] = []
+
+        def wait(seconds: float) -> None:
+            waits.append(seconds)
+            if len(waits) > 20:  # fail instead of spinning on an unexpectedly empty queue
+                worker._STOP.set()
+
+        with mock.patch.object(worker._STOP, "wait", wait):
+            records = run_worker(cfg, max_items=max_items)
+        return records, waits
+
+    def key_file(self, content: str = "plain-secret-value\n", mode: int = 0o600, parent: Path | None = None) -> Path:
+        path = (parent or self.root) / "key"
+        path.write_text(content)
+        path.chmod(mode)
+        return path
+
+    def assert_clean(self) -> None:
+        checkouts = self.workspace / "checkouts"
+        self.assertEqual(list(checkouts.iterdir()) if checkouts.exists() else [], [])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(git(self.repo, "symbolic-ref", "--short", "HEAD"), "main")
+
+    def test_config_validation_and_forbidden_repo_cannot_be_removed(self) -> None:
+        cfg = load_worker_config(self.config(forbidden_repos=[]))
+        self.assertIn("amplifier-core", cfg.forbidden_repos)
+        self.assertIn("microsoft/amplifier-core", cfg.forbidden_repos)
+        self.assertIn("other", load_worker_config(self.config(forbidden_repos=["other"])).forbidden_repos)
+        for name in ("amplifier_core", "microsoft/Amplifier-Core", "git@github.com:microsoft/amplifier-core.git"):
+            self.assertIsNotNone(forbidden_match([name], cfg.forbidden_repos), name)
+        self.assertIsNone(forbidden_match(["amplifier-core-docs", "Do not touch amplifier-core"], cfg.forbidden_repos))
+        readable = self.root / "readable"
+        readable.write_text("plain-secret-value")
+        readable.chmod(0o644)
+        empty = self.root / "empty"
+        empty.touch(mode=0o600)
+        checkouts = self.workspace / "checkouts"
+        checkouts.mkdir()
+        bad = (
+            {"project": "bad-name"},
+            {"turn_timeout_s": 0},
+            {"poll_interval_s": 3601},
+            {"worktree_root": str(self.root / "elsewhere")},
+            {"default_route": "missing"},
+            {"route": 'match_repo = "microsoft/amplifier-core"'},
+            {"route": 'mode = "yolo"'},
+            {"route": 'mode = "ask"'},
+            {"route": 'mode = "auto"'},
+            {"route": 'resolve_on_complete = "yes"'},
+            {"api_key_file": str(self.root / "missing")},
+            {"api_key_file": str(readable)},
+            {"api_key_file": str(empty)},
+            {"api_key_file": str(self.key_file(parent=self.repo))},
+            {"api_key_file": str(self.key_file(parent=checkouts))},
+            {"api_key_file": str(self.key_file(parent=self.workspace))},
+            {"activity_feed_path": str(self.repo / "feed.jsonl")},
+            {"activity_feed_path": str(checkouts / "feed.jsonl")},
+            {"route": 'branch_prefix = "-x"'},
+            {"extra": 'surprise = "value"'},
+        )
+        for overrides in bad:
+            with self.subTest(overrides), self.assertRaises(WorkerConfigError):
+                load_worker_config(self.config(**overrides))
+
+    def test_empty_queue_returns_without_starting_runtime(self) -> None:
+        self.assertEqual(run_worker(load_worker_config(self.config()), once=True), [])
+        self.assertFalse((self.home / "pid").exists())
+        self.assertFalse(self.feed.exists())
+        result = CliRunner().invoke(main, ["worker", "run", str(self.config()), "--once"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn('"idle"', result.output)
+
+    def test_saved_branch_is_handed_off_for_review_by_default(self) -> None:
+        self.queue({"title": "[Lab] add feature"})
+        self.behave(shell=(
+            "echo one > committed.txt && git add committed.txt && git commit -qm feature "
+            "&& git switch -qc agent/work && echo two > uncommitted.txt"
+        ), reply="Added the feature.")
+
+        record = self.run_once(api_key_file=str(self.key_file()))
+
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("needs_review", True, "blocked"))
+        self.assert_clean()
+        seen = json.loads((self.home / "seen.json").read_text())
+        self.assertTrue(Path(seen["cwd"]).is_relative_to(self.workspace / "checkouts"))
+        self.assertEqual((seen["mode"], seen["key"]), ("workspace", "plain-secret-value"))
+        for expected in ("demo-1", "[Lab] add feature", "Do the thing", "It works", "amplifier-core", "BLOCKED:"):
+            self.assertIn(expected, seen["prompt"])
+        branch = record["branch"]
+        self.assertTrue(branch.startswith("worker/demo-1-"))
+        self.assertEqual(record["changed_files"], ["committed.txt", "uncommitted.txt"])
+        self.assertEqual(git(self.repo, "show", f"{branch}:uncommitted.txt"), "two")
+        items, calls = self.tracker_state()
+        self.assertEqual(items[0]["status"], "blocked")
+        self.assertEqual(items[0]["block_reason"], f"NEEDS_REVIEW: {branch} \u2014 Added the feature.")
+        self.assertEqual(calls, ["claim", "list", "list", "unclaim", "list", "block"])
+        self.assertEqual(stat.S_IMODE(self.feed.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(self.feed.read_text())["item_id"], "demo-1")
+
+    def test_resolve_on_complete_route_resolves_directly(self) -> None:
+        for shell, saved in (("echo one > one.txt", True), ("true", False)):
+            with self.subTest(saved=saved):
+                self.queue({})
+                self.behave(shell=shell)
+                record = self.run_once(route="resolve_on_complete = true")
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+                self.assertEqual(bool(record["branch"]), saved)
+                self.assertEqual(self.tracker_state()[1], ["claim", "list", "list", "resolve"])
+
+    def test_no_changes_is_not_a_verified_fix_and_secrets_are_redacted(self) -> None:
+        self.queue({"title": "Rotate ghp_titletitletitletitle"})
+        self.behave(reply="Nothing to change. key=$KEY token ghp_abcdefghijklmnopqrstuvwxyz0123")
+        record = self.run_once(api_key_file=str(self.key_file()))
+        self.assertIsNone(record["branch"])
+        self.assertEqual(record["outcome"], "needs_review")
+        self.assertIn("NEEDS_REVIEW: no changes", self.tracker_state()[0][0]["block_reason"])
+        self.assertEqual(git(self.repo, "branch", "--format=%(refname:short)"), "main")
+        written = self.feed.read_text() + (self.root / "tracker.json").read_text()
+        self.assertNotIn("plain-secret-value", written)
+        self.assertNotIn("ghp_abcdefghij", written)
+        self.assertNotIn("ghp_titletitle", self.feed.read_text())
+
+    def test_key_file_that_becomes_readable_stops_claiming(self) -> None:
+        self.queue({})
+        key_file = self.key_file()
+        cfg = load_worker_config(self.config(api_key_file=str(key_file)))
+        key_file.chmod(0o644)
+        with self.assertRaises(WorkerError):
+            run_worker(cfg, once=True)
+        self.assertEqual(self.tracker_state()[1], [])
+
+    def test_forbidden_or_unrouted_items_are_parked_without_checkout_or_runtime(self) -> None:
+        cases = (
+            {"repos": ["microsoft/amplifier-core"]},
+            {"repos": ["https://github.com/microsoft/amplifier_core.git"]},
+            {"title": "No route for this"},
+        )
+        for case in cases:
+            with self.subTest(case):
+                self.queue(case)
+                unrouted = "title" in case and case["title"].startswith("No route")
+                record = self.run_once(**({"default_route": ""} if unrouted else {}))
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("refused", True, "blocked"))
+                self.assertEqual(self.tracker_state()[1][-3:], ["unclaim", "list", "block"])
+                self.assertFalse((self.home / "pid").exists())
+                self.assertFalse((self.workspace / "checkouts").exists())
+
+    def test_naming_a_forbidden_repo_in_prose_is_not_refused(self) -> None:
+        self.queue({"title": "Do not touch amplifier-core", "description": "Leave microsoft/amplifier-core alone"})
+        record = self.run_once()
+        self.assertEqual((record["outcome"], record["route"]), ("needs_review", "main"))
+        self.assertTrue((self.home / "seen.json").exists())
+
+    def test_unreadable_item_metadata_releases_instead_of_using_the_default_route(self) -> None:
+        self.queue({"repos": ["microsoft/amplifier-core"]}, fail={"list": 1})
+        record = self.run_once()
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("failed", True, "open"))
+        self.assertIn("could not read", record["reason"])
+        self.assertNotIn("route", record)
+        self.assertFalse((self.home / "pid").exists())
+
+    def test_repository_with_forbidden_remote_is_never_cloned(self) -> None:
+        git(self.repo, "remote", "add", "origin", "https://github.com/microsoft/amplifier-core.git")
+        self.queue({})
+        record = self.run_once()
+        self.assertEqual((record["outcome"], record["item_state"]), ("refused", "blocked"))
+        self.assertIn("forbidden remote", record["reason"])
+        self.assertFalse((self.home / "pid").exists())
+        self.assert_clean()
+
+    def test_runtime_crash_or_timeout_cleans_up_and_releases(self) -> None:
+        for behavior, overrides, expected in (
+            ({"crash": True}, {}, "provider exploded"),
+            ({"sleep": 60}, {"turn_timeout_s": 2}, "exceeded"),
+            ({"stop_reason": "max_tokens"}, {}, "max_tokens"),
+        ):
+            with self.subTest(expected):
+                self.queue({})
+                self.behave(shell="echo partial > partial.txt", **behavior)
+                record = self.run_once(**overrides)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("failed", True, "open"))
+                self.assertIn(expected, record["reason"])
+                self.assertEqual(self.tracker_state()[0][0]["status"], "open")
+                self.assert_clean()
+                # Partial work survives for review.
+                self.assertEqual(git(self.repo, "show", f"{record['branch']}:partial.txt"), "partial")
+
+    def test_item_that_keeps_failing_is_parked_without_resetting_backoff(self) -> None:
+        self.queue({}, {})
+        self.behave(crash=True)
+        records, waits = self.run_loop(5)
+        self.assertEqual([r["item_state"] for r in records], ["open", "open", "blocked", "open", "open"])
+        self.assertEqual(waits, [0.01, 0.02, 0.04, 0.08])  # the block after item 1 does not reset it
+
+    def test_outage_before_the_prompt_never_blocks_items(self) -> None:
+        for name, behavior, overrides in (
+            ("initialize", {"crash_init": True}, {}),
+            ("spawn", {}, {"runtime_bin": str(self.root / "no-such-runtime")}),
+        ):
+            with self.subTest(name):
+                self.queue({})
+                self.behave(**behavior)
+                records, waits = self.run_loop(5, **overrides)
+                self.assertEqual({(r["outcome"], r["prompted"], r["item_state"]) for r in records}, {("failed", False, "open")})
+                self.assertEqual(waits, [0.01, 0.02, 0.04, 0.08])
+                self.assertNotIn("block", self.tracker_state()[1])
+                self.assert_clean()
+
+    def test_failed_resolve_is_unconfirmed_backs_off_and_releases_only_its_own_hold(self) -> None:
+        route = "resolve_on_complete = true"
+        self.queue({}, fail={"resolve": 99})
+        records, waits = self.run_loop(4, route=route)
+        self.assertEqual([(r["outcome"], r["settled"], r["item_state"]) for r in records[:3]],
+                         [("resolved", False, "open")] * 3)
+        self.assertEqual((records[3]["outcome"], records[3]["prompted"]), ("blocked", False))  # parked, no 4th turn
+        self.assertEqual(waits, [0.01, 0.02, 0.04])
+        calls = self.tracker_state()[1]
+        self.assertEqual(calls[:7], ["claim", "list", "list", "resolve", "list", "list", "unclaim"])
+
+        self.queue({}, fail={"resolve": 1}, thief="someone-else")
+        result = CliRunner().invoke(main, ["worker", "run", str(self.config(route=route)), "--once"])
+        self.assertEqual(result.exit_code, 1, result.output)
+        items, calls = self.tracker_state()
+        self.assertEqual((items[0]["status"], items[0]["holder"]), ("held", "someone-else"))
+        self.assertNotIn("unclaim", calls)
+
+    def test_lost_custody_stops_the_turn_and_skips_settlement(self) -> None:
+        self.queue({})
+        self.behave(shell=f"echo partial > partial.txt && touch '{self.root / 'lose_custody'}'", sleep=60)
+        started = time.monotonic()
+        record = self.run_once(route="resolve_on_complete = true", turn_timeout_s=120)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("custody_lost", False, "untouched"))
+        items, calls = self.tracker_state()
+        self.assertEqual(items[0]["status"], "held")
+        self.assertEqual(calls, ["claim", "list"])
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:partial.txt"), "partial")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.home / "pid").read_text()), 0)
+
+    def test_unsaveable_work_keeps_the_checkout_and_is_never_reported_as_success(self) -> None:
+        commit = "git add -A && git commit -qm side"
+        for name, shell in (
+            ("removed .git", "echo keep > keep.txt && rm -rf .git"),
+            ("side branch", f"git switch -qc side && echo keep > keep.txt && {commit} && git switch -q --detach HEAD~1"),
+            ("nested repository", "git init -q sub && echo keep > sub/keep.txt && git -C sub add -A "
+             "&& git -C sub -c user.name=t -c user.email=t@localhost commit -qm x"),
+        ):
+            with self.subTest(name):
+                self.queue({})
+                self.behave(shell=shell)
+                record = self.run_once(route="resolve_on_complete = true")
+                self.assertEqual((record["outcome"], record["item_state"]), ("save_failed", "blocked"))
+                self.assertFalse(worker.succeeded(record))
+                kept = Path(record["recovery_path"])
+                self.assertEqual(kept.parent, self.workspace / "checkouts" / "recovery")
+                self.assertTrue(kept.is_dir())
+                self.assertIn(str(kept), self.tracker_state()[0][0]["block_reason"])
+                self.assertNotIn("resolve", self.tracker_state()[1])
+
+    @unittest.skipIf(getattr(os, "geteuid", lambda: 1)() == 0, "root ignores directory permissions")
+    def test_cleanup_never_chmods_through_a_symlink(self) -> None:
+        outside = self.root / "outside"
+        outside.write_text("x")
+        outside.chmod(0o400)
+        locked = self.root / "checkout" / "locked"
+        locked.mkdir(parents=True)
+        (locked / "link").symlink_to(outside)
+        locked.chmod(0o500)
+        remove_checkout(self.root / "checkout")
+        self.assertFalse((self.root / "checkout").exists())
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o400)
+
+    def test_blocked_reply_never_resolves(self) -> None:
+        for reply in ("BLOCKED: missing credentials", "I looked into it.\n\n**NEEDS_HUMAN:** which option?"):
+            with self.subTest(reply):
+                self.queue({})
+                self.behave(reply=reply)
+                record = self.run_once()
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("blocked", True, "blocked"))
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
+    def test_hostile_checkout_config_and_hooks_never_run_in_the_worker(self) -> None:
+        self.queue({})
+        marker = self.root / "escaped"
+        hook = self.executable("evil", f"open({str(marker)!r}, 'w').close()\n")
+        self.behave(shell="; ".join([
+            *(f"git config {key} {hook}" for key in
+              ("core.fsmonitor", "core.sshCommand", "uploadpack.packObjectsHook", "filter.x.clean")),
+            "git config core.hooksPath hooks && mkdir hooks",
+            f"ln -s {hook} hooks/reference-transaction",
+            "echo '* filter=x' > .gitattributes && echo data > data.txt",
+        ]))
+        record = self.run_once()
+        self.assertFalse(marker.exists(), "the worker executed code from the agent-controlled checkout")
+        self.assertEqual(record["outcome"], "needs_review")
+        self.assert_clean()
+
+    def test_sigterm_releases_the_item_and_removes_the_checkout(self) -> None:
+        self.queue({})
+        self.behave(sleep=60)
+        env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src"))
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "from agent_pack.cli import main; main()", "worker", "run", str(self.config())],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(proc.kill)
+        deadline = time.monotonic() + 30
+        while not (self.home / "sleeping").exists():
+            self.assertLess(time.monotonic(), deadline, "runtime never received the prompt")
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=30), 0)
+        items, calls = self.tracker_state()
+        self.assertEqual((items[0]["status"], calls[-1]), ("open", "unclaim"))
+        self.assert_clean()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.home / "pid").read_text()), 0)
+
+    def test_unblocking_a_parked_item_gets_fresh_attempts(self) -> None:
+        self.queue({})
+        self.behave(crash=True)
+        cfg = load_worker_config(self.config(poll_interval_s=0.01))
+        tracker_path = self.root / "tracker.json"
+        reopened = False
+
+        def wait_and_reopen(_sec: float) -> None:
+            nonlocal reopened
+            if not reopened:
+                state = json.loads(tracker_path.read_text())
+                if state["items"][0]["status"] == "blocked":
+                    state["items"][0]["status"] = "open"
+                    state["items"][0]["block_reason"] = ""
+                    tracker_path.write_text(json.dumps(state))
+                    self.behave(reply="Fixed cleanly.", shell="echo fixed > fixed.txt")
+                    reopened = True
+
+        with mock.patch.object(worker._STOP, "wait", wait_and_reopen):
+            records = run_worker(cfg, max_items=4)
+        self.assertTrue(reopened)
+        self.assertEqual([r["outcome"] for r in records[:3]], ["failed", "failed", "blocked"])
+        self.assertEqual((records[3]["outcome"], records[3]["settled"], records[3]["prompted"]), ("needs_review", True, True))
+        self.assert_clean()
+
+    def test_cli_validate_config(self) -> None:
+        ok = CliRunner().invoke(main, ["worker", "validate-config", str(self.config())])
+        self.assertEqual(ok.exit_code, 0, ok.output)
+        self.assertIn("amplifier-core", ok.output)
+        bad = CliRunner().invoke(main, ["worker", "validate-config", str(self.config(project="Nope"))])
+        self.assertEqual(bad.exit_code, 1)
+        self.assertIn("invalid project name", bad.output)
+
+
+if __name__ == "__main__":
+    unittest.main()

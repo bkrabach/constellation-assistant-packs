@@ -1183,3 +1183,49 @@ def parity_check_gate(
         raise click.exceptions.Exit(1)
     if verdict["decision"] == "unverified":
         raise click.exceptions.Exit(2)
+
+
+@main.group()
+def worker() -> None:
+    """Run a scoped autonomous Beads worker (one item, one isolated turn at a time)."""
+
+
+def _load_worker(config_path: Path):
+    from .worker import WorkerConfigError, load_worker_config
+
+    try:
+        return load_worker_config(config_path)
+    except WorkerConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@worker.command("validate-config")
+@click.argument("config_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def worker_validate_config(config_path: Path) -> None:
+    """Validate a worker TOML config without claiming anything."""
+    cfg = _load_worker(config_path)
+    routes = ", ".join(route.name for route in cfg.routes)
+    click.echo(f"[OK] project={cfg.project} actor={cfg.actor} routes={routes}")
+    click.echo(f"     never modifies: {', '.join(cfg.forbidden_repos)}")
+
+
+@worker.command("run")
+@click.argument("config_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--once", is_flag=True, help="Make one claim attempt, then exit.")
+@click.option("--max-items", type=click.IntRange(min=1), help="Exit after working this many items.")
+def worker_run(config_path: Path, once: bool, max_items: int | None) -> None:
+    """Claim and work ready items until stopped."""
+    import logging
+
+    from .worker import WorkerError, run_worker, succeeded
+
+    cfg = _load_worker(config_path)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        records = run_worker(cfg, once=once, max_items=max_items)
+    except WorkerError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if once:
+        click.echo(json.dumps(records[0] if records else {"outcome": "idle"}, indent=2))
+        if records and not succeeded(records[0]):
+            raise click.exceptions.Exit(1)
