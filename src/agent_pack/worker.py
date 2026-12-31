@@ -803,7 +803,10 @@ def preserve_work(route: Route, checkout: Path, base: str, branch: str, item_id:
     tips = {name: sha for sha, name in (line.split("\t") for line in _git("ls-remote", str(checkout)).splitlines())}
     if "HEAD" not in tips:
         raise WorkerError("checkout has no HEAD commit")
-    _git("-C", repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", str(checkout), f"+HEAD:{ref}")
+    _git(
+        "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+        str(checkout), f"+HEAD:{ref}",
+    )
     parent = _git("-C", repo, "rev-parse", "--verify", ref)
     if parent != tips["HEAD"]:
         raise WorkerError("saved branch does not match the checkout HEAD")
@@ -1203,7 +1206,7 @@ def _resolve_remote_base(
     base_branch, remote_sha = _advertise_remote_head(repo, push_url, push_env, custody)
     if not _commit_exists(repo, remote_sha):
         fetch_argv = _git_prefix(
-            "-C", repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+            "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
             push_url, f"refs/heads/{base_branch}",
         )
         rc, stdout, stderr = _run_interruptible(
@@ -1242,15 +1245,9 @@ def _is_text_chars(text: str) -> bool:
 
 
 def _decode_inspectable_texts(data: bytes) -> list[str] | None:
-    """Strictly decode recognized UTF-8/UTF-16/UTF-32 text; return None for opaque/binary/compressed blobs."""
+    """Strictly decode UTF-8 or BOM-marked UTF-16/UTF-32 text; return None for opaque or ambiguous blobs."""
     if not data:
         return [""]
-    if b"\0" not in data:
-        try:
-            text = data.decode("utf-8")
-            return [text] if _is_text_chars(text) else None
-        except UnicodeDecodeError:
-            return None
     if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         try:
             text = data.decode("utf-32")
@@ -1263,17 +1260,13 @@ def _decode_inspectable_texts(data: bytes) -> list[str] | None:
             return [text] if _is_text_chars(text) else None
         except UnicodeDecodeError:
             return None
-    candidates: list[str] = []
-    for width, encoding in ((4, "utf-32-le"), (4, "utf-32-be"), (2, "utf-16-le"), (2, "utf-16-be")):
-        if len(data) % width != 0:
-            continue
-        try:
-            text = data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-        if _is_text_chars(text):
-            candidates.append(text)
-    return candidates or None
+    if b"\0" in data:
+        return None
+    try:
+        text = data.decode("utf-8")
+        return [text] if _is_text_chars(text) else None
+    except UnicodeDecodeError:
+        return None
 
 
 def _blob_has_private_repo_ref(data: bytes) -> bool:

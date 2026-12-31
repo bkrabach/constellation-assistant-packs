@@ -1553,6 +1553,14 @@ print(json.dumps({
                 "z = zipfile.ZipFile('doc.zip', 'w', zipfile.ZIP_DEFLATED); z.writestr('a.txt', 'org/ops-personal'); z.close()\" "
                 "&& git add doc.zip && git commit -qm zip"
             )),
+            ("ambiguous binary decoding as printable UTF-16 without BOM", (
+                f"{sys.executable} -c \"open('ambig16.bin', 'wb').write(b'A\\x00B\\x00C\\x00D\\x00')\" "
+                "&& git add ambig16.bin && git commit -qm ambig16"
+            )),
+            ("ambiguous binary decoding as printable UTF-32 without BOM", (
+                f"{sys.executable} -c \"open('ambig32.bin', 'wb').write(b'A\\x00\\x00\\x00B\\x00\\x00\\x00')\" "
+                "&& git add ambig32.bin && git commit -qm ambig32"
+            )),
         ):
             with self.subTest(name):
                 self.queue({"title": f"Opaque check {name}"})
@@ -1833,13 +1841,17 @@ print(json.dumps({
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         git(self.repo, "switch", "-q", "main")
 
-        # 3. Remote origin/main advances in another clone (not fetched locally) -> auto-PR fetches & succeeds.
+        # 3. Remote origin/main advances in another clone (not fetched locally) -> auto-PR fetches & succeeds
+        #    without overwriting pre-existing FETCH_HEAD in the original repository.
         other = self.root / "other-clone"
         subprocess.run(["git", "clone", "--quiet", str(origin), str(other)], check=True)
         (other / "upstream.txt").write_text("upstream advance\n")
         git(other, "add", "upstream.txt")
         git(other, "commit", "--quiet", "-m", "upstream commit")
         git(other, "push", "--quiet", "origin", "main")
+        fetch_head = self.repo / ".git" / "FETCH_HEAD"
+        sentinel = f"{self.head}\t\tbranch 'sentinel' of origin\n"
+        fetch_head.write_text(sentinel)
         self.queue({"title": "Remote main ahead"})
         self.behave(shell="echo ok3 > ok3.txt && git add ok3.txt && git commit -qm ok3", reply="Done.")
         self.gh_state(create_output="https://github.com/example/project/pull/66\n")
@@ -1848,6 +1860,7 @@ print(json.dumps({
         self.assertEqual((record["outcome"], record["item_state"]), ("resolved", "resolved"))
         self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/66")
         self.assertEqual(git(origin, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+        self.assertEqual(fetch_head.read_text(), sentinel)
         self.assert_clean()
 
         # 4. Concurrent fetch overwriting FETCH_HEAD after missing remote base fetch cannot bypass ancestry check.
