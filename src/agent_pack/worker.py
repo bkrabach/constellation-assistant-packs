@@ -1185,23 +1185,64 @@ def _has_private_repo_ref(text: str) -> bool:
     return False
 
 
-def _blob_has_private_repo_ref(data: bytes) -> bool:
+def _blob_has_match(data: bytes, predicate) -> bool:
     """Inspect raw blob bytes as UTF-8, UTF-16LE, and UTF-16BE (both byte alignments)."""
-    if _has_private_repo_ref(data.decode("utf-8", errors="replace")):
+    if predicate(data.decode("utf-8", errors="replace")):
         return True
     for encoding in ("utf-16-le", "utf-16-be"):
         for offset in (0, 1):
             chunk = data[offset:]
             usable = len(chunk) - (len(chunk) % 2)
-            if usable >= 2 and _has_private_repo_ref(chunk[:usable].decode(encoding, errors="replace")):
+            if usable >= 2 and predicate(chunk[:usable].decode(encoding, errors="replace")):
                 return True
     return False
 
 
+def _blob_has_private_repo_ref(data: bytes) -> bool:
+    return _blob_has_match(data, _has_private_repo_ref)
+
+
+def _has_secret(text: str) -> bool:
+    return bool(SECRET_RE.search(text))
+
+
+def _verify_canonical_repo(
+    cfg: WorkerConfig, repo: Path, gh_repo: str, custody: subprocess.Popen | None,
+) -> bool:
+    """Verify canonical GitHub repo identity before pushing; return whether the repo is private."""
+    rc, stdout, stderr = _gh(cfg, repo, custody, "repo", "view", gh_repo, "--json", "nameWithOwner,url,isPrivate")
+    if rc != 0:
+        raise WorkerError(f"gh repo view failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+    try:
+        info = json.loads(stdout)
+    except ValueError as exc:
+        raise WorkerError("gh repo view did not return valid JSON") from exc
+    if not isinstance(info, dict):
+        raise WorkerError("gh repo view did not return a JSON object")
+    name_with_owner, canonical_url, is_private = info.get("nameWithOwner"), info.get("url"), info.get("isPrivate")
+    if not isinstance(name_with_owner, str) or not isinstance(canonical_url, str) or type(is_private) is not bool:
+        raise WorkerError("gh repo view returned incomplete repository identity metadata")
+    canonical_slug = _github_repo_slug(canonical_url)
+    expected_owner_repo = gh_repo.split("/", 1)[1] if gh_repo.count("/") == 2 else ""
+    if not canonical_slug or canonical_slug.casefold() != gh_repo.casefold():
+        raise WorkerError("origin repository identity does not match canonical GitHub repository")
+    if name_with_owner.strip().casefold() != expected_owner_repo.casefold():
+        raise WorkerError("origin repository name does not match canonical GitHub repository")
+    forbidden = forbidden_match([canonical_slug, name_with_owner], cfg.forbidden_repos)
+    if forbidden:
+        raise WorkerError(f"canonical repository targets a forbidden repository ({forbidden})")
+    return is_private
+
+
 def _scan_commit_blobs(
-    repo: str, commits: list[str], gh_repo: str, custody: subprocess.Popen | None = None,
+    repo: str,
+    commits: list[str],
+    gh_repo: str,
+    *,
+    check_private_names: bool,
+    custody: subprocess.Popen | None = None,
 ) -> None:
-    """Scan every path and raw blob introduced in ``commits``, independent of ``.gitattributes``."""
+    """Scan every path and raw blob introduced in ``commits`` for secrets and (if public) private names."""
     seen_blobs: set[str] = set()
     git_prefix = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-C", repo]
     for commit in commits:
@@ -1209,15 +1250,17 @@ def _scan_commit_blobs(
         raw = _git("-C", repo, "diff-tree", "--no-commit-id", "--root", "-r", "-m", "-z", "--no-renames", commit)
         parts = [p for p in raw.split("\0") if p] if raw else []
         if len(parts) % 2 != 0:
-            raise WorkerError("could not inspect commit tree entries for public boundary check")
+            raise WorkerError("could not inspect commit tree entries for publication boundary check")
         for meta, rel_path in zip(parts[::2], parts[1::2]):
-            if _has_private_repo_ref(rel_path):
+            if _has_secret(rel_path):
+                raise WorkerError("refusing to publish secret material in file path")
+            if check_private_names and _has_private_repo_ref(rel_path):
                 raise WorkerError(
                     f"refusing to publish private (-personal) reference in path to public repository {gh_repo}"
                 )
             fields = meta.lstrip(":").split()
             if len(fields) < 5:
-                raise WorkerError("could not inspect commit tree entries for public boundary check")
+                raise WorkerError("could not inspect commit tree entries for publication boundary check")
             new_mode, new_sha = fields[1], fields[3]
             if new_mode == "160000" or new_sha == "0" * 40 or new_sha in seen_blobs:
                 continue
@@ -1225,22 +1268,26 @@ def _scan_commit_blobs(
             _check_active(custody)
             size_text = _git("-C", repo, "cat-file", "-s", new_sha)
             if not size_text.isdigit() or int(size_text) > MAX_PUBLIC_BLOB_BYTES:
-                raise WorkerError("refusing to publish uninspectable large blob to public repository")
+                raise WorkerError("refusing to publish uninspectable large blob")
             try:
                 proc = subprocess.run([*git_prefix, "cat-file", "blob", new_sha], capture_output=True, timeout=60)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise WorkerError(f"could not read blob {new_sha[:12]}: {exc}") from exc
             if proc.returncode != 0:
-                raise WorkerError(f"could not read blob {new_sha[:12]} for public boundary check")
-            if _blob_has_private_repo_ref(proc.stdout):
+                raise WorkerError(f"could not read blob {new_sha[:12]} for publication boundary check")
+            if _blob_has_match(proc.stdout, _has_secret):
+                raise WorkerError("refusing to publish secret material in blob content")
+            if check_private_names and _blob_has_private_repo_ref(proc.stdout):
                 raise WorkerError(
                     f"refusing to publish private (-personal) reference in blob content to public repository {gh_repo}"
                 )
 
 
-def _check_public_boundary(
+def _check_publication_boundaries(
     repo: str,
     gh_repo: str,
+    *,
+    is_private: bool,
     base: str,
     head: str,
     item_id: str,
@@ -1250,26 +1297,31 @@ def _check_public_boundary(
     pr_body: str,
     custody: subprocess.Popen | None = None,
 ) -> None:
-    """Block ``-personal`` private-repo references from leaking to non-personal destinations."""
-    repo_name = gh_repo.rsplit("/", 1)[-1].lower()
-    if repo_name.endswith("-personal"):
-        return
+    """Enforce pre-push secret checks (always) and ``-personal`` private-name checks (non-private repos)."""
     commits = [line.strip() for line in _git("-C", repo, "rev-list", f"{base}..{head}").splitlines() if line.strip()]
     if not commits:
         raise WorkerError("refusing to publish without verifiable commits in the reviewed range")
     commit_meta = _git("-C", repo, "log", "--format=%H%n%an%n%ae%n%cn%n%ce%n%B", f"{base}..{head}")
-    surfaces = (
-        ("item id", item_id),
-        ("branch prefix", branch_prefix),
-        ("branch name", branch),
-        ("PR title", pr_title),
-        ("PR body", pr_body),
-        ("commit metadata", commit_meta),
-    )
-    for label, content in surfaces:
-        if _has_private_repo_ref(content):
-            raise WorkerError(f"refusing to publish private (-personal) reference in {label} to public repository {gh_repo}")
-    _scan_commit_blobs(repo, commits, gh_repo, custody)
+    for label, content in (("branch name", branch), ("commit metadata", commit_meta)):
+        if _has_secret(content):
+            raise WorkerError(f"refusing to publish secret material in {label}")
+    repo_name = gh_repo.rsplit("/", 1)[-1].lower()
+    check_private_names = not (is_private and repo_name.endswith("-personal"))
+    if check_private_names:
+        surfaces = (
+            ("item id", item_id),
+            ("branch prefix", branch_prefix),
+            ("branch name", branch),
+            ("PR title", pr_title),
+            ("PR body", pr_body),
+            ("commit metadata", commit_meta),
+        )
+        for label, content in surfaces:
+            if _has_private_repo_ref(content):
+                raise WorkerError(
+                    f"refusing to publish private (-personal) reference in {label} to public repository {gh_repo}"
+                )
+    _scan_commit_blobs(repo, commits, gh_repo, check_private_names=check_private_names, custody=custody)
 
 
 def _gh(cfg: WorkerConfig, cwd: Path, custody: subprocess.Popen | None, *args: str) -> tuple[int, str, str]:
@@ -1389,6 +1441,7 @@ def open_pull_request(
         raise WorkerError(
             f"reviewed base {base[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})"
         )
+    is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
 
     pr_title = redact(item["title"]).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
     approvals = [redact(str(entry)).strip() for entry in gate.get("approvals", ()) if str(entry).strip()]
@@ -1400,8 +1453,18 @@ def open_pull_request(
     if approvals:
         body_lines.append(f"Independent review approvals: {', '.join(approvals)}")
     pr_body = "\n".join(body_lines)
-    _check_public_boundary(
-        repo, gh_repo, base, head, item["id"], route.branch_prefix, branch, pr_title, pr_body, custody,
+    _check_publication_boundaries(
+        repo,
+        gh_repo,
+        is_private=is_private,
+        base=base,
+        head=head,
+        item_id=item["id"],
+        branch_prefix=route.branch_prefix,
+        branch=branch,
+        pr_title=pr_title,
+        pr_body=pr_body,
+        custody=custody,
     )
 
     push_argv = [
