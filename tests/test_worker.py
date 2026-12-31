@@ -216,6 +216,7 @@ if args[:2] == ["pr", "create"]:
     url = state.get("create_output", "https://github.com/example/project/pull/42").strip()
     state["created"] = {
         "url": url,
+        "state": "OPEN",
         "headRefName": branch,
         "headRefOid": origin_head(branch),
         "baseRefName": base,
@@ -1178,6 +1179,7 @@ print(json.dumps({
         self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Updated.")
         self.gh_state(existing=[{
             "url": "https://github.com/example/project/pull/77",
+            "state": "OPEN",
             "headRefName": "$BRANCH",
             "headRefOid": "$ORIGIN_HEAD",
             "baseRefName": "main",
@@ -1190,19 +1192,22 @@ print(json.dumps({
         self.assertEqual([c[:2] for c in self.gh_calls()], [["pr", "list"]])
         self.assert_clean()
 
-        # 2. Mismatched existing PRs (fork repo, stale head, wrong base, wrong host, wrong base repo) fail closed.
+        # 2. Mismatched existing PRs (fork repo, stale head, wrong base, wrong host, wrong base repo, closed/merged) fail closed.
         for name, bad_fields in (
             ("fork head repo", {"headRepository": {"nameWithOwner": "forker/project"}}),
             ("stale head sha", {"headRefOid": "0" * 40}),
             ("wrong base branch", {"baseRefName": "develop"}),
             ("wrong host url", {"url": "https://ghe.other.example/example/project/pull/89"}),
             ("wrong base repo url", {"url": "https://github.com/other/project/pull/89"}),
+            ("closed PR state", {"state": "CLOSED"}),
+            ("merged PR state", {"state": "MERGED"}),
         ):
             with self.subTest(name):
                 self.queue({"title": f"Mismatch {name}"})
                 self.behave(shell=f"echo {name!r} > fix.txt && git add fix.txt && git commit -qm fix", reply="Done.")
                 existing_row = {
                     "url": "https://github.com/example/project/pull/88",
+                    "state": "OPEN",
                     "headRefName": "$BRANCH",
                     "headRefOid": "$ORIGIN_HEAD",
                     "baseRefName": "main",
@@ -1308,6 +1313,14 @@ print(json.dumps({
                 f"{sys.executable} -c \"open('blob.bin', 'wb').write(b'\\x00\\x01\\xfforg/ops-personal\\x00')\" "
                 "&& git add blob.bin && git commit -qm bin"
             ), "", APPROVE_ALL),
+            ("utf-16le blob private name", {"title": "Clean"}, (
+                f"{sys.executable} -c \"open('u16le.txt', 'wb').write('org/ops-personal'.encode('utf-16-le'))\" "
+                "&& git add u16le.txt && git commit -qm u16le"
+            ), "", APPROVE_ALL),
+            ("utf-16be blob private name", {"title": "Clean"}, (
+                f"{sys.executable} -c \"open('u16be.txt', 'wb').write('org/ops-personal'.encode('utf-16-be'))\" "
+                "&& git add u16be.txt && git commit -qm u16be"
+            ), "", APPROVE_ALL),
             ("gitattributes -diff suppressed file", {"title": "Clean"}, (
                 "printf '*.dat -diff\\n' > .gitattributes && echo 'org/ops-personal' > secret.dat "
                 "&& git add .gitattributes secret.dat && git commit -qm attrs"
@@ -1358,6 +1371,13 @@ print(json.dumps({
         self.assertEqual((record["outcome"], record["item_state"]), ("resolved", "resolved"))
         self.assertEqual(record["pr_url"], "https://github.com/example/ops-personal/pull/5")
         self.assert_clean()
+
+        # Linear-time performance guard: large uninterrupted repo-name sequences scan quickly with zero backtracking.
+        large_clean = ("a" * 500_000).encode("ascii")
+        started = time.monotonic()
+        self.assertFalse(worker._blob_has_private_repo_ref(large_clean))
+        self.assertFalse(worker._has_private_repo_ref("a._-" * 125_000))
+        self.assertLess(time.monotonic() - started, 2.0)
 
     def test_auto_pr_refuses_unpushed_local_commits_and_non_default_local_branch(self) -> None:
         origin = self.add_bare_origin()

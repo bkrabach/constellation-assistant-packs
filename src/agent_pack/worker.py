@@ -75,11 +75,8 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
 BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*[/_-]?")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REPO_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
-PRIVATE_REPO_RE = re.compile(
-    r"[A-Za-z0-9][A-Za-z0-9._-]*[-_]personal(?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
-PR_JSON_FIELDS = "url,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"
+PRIVATE_SUFFIX_RE = re.compile(r"[-_]personal(?![A-Za-z0-9])", re.IGNORECASE)
+PR_JSON_FIELDS = "url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"
 BACKENDS = ("amplifier", "agent-runtime")
 CANCEL_WAIT_S = 30.0
 BLOCKED_RE = re.compile(r"^[\s>#*_`-]*(BLOCKED|NEEDS_HUMAN)\b[*_`]*\s*:", re.MULTILINE)
@@ -1175,17 +1172,46 @@ def _resolve_remote_base(
     return base_branch, remote_sha
 
 
-def _scan_commit_blobs(repo: str, commits: list[str], gh_repo: str) -> None:
+def _has_private_repo_ref(text: str) -> bool:
+    """Linear-time check for private ``*-personal`` repository references."""
+    floor = 0
+    for match in PRIVATE_SUFFIX_RE.finditer(text):
+        idx = match.start() - 1
+        while idx >= floor and text[idx] in "._-":
+            idx -= 1
+        if idx >= floor and text[idx].isascii() and text[idx].isalnum():
+            return True
+        floor = match.end()
+    return False
+
+
+def _blob_has_private_repo_ref(data: bytes) -> bool:
+    """Inspect raw blob bytes as UTF-8, UTF-16LE, and UTF-16BE (both byte alignments)."""
+    if _has_private_repo_ref(data.decode("utf-8", errors="replace")):
+        return True
+    for encoding in ("utf-16-le", "utf-16-be"):
+        for offset in (0, 1):
+            chunk = data[offset:]
+            usable = len(chunk) - (len(chunk) % 2)
+            if usable >= 2 and _has_private_repo_ref(chunk[:usable].decode(encoding, errors="replace")):
+                return True
+    return False
+
+
+def _scan_commit_blobs(
+    repo: str, commits: list[str], gh_repo: str, custody: subprocess.Popen | None = None,
+) -> None:
     """Scan every path and raw blob introduced in ``commits``, independent of ``.gitattributes``."""
     seen_blobs: set[str] = set()
     git_prefix = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-C", repo]
     for commit in commits:
+        _check_active(custody)
         raw = _git("-C", repo, "diff-tree", "--no-commit-id", "--root", "-r", "-m", "-z", "--no-renames", commit)
         parts = [p for p in raw.split("\0") if p] if raw else []
         if len(parts) % 2 != 0:
             raise WorkerError("could not inspect commit tree entries for public boundary check")
         for meta, rel_path in zip(parts[::2], parts[1::2]):
-            if PRIVATE_REPO_RE.search(rel_path):
+            if _has_private_repo_ref(rel_path):
                 raise WorkerError(
                     f"refusing to publish private (-personal) reference in path to public repository {gh_repo}"
                 )
@@ -1196,6 +1222,7 @@ def _scan_commit_blobs(repo: str, commits: list[str], gh_repo: str) -> None:
             if new_mode == "160000" or new_sha == "0" * 40 or new_sha in seen_blobs:
                 continue
             seen_blobs.add(new_sha)
+            _check_active(custody)
             size_text = _git("-C", repo, "cat-file", "-s", new_sha)
             if not size_text.isdigit() or int(size_text) > MAX_PUBLIC_BLOB_BYTES:
                 raise WorkerError("refusing to publish uninspectable large blob to public repository")
@@ -1205,7 +1232,7 @@ def _scan_commit_blobs(repo: str, commits: list[str], gh_repo: str) -> None:
                 raise WorkerError(f"could not read blob {new_sha[:12]}: {exc}") from exc
             if proc.returncode != 0:
                 raise WorkerError(f"could not read blob {new_sha[:12]} for public boundary check")
-            if PRIVATE_REPO_RE.search(proc.stdout.decode("utf-8", errors="replace")):
+            if _blob_has_private_repo_ref(proc.stdout):
                 raise WorkerError(
                     f"refusing to publish private (-personal) reference in blob content to public repository {gh_repo}"
                 )
@@ -1221,6 +1248,7 @@ def _check_public_boundary(
     branch: str,
     pr_title: str,
     pr_body: str,
+    custody: subprocess.Popen | None = None,
 ) -> None:
     """Block ``-personal`` private-repo references from leaking to non-personal destinations."""
     repo_name = gh_repo.rsplit("/", 1)[-1].lower()
@@ -1239,9 +1267,9 @@ def _check_public_boundary(
         ("commit metadata", commit_meta),
     )
     for label, content in surfaces:
-        if PRIVATE_REPO_RE.search(content):
+        if _has_private_repo_ref(content):
             raise WorkerError(f"refusing to publish private (-personal) reference in {label} to public repository {gh_repo}")
-    _scan_commit_blobs(repo, commits, gh_repo)
+    _scan_commit_blobs(repo, commits, gh_repo, custody)
 
 
 def _gh(cfg: WorkerConfig, cwd: Path, custody: subprocess.Popen | None, *args: str) -> tuple[int, str, str]:
@@ -1267,6 +1295,8 @@ def _pr_matches(entry: object, gh_repo: str, branch: str, head: str, base_branch
     if parsed.hostname.lower() != expected_host.lower():
         return None
     if not parsed.path.lower().startswith(f"/{expected_slug.lower()}/pull/"):
+        return None
+    if str(entry.get("state") or "").upper() != "OPEN":
         return None
     if entry.get("headRefName") != branch or entry.get("headRefOid") != head or entry.get("baseRefName") != base_branch:
         return None
@@ -1371,7 +1401,7 @@ def open_pull_request(
         body_lines.append(f"Independent review approvals: {', '.join(approvals)}")
     pr_body = "\n".join(body_lines)
     _check_public_boundary(
-        repo, gh_repo, base, head, item["id"], route.branch_prefix, branch, pr_title, pr_body,
+        repo, gh_repo, base, head, item["id"], route.branch_prefix, branch, pr_title, pr_body, custody,
     )
 
     push_argv = [
