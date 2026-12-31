@@ -1167,9 +1167,9 @@ def _github_repo_slug(url: str) -> str | None:
     host = path = ""
     if "://" in raw:
         parsed = urlsplit(raw)
-        if parsed.scheme not in ("https", "http", "ssh") or parsed.query or parsed.fragment:
+        if parsed.scheme not in ("https", "ssh") or parsed.query or parsed.fragment:
             return None
-        if parsed.scheme in ("https", "http") and (parsed.username is not None or parsed.password is not None):
+        if parsed.scheme == "https" and (parsed.username is not None or parsed.password is not None):
             return None
         host = (parsed.hostname or "").lower()
         path = parsed.path
@@ -1560,7 +1560,7 @@ def _pr_matches(entry: object, gh_repo: str, branch: str, head: str, base_branch
         return None
     candidate = url.strip()
     parsed = urlsplit(candidate)
-    if parsed.scheme not in ("https", "http") or not parsed.hostname or gh_repo.count("/") != 2:
+    if parsed.scheme != "https" or not parsed.hostname or gh_repo.count("/") != 2:
         return None
     expected_host, expected_owner, expected_repo = gh_repo.split("/", 2)
     expected_slug = f"{expected_owner}/{expected_repo}"
@@ -1629,7 +1629,7 @@ def _verify_pr_url(
 def _extract_pr_url(text: str) -> str | None:
     for line in reversed(text.splitlines()):
         candidate = line.strip()
-        if candidate.startswith(("https://", "http://")) and not any(ch.isspace() for ch in candidate):
+        if candidate.startswith("https://") and not any(ch.isspace() for ch in candidate):
             return candidate
     return None
 
@@ -1700,19 +1700,6 @@ def open_pull_request(
         pr_body=pr_body,
         custody=custody,
     )
-    repo_id, is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
-    if is_private != scan_is_private:
-        raise WorkerError("origin repository visibility changed before push")
-    if expected_target is not None:
-        exp_url, exp_repo, exp_id, exp_private = expected_target
-        if (
-            push_url != exp_url
-            or gh_repo.casefold() != exp_repo.casefold()
-            or repo_id != exp_id
-            or is_private != exp_private
-        ):
-            raise WorkerError("origin repository identity changed during worker execution")
-
     remote_ref = f"refs/heads/{branch}"
     ls_argv = _git_prefix("-C", repo, "ls-remote", push_url, remote_ref)
     rc, ls_stdout, ls_stderr = _run_interruptible(
@@ -1731,6 +1718,20 @@ def open_pull_request(
         raise WorkerError(
             f"remote branch {branch} already exists at {remote_branch_sha[:12]}; refusing to overwrite"
         )
+
+    repo_id, is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
+    if is_private != scan_is_private:
+        raise WorkerError("origin repository visibility changed before push")
+    if expected_target is not None:
+        exp_url, exp_repo, exp_id, exp_private = expected_target
+        if (
+            push_url != exp_url
+            or gh_repo.casefold() != exp_repo.casefold()
+            or repo_id != exp_id
+            or is_private != exp_private
+        ):
+            raise WorkerError("origin repository identity changed during worker execution")
+
     if not remote_branch_sha:
         push_argv = _git_prefix(
             "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",

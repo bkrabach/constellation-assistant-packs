@@ -1575,6 +1575,7 @@ print(json.dumps({
         for bad_url in (
             "/tmp/origin.git",
             "file:///tmp/origin.git",
+            "http://github.com/org/repo.git",
             "https://user:ghp_EmbeddedSecret123456@github.com/org/repo.git",
             "https://user@github.com/org/repo.git",
             "https://github.com/org/repo/extra",
@@ -1586,6 +1587,9 @@ print(json.dumps({
         embedded_secret = "ghp_EmbeddedOriginSecret123456"
         cases = (
             ("local non-github origin fails closed", lambda: git(self.repo, "remote", "add", "origin", str(self.root / "bare.git")), "unambiguous GitHub"),
+            ("plaintext http origin rejected", lambda: git(
+                self.repo, "remote", "add", "origin", "http://github.com/example/project.git",
+            ), "unambiguous GitHub"),
             ("credential-bearing https origin rejected", lambda: git(
                 self.repo, "remote", "add", "origin", f"https://user:{embedded_secret}@github.com/example/project.git",
             ), "must not embed credentials"),
@@ -1850,6 +1854,37 @@ print(json.dumps({
         with (
             self.patch_origin_slug(origin, "github.com/example/ops-personal"),
             mock.patch.object(worker, "_check_publication_boundaries", side_effect=flip_visibility_during_scan),
+        ):
+            record = self.run_once(
+                gh_bin=str(self.gh), route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL),
+            )
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("visibility changed before push", record["pr_error"])
+        self.assertNotIn("pr_url", record)
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
+
+        # Visibility flip from private to public DURING remote-branch ls-remote lookup aborts before git push.
+        self.queue({"title": "Sync with acme/ops-personal"})
+        self.behave(shell="echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state(repo_view={"isPrivate": True}, create_output="https://github.com/example/ops-personal/pull/6\n")
+        real_run_int = worker._run_interruptible
+
+        def flip_visibility_during_branch_lookup(argv, **kwargs):
+            res = real_run_int(argv, **kwargs)
+            if argv[0] == "git" and "ls-remote" in argv and any(arg.startswith("refs/heads/") for arg in argv):
+                state_path = self.root / "gh_state.json"
+                payload = json.loads(state_path.read_text())
+                payload["repo_view"] = {"isPrivate": False}
+                state_path.write_text(json.dumps(payload))
+            return res
+
+        with (
+            self.patch_origin_slug(origin, "github.com/example/ops-personal"),
+            mock.patch.object(worker, "_run_interruptible", side_effect=flip_visibility_during_branch_lookup),
         ):
             record = self.run_once(
                 gh_bin=str(self.gh), route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL),
@@ -2254,7 +2289,7 @@ print(json.dumps({
         self.assertIn("already exists", record["pr_error"])
         self.assertNotIn("pr_url", record)
         self.assertEqual(git(origin, "rev-parse", f"refs/heads/{existing_branch}"), self.head)
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
