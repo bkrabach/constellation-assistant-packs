@@ -1283,6 +1283,35 @@ def _scan_commit_blobs(
                 )
 
 
+def _scan_commit_objects(
+    repo: str,
+    commits: list[str],
+    gh_repo: str,
+    *,
+    check_private_names: bool,
+    custody: subprocess.Popen | None = None,
+) -> None:
+    """Inspect complete raw commit objects (all headers + message) for secrets and private names."""
+    git_prefix = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-C", repo]
+    for commit in commits:
+        _check_active(custody)
+        size_text = _git("-C", repo, "cat-file", "-s", commit)
+        if not size_text.isdigit() or int(size_text) > MAX_PUBLIC_BLOB_BYTES:
+            raise WorkerError("refusing to publish uninspectable large commit object")
+        try:
+            proc = subprocess.run([*git_prefix, "cat-file", "commit", commit], capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise WorkerError(f"could not read commit object {commit[:12]}: {exc}") from exc
+        if proc.returncode != 0:
+            raise WorkerError(f"could not read commit object {commit[:12]} for publication boundary check")
+        if _blob_has_match(proc.stdout, _has_secret):
+            raise WorkerError("refusing to publish secret material in commit object")
+        if check_private_names and _blob_has_private_repo_ref(proc.stdout):
+            raise WorkerError(
+                f"refusing to publish private (-personal) reference in commit object to public repository {gh_repo}"
+            )
+
+
 def _check_publication_boundaries(
     repo: str,
     gh_repo: str,
@@ -1301,10 +1330,8 @@ def _check_publication_boundaries(
     commits = [line.strip() for line in _git("-C", repo, "rev-list", f"{base}..{head}").splitlines() if line.strip()]
     if not commits:
         raise WorkerError("refusing to publish without verifiable commits in the reviewed range")
-    commit_meta = _git("-C", repo, "log", "--format=%H%n%an%n%ae%n%cn%n%ce%n%B", f"{base}..{head}")
-    for label, content in (("branch name", branch), ("commit metadata", commit_meta)):
-        if _has_secret(content):
-            raise WorkerError(f"refusing to publish secret material in {label}")
+    if _has_secret(branch):
+        raise WorkerError("refusing to publish secret material in branch name")
     repo_name = gh_repo.rsplit("/", 1)[-1].lower()
     check_private_names = not (is_private and repo_name.endswith("-personal"))
     if check_private_names:
@@ -1314,14 +1341,35 @@ def _check_publication_boundaries(
             ("branch name", branch),
             ("PR title", pr_title),
             ("PR body", pr_body),
-            ("commit metadata", commit_meta),
         )
         for label, content in surfaces:
             if _has_private_repo_ref(content):
                 raise WorkerError(
                     f"refusing to publish private (-personal) reference in {label} to public repository {gh_repo}"
                 )
+    _scan_commit_objects(repo, commits, gh_repo, check_private_names=check_private_names, custody=custody)
     _scan_commit_blobs(repo, commits, gh_repo, check_private_names=check_private_names, custody=custody)
+
+
+def _preflight_auto_pr(cfg: WorkerConfig, route: Route, custody: subprocess.Popen | None) -> None:
+    """Verify canonical auto-PR target before cloning or modifying the local repository."""
+    try:
+        _, gh_repo = _resolve_push_target(cfg, route)
+        _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
+    except WorkerError as exc:
+        if any(
+            marker in str(exc)
+            for marker in (
+                "forbidden repository",
+                "canonical GitHub repository",
+                "multiple push URLs",
+                "different repositories",
+                "unambiguous GitHub",
+                "no origin push URL",
+            )
+        ):
+            raise Refused(str(exc)) from exc
+        raise
 
 
 def _gh(cfg: WorkerConfig, cwd: Path, custody: subprocess.Popen | None, *args: str) -> tuple[int, str, str]:
@@ -1679,6 +1727,8 @@ def _work_item(
     early: tuple[str, str] | None = None
 
     try:
+        if route.auto_pr:
+            _preflight_auto_pr(cfg, route, custody)
         base = prepare_checkout(cfg, route, checkout)
         turn = run_turn(build_prompt(cfg, route, item))
         saved, _ = save_checkout()
