@@ -245,7 +245,13 @@ if args[:2] == ["pr", "list"]:
         and created.get("headRefName") == branch
     ):
         if not any(e.get("url") == created.get("url") for e in entries):
-            entries.append(dict(created))
+            created_row = dict(created)
+            for k, v in (state.get("list_created_override") or {}).items():
+                if v == "$DELETE":
+                    created_row.pop(k, None)
+                else:
+                    created_row[k] = v
+            entries.append(created_row)
     if isinstance(created, dict):
         for extra in state.get("post_create_entries", []):
             row = dict(extra)
@@ -316,7 +322,17 @@ if args[:2] == ["pr", "view"]:
                 break
     if "baseRefName" in view_payload:
         view_payload["baseRefOid"] = origin_head(view_payload["baseRefName"])
-    view_payload.update(state.get("view_override") or {})
+    ov_seq = state.get("view_override_seq")
+    if isinstance(ov_seq, list) and ov_seq:
+        ov = ov_seq.pop(0) or {}
+        state_path.write_text(json.dumps(state))
+    else:
+        ov = state.get("view_override") or {}
+    for k, v in ov.items():
+        if v == "$DELETE":
+            view_payload.pop(k, None)
+        else:
+            view_payload[k] = v
     if view_payload.get("baseRefOid") == "$ORIGIN_BASE":
         view_payload["baseRefOid"] = origin_head(view_payload.get("baseRefName") or "main")
     print(json.dumps(view_payload))
@@ -3299,6 +3315,68 @@ print(json.dumps({
                     self.assertNotIn(["pr", "close"], calls_9k)
                     self.assertNotIn("resolve", self.tracker_state()[1])
                 self.assert_clean()
+
+        # 9l. Incomplete or malformed headRefOid / baseRefOid metadata is INDETERMINATE (not a confirmed mismatch):
+        #     - Transient incomplete metadata in first view recovers via bounded reconciliation and resolves.
+        #     - Persistent incomplete metadata in view OR reconciliation list fallback NEVER closes the PR or resolves.
+        bad_oid_cases = (
+            ("missing headRefOid", {"headRefOid": "$DELETE"}),
+            ("null headRefOid", {"headRefOid": None}),
+            ("malformed headRefOid", {"headRefOid": "not-a-40-hex-sha"}),
+            ("missing baseRefOid", {"baseRefOid": "$DELETE"}),
+            ("null baseRefOid", {"baseRefOid": None}),
+            ("malformed baseRefOid", {"baseRefOid": "xyz-bad-base"}),
+        )
+        # 9l-i: transient incomplete metadata on first view -> recovers on reconciliation view.
+        for label, bad_oid in bad_oid_cases[:2]:
+            with self.subTest(f"transient {label}"):
+                self.queue({"title": f"Transient {label}"})
+                self.behave(shell="echo l1 > l1.txt && git add l1.txt && git commit -qm l1", reply="Done.")
+                url = "https://github.com/example/project/pull/870"
+                self.gh_state(
+                    existing=[pre_existing_pr],
+                    create_output=f"{url}\n",
+                    view_override_seq=[bad_oid, {}],
+                )
+                with self.patch_origin_slug(origin):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+                self.assertEqual(record["pr_url"], url)
+                self.assertNotIn(["pr", "close"], [c[:2] for c in self.gh_calls()])
+                self.assert_clean()
+
+        # 9l-ii: persistent incomplete metadata in view AND in reconciliation list fallback -> NEVER closes or resolves.
+        for label, bad_oid in bad_oid_cases:
+            for mode in ("persistent view", "persistent view failure + list fallback"):
+                with self.subTest(f"{mode}: {label}"):
+                    self.queue({"title": f"{mode}: {label}"})
+                    self.behave(shell="echo l2 > l2.txt && git add l2.txt && git commit -qm l2", reply="Done.")
+                    url = "https://github.com/example/project/pull/871"
+                    if mode == "persistent view":
+                        self.gh_state(
+                            existing=[pre_existing_pr],
+                            create_output=f"{url}\n",
+                            view_override=bad_oid,
+                        )
+                    else:
+                        self.gh_state(
+                            existing=[pre_existing_pr],
+                            create_output=f"{url}\n",
+                            fail_view="HTTP 503: view unavailable",
+                            list_created_override=bad_oid,
+                        )
+                    with self.patch_origin_slug(origin):
+                        record = self.run_once(gh_bin=str(self.gh), route=route)
+                    self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+                    self.assertFalse(worker.succeeded(record))
+                    self.assertIn(url, record["pr_error"])
+                    self.assertIn("manual reconciliation required", record["pr_error"])
+                    self.assertNotIn("pr_url", record)
+                    self.assertNotIn(["pr", "close"], [c[:2] for c in self.gh_calls()])
+                    gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+                    self.assertEqual(gh_snapshot.get("closed_urls") or [], [])
+                    self.assertNotIn("resolve", self.tracker_state()[1])
+                    self.assert_clean()
 
         # 10. Positive case: remote default branch advances AFTER push to an UNRELATED upstream commit
         #     (preserving merge-base == reviewed base) -> fetches missing base commit and resolves cleanly.

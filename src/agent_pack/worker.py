@@ -1843,6 +1843,21 @@ def _verify_pr_url(
     return matched
 
 
+def _check_pr_oids(entry: dict, head: str, base_verifier) -> bool:
+    """Return True if OIDs match, False on confirmed mismatch, or raise _VerificationIndeterminate if missing/malformed."""
+    head_oid = entry.get("headRefOid")
+    if not isinstance(head_oid, str) or not SHA_RE.fullmatch(head_oid):
+        raise _VerificationIndeterminate("PR metadata is missing a valid headRefOid")
+    if head_oid != head:
+        return False
+    base_oid = entry.get("baseRefOid")
+    if not isinstance(base_oid, str) or not SHA_RE.fullmatch(base_oid):
+        raise _VerificationIndeterminate("PR metadata is missing a valid baseRefOid")
+    if base_verifier is not None and not base_verifier(base_oid):
+        return False
+    return True
+
+
 def _verify_or_close_pr_entry(
     cfg: WorkerConfig,
     repo: Path,
@@ -1865,14 +1880,16 @@ def _verify_or_close_pr_entry(
             f"viewed PR URL disagreed with requested PR URL ({url}); "
             "refusing to accept or close automatically (manual review required)"
         )
+    attributed_url = _is_attributed_created_pr(entry, gh_repo, branch, base_branch, attempt_marker)
+    if attributed_url and _normalize_pr_url(attributed_url) == req_norm:
+        if _check_pr_oids(entry, head, base_verifier):
+            return attributed_url
+        close_note = _close_mismatched_pr(cfg, repo, gh_repo, attributed_url, custody)
+        raise WorkerError(f"created PR failed head/base/repository verification ({close_note})")
     matched = _pr_matches(entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
     if matched:
         return matched
-    attributed_url = _is_attributed_created_pr(entry, gh_repo, branch, base_branch, attempt_marker)
-    if attributed_url and _normalize_pr_url(attributed_url) == req_norm:
-        close_note = _close_mismatched_pr(cfg, repo, gh_repo, attributed_url, custody)
-    else:
-        close_note = f"not closed (PR {url} could not be positively attributed to this attempt; manual review required)"
+    close_note = f"not closed (PR {url} could not be positively attributed to this attempt; manual review required)"
     raise WorkerError(f"created PR failed head/base/repository verification ({close_note})")
 
 
@@ -1923,14 +1940,14 @@ def _reconcile_created_pr(
         try:
             view_entry = _view_pr(cfg, repo, gh_repo, target_url, custody)
         except WorkerError as view_exc:
-            # Only close on a confirmed mismatch; indeterminate verification failures must never auto-close.
+            # Only close on a confirmed OID/merge-base mismatch; incomplete/indeterminate metadata never auto-closes.
             try:
-                list_match = _pr_matches(list_entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
+                oids_match = _check_pr_oids(list_entry, head, base_verifier)
             except _VerificationIndeterminate as indet:
                 raise WorkerError(
                     f"{view_exc}; {indet} (could not verify state of created PR {target_url}; manual reconciliation required)"
                 ) from indet
-            if not list_match:
+            if not oids_match:
                 close_note = _close_mismatched_pr(cfg, repo, gh_repo, target_url, custody)
                 raise WorkerError(
                     f"created PR failed head/base/repository verification after persistent view failure "
