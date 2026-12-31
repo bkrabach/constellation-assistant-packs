@@ -1132,6 +1132,49 @@ else:
         self.assertEqual(git(self.repo, "show", f"{record['branch']}:snap.txt"), "v2")
         self.assert_clean()
 
+    def test_preserve_work_retains_whitespace_only_filename_on_initial_and_retry_saves(self) -> None:
+        marker = self.root / "ws_review_ran"
+        ws_reviewer_body = f"""
+import json, os
+from pathlib import Path
+head = os.environ["REVIEW_HEAD_SHA"]
+flag = Path({str(marker)!r})
+if not flag.exists():
+    flag.write_text(head)
+    print(json.dumps({{
+        "reviews": [
+            {{"reviewer": "rev-a", "family": "fam-a", "head_sha": head, "verdict": "request_changes",
+              "p1_findings": ["update whitespace file content"]}},
+            {{"reviewer": "rev-b", "family": "fam-b", "head_sha": head, "verdict": "approve"}},
+        ],
+    }}))
+else:
+    print(json.dumps({{
+        "reviews": [
+            {{"reviewer": "rev-a", "family": "fam-a", "head_sha": head, "verdict": "approve"}},
+            {{"reviewer": "rev-b", "family": "fam-b", "head_sha": head, "verdict": "approve"}},
+        ],
+    }}))
+"""
+        self.queue({"title": "Whitespace-only filename"})
+        self.behave(turns=[
+            {"shell": "printf 'v1\\n' > '   ' && git add '   ' && git commit -qm 'add spaces'", "reply": "v1"},
+            {"shell": "printf 'v2\\n' > '   ' && git add '   ' && git commit -qm 'fix spaces'", "reply": "v2"},
+        ])
+        record = self.run_once(
+            route="resolve_on_complete = true\nmax_review_retries = 1\n" + self.reviewer(ws_reviewer_body)
+        )
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+        self.assertEqual(record["review_retries"], 1)
+        self.assertTrue(record["branch"])
+        self.assertIn("   ", record["changed_files"])
+        self.assertNotEqual(
+            git(self.repo, "rev-parse", f"{self.head}^{{tree}}"),
+            git(self.repo, "rev-parse", f"refs/heads/{record['branch']}^{{tree}}"),
+        )
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:   "), "v2")
+        self.assert_clean()
+
     def test_review_retry_exhausts_cleanly_without_opening_pr(self) -> None:
         origin = self.add_bare_origin()
         self.queue({})
@@ -1720,7 +1763,7 @@ print(json.dumps({
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 self.assertIn("private (-personal) reference", record["pr_error"])
-                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 self.assert_clean()
 
@@ -1756,7 +1799,7 @@ print(json.dumps({
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 self.assertIn("opaque or unsupported-encoding blob", record["pr_error"])
-                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 self.assertTrue(git(self.repo, "rev-parse", "--verify", f"refs/heads/{record['branch']}"))
                 self.assert_clean()
@@ -1772,7 +1815,7 @@ print(json.dumps({
         self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
         self.assertFalse(worker.succeeded(record))
         self.assertIn("private (-personal) reference", record["pr_error"])
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         self.assert_clean()
 
@@ -1788,6 +1831,36 @@ print(json.dumps({
         self.assertFalse(worker.succeeded(record))
         self.assertIn("private (-personal) reference", record["pr_error"])
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+        self.assert_clean()
+
+        # Visibility flip from private to public during _check_publication_boundaries aborts before git push.
+        self.queue({"title": "Sync with acme/ops-personal"})
+        self.behave(shell="echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state(repo_view={"isPrivate": True}, create_output="https://github.com/example/ops-personal/pull/6\n")
+        real_boundaries = worker._check_publication_boundaries
+
+        def flip_visibility_during_scan(*args, **kwargs):
+            res = real_boundaries(*args, **kwargs)
+            state_path = self.root / "gh_state.json"
+            payload = json.loads(state_path.read_text())
+            payload["repo_view"] = {"isPrivate": False}
+            state_path.write_text(json.dumps(payload))
+            return res
+
+        with (
+            self.patch_origin_slug(origin, "github.com/example/ops-personal"),
+            mock.patch.object(worker, "_check_publication_boundaries", side_effect=flip_visibility_during_scan),
+        ):
+            record = self.run_once(
+                gh_bin=str(self.gh), route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL),
+            )
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("visibility changed before push", record["pr_error"])
+        self.assertNotIn("pr_url", record)
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+        self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
         # A destination ending in -personal with isPrivate=true may publish cleanly.
@@ -1923,7 +1996,7 @@ print(json.dumps({
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 self.assertIn("secret material", record["pr_error"])
-                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 # Local recovery branch survives, and diagnostics never echo the secret.
                 self.assertTrue(git(self.repo, "rev-parse", "--verify", f"refs/heads/{record['branch']}"))
@@ -1982,9 +2055,43 @@ print(json.dumps({
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 self.assertIn("Git LFS pointer", record["pr_error"])
-                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 self.assert_clean()
+
+        # 5. Embedded NUL bytes or oversized reviewer metadata fail closed before push (and ValueError is normalized).
+        for name, rev_body, expected_err in (
+            (
+                "embedded NUL in reviewer name",
+                REVIEWS % '[("rev-\\x00-a", "fam-a", head, "approve"), ("rev-b", "fam-b", head, "approve")]',
+                "embedded NUL",
+            ),
+            (
+                "oversized reviewer metadata",
+                REVIEWS % f'[({"r" * 220!r}, "fam-a", head, "approve"), ("rev-b", "fam-b", head, "approve")]',
+                "oversized reviewer metadata",
+            ),
+        ):
+            with self.subTest(name):
+                self.queue({"title": f"Bad PR metadata ({name})"})
+                self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+                self.gh_state(create_output="https://github.com/example/project/pull/910\n")
+                bad_route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(rev_body)
+                with self.patch_origin_slug(origin, "github.com/example/project"):
+                    record = self.run_once(gh_bin=str(self.gh), route=bad_route)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+                self.assertFalse(worker.succeeded(record))
+                self.assertIn(expected_err, record["pr_error"])
+                self.assertNotIn("pr_url", record)
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+                self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
+        with self.assertRaises(worker.WorkerError):
+            worker._run_interruptible(
+                ["git", "status\0bad"], cwd=self.repo, env=None, timeout_s=5, custody=None, label="git status"
+            )
 
     def test_auto_pr_refuses_unpushed_local_commits_and_non_default_local_branch(self) -> None:
         origin = self.add_bare_origin()

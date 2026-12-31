@@ -862,7 +862,17 @@ def preserve_work(
                 commit = _git(*snapshot, "commit-tree", tree, "-p", parent, "-m", message, env=env)
                 _git("-C", repo, "update-ref", staging, commit)
         head = _git("-C", repo, "rev-parse", "--verify", staging)
-        files = _git("-C", repo, "diff", "--name-only", base, head).splitlines()
+        has_changes = (
+            _git("-C", repo, "rev-parse", "--verify", f"{base}^{{tree}}")
+            != _git("-C", repo, "rev-parse", "--verify", f"{head}^{{tree}}")
+        )
+        diff_proc = subprocess.run(
+            _git_prefix("-C", repo, "diff", "--name-only", "-z", base, head),
+            capture_output=True, text=True, errors="replace", timeout=60,
+        )
+        if diff_proc.returncode != 0:
+            raise WorkerError(f"git diff failed: {redact(diff_proc.stderr).strip()[:400]}")
+        files = [name for name in diff_proc.stdout.split("\0") if name]
         # Commits outside HEAD (other branches, stashes) and nested repositories are not in ``ref``.
         for name, sha in tips.items():
             if name.startswith("refs/heads/") or name == "refs/stash":
@@ -886,7 +896,7 @@ def preserve_work(
                     )
                 raise WorkerError(f"could not create saved branch {branch}: {detail}")
 
-        if not files:
+        if not has_changes:
             if expected_old is not None:
                 cas_ref(expected_old, expected_old)
             return None, [], None
@@ -1131,7 +1141,7 @@ def _run_interruptible(
                 argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                 stdout=out, stderr=err, start_new_session=True,
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise WorkerError(f"{label} did not run: {exc}") from exc
         try:
             while proc.poll() is None:
@@ -1651,19 +1661,14 @@ def open_pull_request(
         raise WorkerError(
             f"reviewed base {base[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})"
         )
-    repo_id, is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
-    if expected_target is not None:
-        exp_url, exp_repo, exp_id, exp_private = expected_target
-        if (
-            push_url != exp_url
-            or gh_repo.casefold() != exp_repo.casefold()
-            or repo_id != exp_id
-            or is_private != exp_private
-        ):
-            raise WorkerError("origin repository identity changed during worker execution")
+    raw_approvals = [str(entry) for entry in gate.get("approvals", ())]
+    if any("\0" in val for val in (item["id"], str(item.get("title") or ""), branch, base_branch, gh_repo, push_url, *raw_approvals)):
+        raise WorkerError("refusing to open PR with embedded NUL character in PR metadata")
+    if len(raw_approvals) > 20 or any(len(val) > 200 for val in raw_approvals):
+        raise WorkerError("refusing to open PR with oversized reviewer metadata")
 
     pr_title = redact(item["title"]).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
-    approvals = [redact(str(entry)).strip() for entry in gate.get("approvals", ()) if str(entry).strip()]
+    approvals = [redact(val).strip() for val in raw_approvals if val.strip()]
     body_lines = [
         f"Work item: `{redact(item['id'])}`",
         f"Branch: `{branch}`",
@@ -1672,10 +1677,17 @@ def open_pull_request(
     if approvals:
         body_lines.append(f"Independent review approvals: {', '.join(approvals)}")
     pr_body = "\n".join(body_lines)
+    if "\0" in pr_title or "\0" in pr_body or len(pr_body) > 4000:
+        raise WorkerError("refusing to open PR with invalid or oversized PR body")
+
+    if expected_target is not None:
+        scan_is_private = expected_target[3]
+    else:
+        _, scan_is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
     _check_publication_boundaries(
         repo,
         gh_repo,
-        is_private=is_private,
+        is_private=scan_is_private,
         base=base,
         head=head,
         item_id=item["id"],
@@ -1685,6 +1697,18 @@ def open_pull_request(
         pr_body=pr_body,
         custody=custody,
     )
+    repo_id, is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
+    if is_private != scan_is_private:
+        raise WorkerError("origin repository visibility changed before push")
+    if expected_target is not None:
+        exp_url, exp_repo, exp_id, exp_private = expected_target
+        if (
+            push_url != exp_url
+            or gh_repo.casefold() != exp_repo.casefold()
+            or repo_id != exp_id
+            or is_private != exp_private
+        ):
+            raise WorkerError("origin repository identity changed during worker execution")
 
     remote_ref = f"refs/heads/{branch}"
     ls_argv = _git_prefix("-C", repo, "ls-remote", push_url, remote_ref)
