@@ -240,6 +240,20 @@ if args[:2] == ["pr", "list"]:
     ):
         if not any(e.get("url") == created.get("url") for e in entries):
             entries.append(dict(created))
+    if isinstance(created, dict):
+        for extra in state.get("post_create_entries", []):
+            row = dict(extra)
+            if row.get("headRefName") == "$BRANCH":
+                row["headRefName"] = branch
+            if row.get("headRefOid") == "$ORIGIN_HEAD":
+                row["headRefOid"] = origin_head(branch)
+            if "baseRefOid" not in row or row.get("baseRefOid") == "$ORIGIN_BASE":
+                row["baseRefOid"] = origin_head(row.get("baseRefName") or "main")
+            if row.get("headRepository") == "$REPO":
+                row["headRepository"] = {"nameWithOwner": owner_repo(repo_slug)}
+            if row.get("body") == "$CREATED_BODY":
+                row["body"] = created.get("body", "")
+            entries.append(row)
     print(json.dumps(entries))
     sys.exit(0)
 if args[:2] == ["pr", "create"]:
@@ -249,6 +263,7 @@ if args[:2] == ["pr", "create"]:
     branch = opt("--head=")
     base = opt("--base=") or "main"
     repo_slug = opt("--repo=")
+    body = opt("--body=")
     url = (state.get("created_url") or state.get("create_output", "https://github.com/example/project/pull/42")).strip()
     state["created"] = {
         "url": url,
@@ -258,6 +273,7 @@ if args[:2] == ["pr", "create"]:
         "baseRefName": base,
         "baseRefOid": origin_head(base),
         "headRepository": {"nameWithOwner": owner_repo(repo_slug)},
+        "body": body,
     }
     state_path.write_text(json.dumps(state))
     print(state.get("create_output", url))
@@ -1720,14 +1736,13 @@ print(json.dumps({
                 )
                 with self.patch_origin_slug(origin):
                     record = self.run_once(gh_bin=str(self.gh), route=route)
-                # Mismatched existing PR was ignored -> fell through to create -> view failed verification -> closed.
-                self.assertEqual(
-                    [c[:2] for c in self.gh_calls()],
-                    [
-                        ["repo", "view"], ["repo", "view"], ["pr", "list"],
-                        ["repo", "view"], ["pr", "create"], ["pr", "view"], ["pr", "close"],
-                    ],
-                )
+                # Mismatched existing PR was ignored -> fell through to create -> view failed verification.
+                # Only a positively attributed OPEN same-repo/same-base PR (stale head sha) is auto-closed;
+                # fork/wrong-base/wrong-repo/closed/merged PRs are never closed automatically.
+                expected_gh = [["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "create"], ["pr", "view"]]
+                if name == "stale head sha":
+                    expected_gh.append(["pr", "close"])
+                self.assertEqual([c[:2] for c in self.gh_calls()], expected_gh)
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 self.assertNotIn("pr_url", record)
@@ -2740,7 +2755,7 @@ print(json.dumps({
                 self.assertNotIn("pr_url", record)
                 gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
                 if hide_created:
-                    self.assertIn("no newly created PR could be identified", record["pr_error"])
+                    self.assertIn("no uniquely attributed PR could be identified", record["pr_error"])
                     self.assertEqual(gh_snapshot.get("closed_urls") or [], [])
                 else:
                     self.assertIn("closed mismatched PR https://github.com/example/project/pull/786", record["pr_error"])
@@ -2749,6 +2764,165 @@ print(json.dumps({
                 self.assertNotIn("https://github.com/example/project/pull/701", gh_snapshot.get("closed_urls") or [])
                 self.assertNotIn("resolve", self.tracker_state()[1])
                 self.assert_clean()
+
+        # 9e. Attribution safety when gh pr create returns no URL: NEVER close concurrent fork PRs,
+        #     different-base PRs, multiple newly observed PRs, or a single unrelated PR while the
+        #     worker-created PR is temporarily absent from the listing.
+        attribution_cases = (
+            (
+                "concurrent same-name fork PR while created PR absent",
+                True,
+                [
+                    {
+                        "url": "https://github.com/example/project/pull/801",
+                        "state": "OPEN",
+                        "headRefName": "$BRANCH",
+                        "headRefOid": "1" * 40,
+                        "baseRefName": "main",
+                        "headRepository": {"nameWithOwner": "contributor/project"},
+                        "body": "Fork PR with same branch name",
+                    },
+                ],
+                "no uniquely attributed PR could be identified",
+            ),
+            (
+                "concurrent different-base PR while created PR absent",
+                True,
+                [
+                    {
+                        "url": "https://github.com/example/project/pull/802",
+                        "state": "OPEN",
+                        "headRefName": "$BRANCH",
+                        "headRefOid": "2" * 40,
+                        "baseRefName": "release",
+                        "headRepository": "$REPO",
+                        "body": "Different base PR",
+                    },
+                ],
+                "no uniquely attributed PR could be identified",
+            ),
+            (
+                "single unrelated same-repo PR while created PR absent",
+                True,
+                [
+                    {
+                        "url": "https://github.com/example/project/pull/803",
+                        "state": "OPEN",
+                        "headRefName": "$BRANCH",
+                        "headRefOid": "3" * 40,
+                        "baseRefName": "main",
+                        "headRepository": "$REPO",
+                        "body": "Manually opened PR without attempt marker",
+                    },
+                ],
+                "no uniquely attributed PR could be identified",
+            ),
+            (
+                "multiple newly observed unrelated PRs while created PR absent",
+                True,
+                [
+                    {
+                        "url": "https://github.com/example/project/pull/804",
+                        "state": "OPEN",
+                        "headRefName": "$BRANCH",
+                        "headRefOid": "4" * 40,
+                        "baseRefName": "main",
+                        "headRepository": {"nameWithOwner": "forker/project"},
+                        "body": "Fork PR",
+                    },
+                    {
+                        "url": "https://github.com/example/project/pull/805",
+                        "state": "OPEN",
+                        "headRefName": "$BRANCH",
+                        "headRefOid": "5" * 40,
+                        "baseRefName": "main",
+                        "headRepository": "$REPO",
+                        "body": "Unrelated PR",
+                    },
+                ],
+                "no uniquely attributed PR could be identified",
+            ),
+            (
+                "ambiguous multiple attributed PRs closes none",
+                False,
+                [
+                    {
+                        "url": "https://github.com/example/project/pull/806",
+                        "state": "OPEN",
+                        "headRefName": "$BRANCH",
+                        "headRefOid": "6" * 40,
+                        "baseRefName": "main",
+                        "headRepository": "$REPO",
+                        "body": "$CREATED_BODY",
+                    },
+                ],
+                "multiple attributed PRs were found",
+            ),
+        )
+        for label, hide_created, extra_post_entries, expected_err in attribution_cases:
+            with self.subTest(label):
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.queue({"title": f"Attribution guard ({label})"})
+                self.behave(shell="echo a > a.txt && git add a.txt && git commit -qm a", reply="Done.")
+                self.gh_state(
+                    existing=[pre_existing_pr],
+                    create_output="",
+                    created_url="https://github.com/example/project/pull/800",
+                    hide_created_in_list=hide_created,
+                    post_create_entries=extra_post_entries,
+                )
+                with self.patch_origin_slug(origin):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+                self.assertFalse(worker.succeeded(record))
+                self.assertIn(expected_err, record["pr_error"])
+                self.assertNotIn("pr_url", record)
+                gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+                self.assertEqual(gh_snapshot.get("closed_urls") or [], [])
+                self.assertNotIn(["pr", "close"], [c[:2] for c in self.gh_calls()])
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
+        # 9f. Concurrent unrelated fork PR + our uniquely attributed mismatched PR: closes ONLY ours!
+        self.queue({"title": "Attribution selective close"})
+        self.behave(shell="echo s > s.txt && git add s.txt && git commit -qm s", reply="Done.")
+        self.gh_state(
+            existing=[pre_existing_pr],
+            create_output="",
+            created_url="https://github.com/example/project/pull/810",
+            post_create_entries=[
+                {
+                    "url": "https://github.com/example/project/pull/811",
+                    "state": "OPEN",
+                    "headRefName": "$BRANCH",
+                    "headRefOid": "9" * 40,
+                    "baseRefName": "main",
+                    "headRepository": {"nameWithOwner": "contributor/project"},
+                    "body": "Concurrent fork PR",
+                },
+            ],
+        )
+        real_gh_9f = worker._gh
+
+        def advance_branch_for_9f(cfg_arg, cwd_arg, custody_arg, *gh_args):
+            if list(gh_args[:2]) == ["pr", "create"]:
+                head_opt = next((a.split("=", 1)[1] for a in gh_args if a.startswith("--head=")), "")
+                tip = git(origin, "rev-parse", f"refs/heads/{head_opt}")
+                extra = git(origin, "commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "late unreviewed push")
+                git(origin, "update-ref", f"refs/heads/{head_opt}", extra)
+            return real_gh_9f(cfg_arg, cwd_arg, custody_arg, *gh_args)
+
+        with (
+            self.patch_origin_slug(origin),
+            mock.patch.object(worker, "_gh", side_effect=advance_branch_for_9f),
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+        gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+        self.assertEqual(gh_snapshot["closed_urls"], ["https://github.com/example/project/pull/810"])
+        self.assertEqual(gh_snapshot["created"]["state"], "CLOSED")
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
 
         # 10. Positive case: remote default branch advances AFTER push to an UNRELATED upstream commit
         #     (preserving merge-base == reviewed base) -> fetches missing base commit and resolves cleanly.

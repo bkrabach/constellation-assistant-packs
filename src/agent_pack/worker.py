@@ -40,6 +40,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -76,7 +77,7 @@ BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*[/_
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REPO_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 PRIVATE_SUFFIX_RE = re.compile(r"[-_]personal(?![A-Za-z0-9])", re.IGNORECASE)
-PR_JSON_FIELDS = "url,state,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,headRepositoryOwner"
+PR_JSON_FIELDS = "url,state,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,headRepositoryOwner,body"
 REJECTION_VERDICTS = frozenset({"request_changes", "reject", "rejected", "changes_requested"})
 LFS_VERSION_PREFIXES = (
     "https://git-lfs.github.com/spec/",
@@ -1652,6 +1653,49 @@ def _pr_url_in_repo(url: str, gh_repo: str) -> bool:
     )
 
 
+def _pr_head_repo_matches(entry: dict, gh_repo: str) -> bool:
+    _, expected_owner, expected_repo = gh_repo.split("/", 2)
+    expected_slug = f"{expected_owner}/{expected_repo}"
+    head_repo = entry.get("headRepository")
+    if not isinstance(head_repo, dict):
+        return False
+    actual = head_repo.get("nameWithOwner")
+    if not isinstance(actual, str) or not actual.strip():
+        head_owner = entry.get("headRepositoryOwner")
+        owner_login = head_owner.get("login") if isinstance(head_owner, dict) else None
+        repo_name = head_repo.get("name")
+        actual = (
+            f"{owner_login}/{repo_name}"
+            if isinstance(owner_login, str) and isinstance(repo_name, str) and owner_login and repo_name
+            else ""
+        )
+    return actual.strip().casefold() == expected_slug.casefold()
+
+
+def _is_attributed_created_pr(
+    entry: object, gh_repo: str, branch: str, base_branch: str, attempt_marker: str,
+) -> str | None:
+    """Return PR URL only when positively attributed to this worker attempt (same repo/branch/base + marker)."""
+    if not isinstance(entry, dict):
+        return None
+    url = entry.get("url")
+    if not isinstance(url, str):
+        return None
+    candidate = url.strip()
+    if not _pr_url_in_repo(candidate, gh_repo):
+        return None
+    if str(entry.get("state") or "").upper() != "OPEN":
+        return None
+    if entry.get("headRefName") != branch or entry.get("baseRefName") != base_branch:
+        return None
+    if not _pr_head_repo_matches(entry, gh_repo):
+        return None
+    body = entry.get("body")
+    if not isinstance(body, str) or attempt_marker not in body:
+        return None
+    return candidate
+
+
 def _pr_matches(
     entry: object,
     gh_repo: str,
@@ -1669,8 +1713,6 @@ def _pr_matches(
     candidate = url.strip()
     if not _pr_url_in_repo(candidate, gh_repo):
         return None
-    _, expected_owner, expected_repo = gh_repo.split("/", 2)
-    expected_slug = f"{expected_owner}/{expected_repo}"
     if str(entry.get("state") or "").upper() != "OPEN":
         return None
     if entry.get("headRefName") != branch or entry.get("headRefOid") != head or entry.get("baseRefName") != base_branch:
@@ -1680,16 +1722,7 @@ def _pr_matches(
         return None
     if base_verifier is not None and not base_verifier(base_oid):
         return None
-    head_repo = entry.get("headRepository")
-    if not isinstance(head_repo, dict):
-        return None
-    actual = head_repo.get("nameWithOwner")
-    if not isinstance(actual, str) or not actual.strip():
-        head_owner = entry.get("headRepositoryOwner")
-        owner_login = head_owner.get("login") if isinstance(head_owner, dict) else None
-        repo_name = head_repo.get("name")
-        actual = f"{owner_login}/{repo_name}" if isinstance(owner_login, str) and isinstance(repo_name, str) and owner_login and repo_name else ""
-    if actual.strip().casefold() != expected_slug.casefold():
+    if not _pr_head_repo_matches(entry, gh_repo):
         return None
     return candidate
 
@@ -1743,10 +1776,9 @@ def _close_mismatched_pr(
     return f"failed to close mismatched PR {url} (exit {rc}): {redact((stderr or stdout).strip())[:200]}"
 
 
-def _verify_pr_url(
-    cfg: WorkerConfig, repo: Path, gh_repo: str, url: str, branch: str, head: str, base_branch: str,
-    custody: subprocess.Popen | None, *, base_verifier=None,
-) -> str:
+def _view_pr(
+    cfg: WorkerConfig, repo: Path, gh_repo: str, url: str, custody: subprocess.Popen | None,
+) -> dict:
     rc, stdout, stderr = _gh(cfg, repo, custody, "pr", "view", url, f"--repo={gh_repo}", "--json", PR_JSON_FIELDS)
     if rc != 0:
         raise WorkerError(f"gh pr view failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
@@ -1754,10 +1786,47 @@ def _verify_pr_url(
         entry = json.loads(stdout)
     except ValueError as exc:
         raise WorkerError("gh pr view did not return valid JSON") from exc
+    if not isinstance(entry, dict):
+        raise WorkerError("gh pr view did not return a JSON object")
+    return entry
+
+
+def _verify_pr_url(
+    cfg: WorkerConfig, repo: Path, gh_repo: str, url: str, branch: str, head: str, base_branch: str,
+    custody: subprocess.Popen | None, *, base_verifier=None,
+) -> str:
+    entry = _view_pr(cfg, repo, gh_repo, url, custody)
     matched = _pr_matches(entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
     if not matched:
         raise WorkerError("created PR failed head/base/repository verification")
     return matched
+
+
+def _verify_or_close_created_pr(
+    cfg: WorkerConfig,
+    repo: Path,
+    gh_repo: str,
+    url: str,
+    branch: str,
+    head: str,
+    base_branch: str,
+    attempt_marker: str,
+    custody: subprocess.Popen | None,
+    *,
+    base_verifier=None,
+) -> str:
+    try:
+        entry = _view_pr(cfg, repo, gh_repo, url, custody)
+    except WorkerError as exc:
+        raise WorkerError(f"{exc} (could not verify attribution of created PR {url}; manual review required)") from exc
+    matched = _pr_matches(entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
+    if matched:
+        return matched
+    if _is_attributed_created_pr(entry, gh_repo, branch, base_branch, attempt_marker):
+        close_note = _close_mismatched_pr(cfg, repo, gh_repo, url, custody)
+    else:
+        close_note = f"not closed (PR {url} could not be positively attributed to this attempt; manual review required)"
+    raise WorkerError(f"created PR failed head/base/repository verification ({close_note})")
 
 
 def _extract_pr_url(text: str) -> str | None:
@@ -1811,6 +1880,7 @@ def open_pull_request(
 
     pr_title = redact(item["title"]).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
     approvals = [redact(val).strip() for val in raw_approvals if val.strip()]
+    attempt_marker = f"<!-- agent-pack-pr-attempt: {secrets.token_hex(16)} -->"
     body_lines = [
         f"Work item: `{redact(item['id'])}`",
         f"Branch: `{branch}`",
@@ -1818,6 +1888,7 @@ def open_pull_request(
     ]
     if approvals:
         body_lines.append(f"Independent review approvals: {', '.join(approvals)}")
+    body_lines.append(attempt_marker)
     pr_body = "\n".join(body_lines)
     if "\0" in pr_title or "\0" in pr_body or len(pr_body) > 4000:
         raise WorkerError("refusing to open PR with invalid or oversized PR body")
@@ -1939,40 +2010,46 @@ def open_pull_request(
         raise WorkerError(f"gh pr create failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
     raw_url = _extract_pr_url(stdout)
     if raw_url:
-        try:
-            return _verify_pr_url(
-                cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, custody, base_verifier=base_verifier,
-            )
-        except WorkerError as exc:
-            close_note = _close_mismatched_pr(cfg, route.repo_path, gh_repo, raw_url, custody)
-            raise WorkerError(f"{exc} ({close_note})") from exc
+        return _verify_or_close_created_pr(
+            cfg,
+            route.repo_path,
+            gh_repo,
+            raw_url,
+            branch,
+            head,
+            base_branch,
+            attempt_marker,
+            custody,
+            base_verifier=base_verifier,
+        )
     post_entries = _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody)
-    new_urls = [
-        entry["url"].strip()
+    attributed = [
+        url
         for entry in post_entries
-        if isinstance(entry, dict)
-        and isinstance(entry.get("url"), str)
-        and entry["url"].strip()
-        and entry["url"].strip() not in pre_existing_urls
+        if (url := _is_attributed_created_pr(entry, gh_repo, branch, base_branch, attempt_marker))
+        and url not in pre_existing_urls
     ]
-    if len(new_urls) == 1:
-        try:
-            return _verify_pr_url(
-                cfg, route.repo_path, gh_repo, new_urls[0], branch, head, base_branch, custody, base_verifier=base_verifier,
-            )
-        except WorkerError as exc:
-            close_note = _close_mismatched_pr(cfg, route.repo_path, gh_repo, new_urls[0], custody)
-            raise WorkerError(f"{exc} ({close_note})") from exc
-    if len(new_urls) > 1:
-        close_notes = [
-            _close_mismatched_pr(cfg, route.repo_path, gh_repo, url, custody)
-            for url in new_urls
-        ]
+    if len(attributed) == 1:
+        return _verify_or_close_created_pr(
+            cfg,
+            route.repo_path,
+            gh_repo,
+            attributed[0],
+            branch,
+            head,
+            base_branch,
+            attempt_marker,
+            custody,
+            base_verifier=base_verifier,
+        )
+    if len(attributed) > 1:
         raise WorkerError(
-            f"gh pr create did not return a URL and multiple newly created PRs were found ({'; '.join(close_notes)})"
+            "gh pr create did not return a URL and multiple attributed PRs were found; "
+            "refusing to close any candidate automatically (manual intervention required)"
         )
     raise WorkerError(
-        "gh pr create succeeded without returning a PR URL and no newly created PR could be identified for verification or closure"
+        "gh pr create succeeded without returning a PR URL and no uniquely attributed PR could be identified; "
+        "refusing to close unattributed candidates (manual intervention required)"
     )
 
 
