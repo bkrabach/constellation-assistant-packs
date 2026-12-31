@@ -1825,15 +1825,20 @@ def open_pull_request(
     existing = _existing_pr_url(
         cfg, route.repo_path, gh_repo, branch, head, base_branch, custody, base_verifier=base_verifier,
     )
-    if existing:
-        return existing
-
-    # Revalidate canonical repository identity and visibility immediately before publishing PR metadata.
+    # Revalidate canonical repository identity and visibility before accepting a reused PR or creating a new one.
     create_id, create_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
     if create_private != is_private:
         raise WorkerError("origin repository visibility changed before PR creation")
     if create_id != repo_id:
         raise WorkerError("origin repository identity changed before PR creation")
+    if existing:
+        return existing
+
+    pre_create_branch, pre_create_base_sha = _resolve_remote_base(repo, push_url, push_env, custody)
+    if pre_create_branch != base_branch or not base_verifier(pre_create_base_sha):
+        raise WorkerError(
+            f"PR merge-base with remote {pre_create_branch} changed before PR creation; refusing to publish unreviewed diff"
+        )
     if not (create_private and gh_repo.rsplit("/", 1)[-1].casefold().endswith("-personal")):
         if any(_has_private_repo_ref(val) for val in (pr_title, pr_body)):
             raise WorkerError(f"refusing to publish private (-personal) reference in PR metadata to {gh_repo}")

@@ -1648,7 +1648,7 @@ print(json.dumps({
             record = self.run_once(gh_bin=str(self.gh), route=route)
         self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
         self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/77")
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["pr", "list"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"]])
         self.assert_clean()
 
         # 2. Mismatched existing PRs (fork repo, stale head, wrong base, wrong host, wrong base repo, closed/merged) fail closed.
@@ -2022,15 +2022,30 @@ print(json.dumps({
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
-        # Visibility or repository-ID change AFTER push (before gh pr create) refuses PR creation.
-        for name, mutate_view, expected_err in (
-            ("visibility flip after push", {"isPrivate": False}, "visibility changed before PR creation"),
-            ("repo ID change after push", {"id": "R_replaced_999"}, "identity changed before PR creation"),
+        # Visibility or repository-ID change AFTER push refuses BOTH PR creation AND PR reuse.
+        matching_existing = [{
+            "url": "https://github.com/example/ops-personal/pull/7",
+            "state": "OPEN",
+            "headRefName": "$BRANCH",
+            "headRefOid": "$ORIGIN_HEAD",
+            "baseRefName": "main",
+            "baseRefOid": "$ORIGIN_BASE",
+            "headRepository": "$REPO",
+        }]
+        for name, existing_rows, mutate_view, expected_err in (
+            ("visibility flip after push (create)", [], {"isPrivate": False}, "visibility changed before PR creation"),
+            ("repo ID change after push (create)", [], {"id": "R_replaced_999"}, "identity changed before PR creation"),
+            ("visibility flip during lookup (reuse)", matching_existing, {"isPrivate": False}, "visibility changed before PR creation"),
+            ("repo ID change during lookup (reuse)", matching_existing, {"id": "R_replaced_999"}, "identity changed before PR creation"),
         ):
             with self.subTest(name):
                 self.queue({"title": "Sync with acme/ops-personal"})
                 self.behave(shell="echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
-                self.gh_state(repo_view={"isPrivate": True}, create_output="https://github.com/example/ops-personal/pull/7\n")
+                self.gh_state(
+                    existing=existing_rows,
+                    repo_view={"isPrivate": True},
+                    create_output="https://github.com/example/ops-personal/pull/7\n",
+                )
                 real_existing = worker._existing_pr_url
 
                 def mutate_after_push(*args, **kwargs):
@@ -2474,8 +2489,13 @@ print(json.dumps({
         self.assert_clean()
 
         # 9. Remote default branch advances AFTER push to an intermediate commit shared with head:
-        #    both PR reuse and PR creation reject the stale merge-base and never resolve the item.
-        for mode in ("reuse", "create"):
+        #    - during gh pr list (reuse or create): blocks BEFORE gh pr create is ever invoked;
+        #    - during gh pr view (after create): post-creation verification still blocks without resolving.
+        for mode, move_on_cmd, expect_create, expected_err in (
+            ("reuse", ["pr", "list"], False, "changed before PR creation"),
+            ("create-pre-check", ["pr", "list"], False, "changed before PR creation"),
+            ("create-post-check", ["pr", "view"], True, "failed head/base/repository verification"),
+        ):
             with self.subTest(f"remote base moves to intermediate commit ({mode})"):
                 # Reset origin/main to self.head cleanly for deterministic test setup.
                 git(origin, "update-ref", "refs/heads/main", self.head)
@@ -2505,7 +2525,7 @@ print(json.dumps({
                     head_opt = next((a.split("=", 1)[1] for a in gh_args if a.startswith("--head=")), "")
                     if head_opt:
                         current_branch = head_opt
-                    if list(gh_args[:2]) in (["pr", "list"], ["pr", "view"]) and current_branch:
+                    if list(gh_args[:2]) == move_on_cmd and current_branch:
                         intermediate = git(origin, "rev-parse", f"refs/heads/{current_branch}^")
                         git(origin, "update-ref", "refs/heads/main", intermediate)
                     return real_gh(cfg_arg, cwd_arg, custody_arg, *gh_args)
@@ -2518,8 +2538,9 @@ print(json.dumps({
                 git(origin, "update-ref", "refs/heads/main", self.head)
                 self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
                 self.assertFalse(worker.succeeded(record))
-                self.assertIn("failed head/base/repository verification", record["pr_error"])
+                self.assertIn(expected_err, record["pr_error"])
                 self.assertNotIn("pr_url", record)
+                self.assertEqual(["pr", "create"] in [c[:2] for c in self.gh_calls()], expect_create)
                 self.assertNotIn("resolve", self.tracker_state()[1])
                 self.assert_clean()
 
