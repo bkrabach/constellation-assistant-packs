@@ -137,6 +137,10 @@ class _InvalidPushTarget(WorkerError):
     """The configured auto-PR target is invalid, forbidden, or redirected."""
 
 
+class _VerificationIndeterminate(WorkerError):
+    """Post-creation PR verification could not determine match vs. mismatch due to an operational error."""
+
+
 # Set by SIGTERM/SIGINT. Only the model turn and the idle wait react to it, so cleanup is never cut off.
 _STOP = threading.Event()
 
@@ -1583,22 +1587,47 @@ def _verify_pr_merge_base(
     target_base_sha: object,
     custody: subprocess.Popen | None,
 ) -> bool:
-    """Confirm ``target_base_sha`` descends from ``base`` and ``merge-base(head, target_base_sha) == [base]``."""
+    """Confirm ``target_base_sha`` descends from ``base`` and ``merge-base(head, target_base_sha) == [base]``.
+
+    Returns ``True`` for a verified match, ``False`` for a confirmed mismatch, and raises
+    ``_VerificationIndeterminate`` when operational Git/fetch failures prevent determination.
+    """
     if not isinstance(target_base_sha, str) or not SHA_RE.fullmatch(target_base_sha):
         return False
-    if not _commit_exists(repo, target_base_sha):
+    try:
+        have_commit = _commit_exists(repo, target_base_sha)
+    except WorkerError as exc:
+        raise _VerificationIndeterminate(f"could not inspect local base commit {target_base_sha[:12]}: {exc}") from exc
+    if not have_commit:
         fetch_argv = _git_prefix(
             "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
             push_url, f"refs/heads/{base_branch}",
         )
-        rc, _, _ = _run_interruptible(
-            fetch_argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git fetch",
-        )
-        if rc != 0 or not _commit_exists(repo, target_base_sha):
+        try:
+            rc, stdout, stderr = _run_interruptible(
+                fetch_argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git fetch",
+            )
+        except WorkerError as exc:
+            raise _VerificationIndeterminate(f"git fetch failed while verifying PR merge-base: {exc}") from exc
+        if rc != 0:
+            raise _VerificationIndeterminate(
+                f"git fetch failed (exit {rc}) while verifying PR merge-base: {redact((stderr or stdout).strip())[:200]}"
+            )
+        try:
+            have_commit = _commit_exists(repo, target_base_sha)
+        except WorkerError as exc:
+            raise _VerificationIndeterminate(f"could not inspect fetched base commit {target_base_sha[:12]}: {exc}") from exc
+        if not have_commit:
+            raise _VerificationIndeterminate(
+                f"remote base commit {target_base_sha[:12]} was unavailable after fetch; cannot verify PR merge-base"
+            )
+    try:
+        if not _is_ancestor(repo, base, target_base_sha):
             return False
-    if not _is_ancestor(repo, base, target_base_sha):
-        return False
-    return _git("-C", repo, "merge-base", "--all", head, target_base_sha).splitlines() == [base]
+        merge_bases = _git("-C", repo, "merge-base", "--all", head, target_base_sha).splitlines()
+    except WorkerError as exc:
+        raise _VerificationIndeterminate(f"git merge-base check failed while verifying PR base: {exc}") from exc
+    return merge_bases == [base]
 
 
 def _verify_remote_state(
@@ -1894,8 +1923,14 @@ def _reconcile_created_pr(
         try:
             view_entry = _view_pr(cfg, repo, gh_repo, target_url, custody)
         except WorkerError as view_exc:
-            # If the listing entry already proves a head/base mismatch on our attributed PR, close it.
-            if not _pr_matches(list_entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier):
+            # Only close on a confirmed mismatch; indeterminate verification failures must never auto-close.
+            try:
+                list_match = _pr_matches(list_entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
+            except _VerificationIndeterminate as indet:
+                raise WorkerError(
+                    f"{view_exc}; {indet} (could not verify state of created PR {target_url}; manual reconciliation required)"
+                ) from indet
+            if not list_match:
                 close_note = _close_mismatched_pr(cfg, repo, gh_repo, target_url, custody)
                 raise WorkerError(
                     f"created PR failed head/base/repository verification after persistent view failure "
@@ -1904,10 +1939,15 @@ def _reconcile_created_pr(
             raise WorkerError(
                 f"{view_exc} (could not verify state of created PR {target_url}; manual reconciliation required)"
             ) from view_exc
-        return _verify_or_close_pr_entry(
-            cfg, repo, gh_repo, target_url, view_entry, branch, head, base_branch, attempt_marker, custody,
-            base_verifier=base_verifier,
-        )
+        try:
+            return _verify_or_close_pr_entry(
+                cfg, repo, gh_repo, target_url, view_entry, branch, head, base_branch, attempt_marker, custody,
+                base_verifier=base_verifier,
+            )
+        except _VerificationIndeterminate as indet:
+            raise WorkerError(
+                f"{indet} (could not verify state of created PR {target_url}; manual reconciliation required)"
+            ) from indet
     if len(attributed) > 1:
         prefix = f"{create_error}; " if create_error else "gh pr create did not return a URL and "
         raise WorkerError(
@@ -2120,10 +2160,16 @@ def open_pull_request(
                 cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker, pre_existing_urls, custody,
                 base_verifier=base_verifier, expected_url=raw_url, create_error=str(view_exc),
             )
-        return _verify_or_close_pr_entry(
-            cfg, route.repo_path, gh_repo, raw_url, entry, branch, head, base_branch, attempt_marker, custody,
-            base_verifier=base_verifier,
-        )
+        try:
+            return _verify_or_close_pr_entry(
+                cfg, route.repo_path, gh_repo, raw_url, entry, branch, head, base_branch, attempt_marker, custody,
+                base_verifier=base_verifier,
+            )
+        except _VerificationIndeterminate as indet:
+            return _reconcile_created_pr(
+                cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker, pre_existing_urls, custody,
+                base_verifier=base_verifier, expected_url=raw_url, create_error=str(indet),
+            )
     return _reconcile_created_pr(
         cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker, pre_existing_urls, custody,
         base_verifier=base_verifier,

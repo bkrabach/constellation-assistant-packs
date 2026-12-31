@@ -3184,6 +3184,122 @@ print(json.dumps({
         self.assertNotIn(["pr", "close"], calls_9i4)
         self.assert_clean()
 
+        # 9j. Unrelated remote base advance + failed git fetch is INDETERMINATE (not a confirmed mismatch):
+        #     must NEVER auto-close the PR, both with successful view and with persistent view failure.
+        other_9j = self.root / "other-9j"
+        git(self.root, "clone", "--quiet", str(origin), str(other_9j))
+        git(other_9j, "config", "user.name", "Test")
+        git(other_9j, "config", "user.email", "test@example.com")
+        for label, persistent_view_fail in (
+            ("failed base fetch after successful view", False),
+            ("failed base fetch after persistent view failure", True),
+        ):
+            with self.subTest(label):
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.queue({"title": label})
+                self.behave(shell="echo j > j.txt && git add j.txt && git commit -qm j", reply="Done.")
+                url = "https://github.com/example/project/pull/850" if not persistent_view_fail else "https://github.com/example/project/pull/851"
+                self.gh_state(
+                    existing=[pre_existing_pr],
+                    create_output=f"{url}\n",
+                    **({"fail_view": "HTTP 503: view unavailable"} if persistent_view_fail else {}),
+                )
+                real_gh_9j = worker._gh
+                real_run_9j = worker._run_interruptible
+                advanced_9j = False
+
+                def advance_remote_base_after_create(cfg_arg, cwd_arg, custody_arg, *gh_args):
+                    nonlocal advanced_9j
+                    res = real_gh_9j(cfg_arg, cwd_arg, custody_arg, *gh_args)
+                    if not advanced_9j and list(gh_args[:2]) == ["pr", "create"]:
+                        advanced_9j = True
+                        git(other_9j, "fetch", "--quiet", "origin", "main")
+                        git(other_9j, "reset", "--hard", "--quiet", self.head)
+                        (other_9j / f"unrelated_{int(persistent_view_fail)}.txt").write_text("unrelated\n")
+                        git(other_9j, "add", ".")
+                        git(other_9j, "commit", "--quiet", "-m", "unrelated remote base advance")
+                        git(other_9j, "push", "--quiet", "--force", "origin", "main")
+                    return res
+
+                def fail_fetch_9j(argv, **kwargs):
+                    if argv[0] == "git" and "fetch" in argv:
+                        return 128, "", "fatal: transient network error during fetch"
+                    return real_run_9j(argv, **kwargs)
+
+                with (
+                    self.patch_origin_slug(origin),
+                    mock.patch.object(worker, "_gh", side_effect=advance_remote_base_after_create),
+                    mock.patch.object(worker, "_run_interruptible", side_effect=fail_fetch_9j),
+                ):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+                self.assertFalse(worker.succeeded(record))
+                self.assertIn(url, record["pr_error"])
+                self.assertIn("manual reconciliation required", record["pr_error"])
+                self.assertNotIn("pr_url", record)
+                self.assertNotIn(["pr", "close"], [c[:2] for c in self.gh_calls()])
+                gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+                self.assertEqual(gh_snapshot.get("closed_urls") or [], [])
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
+        # 9k. Post-creation operational Git error during merge-base verification:
+        #     - Transient WorkerError recovers via bounded reconciliation and resolves cleanly.
+        #     - Persistent WorkerError does not recurse, never auto-closes, never resolves, and names the PR URL.
+        for label, transient_only in (
+            ("transient git merge-base error recovers via reconciliation", True),
+            ("persistent git merge-base error reports manual reconciliation without closing", False),
+        ):
+            with self.subTest(label):
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.queue({"title": label})
+                self.behave(shell="echo k > k.txt && git add k.txt && git commit -qm k", reply="Done.")
+                url = "https://github.com/example/project/pull/860" if transient_only else "https://github.com/example/project/pull/861"
+                self.gh_state(existing=[pre_existing_pr], create_output=f"{url}\n")
+                real_git_9k = worker._git
+                in_post_create = False
+                merge_base_failures = 0
+                real_gh_9k = worker._gh
+
+                def track_post_create(cfg_arg, cwd_arg, custody_arg, *gh_args):
+                    nonlocal in_post_create
+                    res = real_gh_9k(cfg_arg, cwd_arg, custody_arg, *gh_args)
+                    if list(gh_args[:2]) == ["pr", "create"]:
+                        in_post_create = True
+                    return res
+
+                def flaky_merge_base(*git_args, **kwargs):
+                    nonlocal merge_base_failures
+                    if in_post_create and "merge-base" in git_args:
+                        if not transient_only or merge_base_failures == 0:
+                            merge_base_failures += 1
+                            raise worker.WorkerError("git merge-base transient operational failure")
+                    return real_git_9k(*git_args, **kwargs)
+
+                with (
+                    self.patch_origin_slug(origin),
+                    mock.patch.object(worker, "_gh", side_effect=track_post_create),
+                    mock.patch.object(worker, "_git", side_effect=flaky_merge_base),
+                ):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                if transient_only:
+                    self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+                    self.assertEqual(record["pr_url"], url)
+                    self.assertEqual(merge_base_failures, 1)
+                else:
+                    self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+                    self.assertFalse(worker.succeeded(record))
+                    self.assertIn(url, record["pr_error"])
+                    self.assertIn("manual reconciliation required", record["pr_error"])
+                    self.assertNotIn("pr_url", record)
+                    calls_9k = [c[:2] for c in self.gh_calls()]
+                    self.assertEqual(calls_9k.count(["pr", "view"]), 2)
+                    self.assertEqual(calls_9k.count(["pr", "list"]), 2)
+                    self.assertNotIn(["pr", "close"], calls_9k)
+                    self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
         # 10. Positive case: remote default branch advances AFTER push to an UNRELATED upstream commit
         #     (preserving merge-base == reviewed base) -> fetches missing base commit and resolves cleanly.
         git(origin, "update-ref", "refs/heads/main", self.head)
