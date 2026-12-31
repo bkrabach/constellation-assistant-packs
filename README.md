@@ -105,6 +105,8 @@ activity_feed_path = "activity.jsonl"             # optional, 0600
 default_route = "main"
 # amplifier_bin = "/path/to/amplifier"            # enables the amplifier backend
 # amplifier_bundle = "work"                       # optional
+# gh_bin = "gh"                                   # GitHub CLI used by auto_pr routes
+# max_review_retries = 0                          # default review-fix retries on routes with review_cmd
 # turn_timeout_s = 14400                          # default 3600 with amplifier routes, else 900
 
 [[routes]]
@@ -115,6 +117,9 @@ mode = "workspace"                                # workspace (sandbox writes) |
 # backend = "amplifier"                           # amplifier | agent-runtime
 # review_cmd = ["/path/to/review-hook"]           # independent review, bound to the saved commit
 # review_families = 2                             # distinct model families that must approve (minimum 2)
+# max_review_retries = 2                          # optional per-route override (needs review_cmd)
+# auto_pr = true                                  # push passing branch to origin and open/reuse a GitHub PR
+# auto_pr_draft = false                           # open auto-created PRs as drafts (needs auto_pr)
 ```
 
 | Result of the turn | Item |
@@ -126,7 +131,8 @@ mode = "workspace"                                # workspace (sandbox writes) |
 | Failure before the prompt is sent (key, runtime start, unreadable item, clone) | released; never counted against the item |
 | Custody lost, or the item is held by someone else | left untouched; the turn is stopped |
 | Work cannot be saved | blocked as `NEEDS_HUMAN`; the checkout is kept in `worktree_root/recovery/` |
-| Review hook does not approve the saved commit | blocked as `REVIEW_FAILED`, never resolved |
+| Review hook does not approve the saved commit | retried up to `max_review_retries` times with structured findings when a reviewer rejects, otherwise blocked as `REVIEW_FAILED` and never resolved |
+| Auto-PR push or `gh` failure on an `auto_pr` route | branch kept locally; blocked as `AUTO_PR_FAILED` and never resolved |
 | Amplifier turn whose end is not confirmed, or that ends with a tool call still running | blocked as `NEEDS_HUMAN`, never re-run automatically; the checkout is left untouched in `worktree_root` |
 | Amplifier session someone stopped | blocked as `NEEDS_HUMAN`, never re-run automatically |
 
@@ -146,4 +152,4 @@ The gate passes only when `review_families` distinct families approve that exact
 
 An `amplifier` session is **not sandboxed**. The clone is its working folder; the session can do whatever the Amplifier host's access mode allows. The worker rejects permission requests, so a host in Ask mode denies those actions. On a timeout or stop the worker cancels the session and waits for the host to confirm. The host can end a turn while delegated or background tools still run, so the worker treats any tool call without a final status as still running, even after a cancel, and keeps the checkout.
 
-The worker itself does not push or merge. With the runtime's default isolated command network the agent cannot push or open pull requests, and its commands see only its workspace and system programs. The key file and activity feed must be outside the runtime workspace and every `repo_path`; `recovery/` is inside the workspace, so move kept checkouts you care about. `amplifier-core` is always forbidden, matched on the item's `repos`, the route and the repository's remotes (not on prose); `forbidden_repos` can only add to that list. A clone is used rather than `git worktree`, because the sandbox cannot read Git data outside its workspace.
+By default the worker does not push or merge; opting in with `auto_pr = true` on a route pushes passing branches to `origin` and opens (or reuses) a pull request via `gh`, still without merging. With the runtime's default isolated command network the agent cannot push or open pull requests, and its commands see only its workspace and system programs. The key file and activity feed must be outside the runtime workspace and every `repo_path`; `recovery/` is inside the workspace, so move kept checkouts you care about. `amplifier-core` is always forbidden, matched on the item's `repos`, the route and the repository's remotes (not on prose); `forbidden_repos` can only add to that list. A clone is used rather than `git worktree`, because the sandbox cannot read Git data outside its workspace.

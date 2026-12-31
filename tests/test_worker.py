@@ -85,7 +85,15 @@ from pathlib import Path
 home = Path(sys.argv[sys.argv.index("--home") + 1]) if "--home" in sys.argv else Path(__file__).with_name("runtime")
 seen_calls = set()
 (home / "argv.json").write_text(json.dumps(sys.argv[1:]))
-behavior = json.loads((home / "behavior.json").read_text())
+raw_behavior = json.loads((home / "behavior.json").read_text())
+count_path = home / "turn_count"
+turn_index = int(count_path.read_text()) if count_path.exists() else 0
+count_path.write_text(str(turn_index + 1))
+if "turns" in raw_behavior:
+    turns = raw_behavior["turns"]
+    behavior = turns[min(turn_index, len(turns) - 1)]
+else:
+    behavior = raw_behavior
 (home / "pid").write_text(str(os.getpid()))
 def send(message):
     print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
@@ -127,10 +135,12 @@ for line in sys.stdin:
     elif method == "session/set_mode":
         mode = params["modeId"]
     elif method == "session/prompt":
-        (home / "seen.json").write_text(json.dumps({
+        seen_payload = {
             "cwd": cwd, "mode": mode, "meta": new_meta, "prompt": params["prompt"][0]["text"],
             "key": os.environ.get("AGENT_MODEL_API_KEY", ""),
-        }))
+        }
+        (home / "seen.json").write_text(json.dumps(seen_payload))
+        (home / f"seen-{turn_index}.json").write_text(json.dumps(seen_payload))
         if behavior.get("shell"):
             subprocess.run(behavior["shell"], shell=True, cwd=cwd, check=True, capture_output=True)
         if behavior.get("hang"):
@@ -150,6 +160,31 @@ for line in sys.stdin:
                 messageId="m1")
         result = {"stopReason": behavior.get("stop_reason", "end_turn")}
     send({"id": message["id"], "result": result})
+"""
+
+# A minimal fake ``gh`` CLI scripted by gh_state.json next to itself.
+FAKE_GH = """
+import json, sys
+from pathlib import Path
+state_path = Path(__file__).with_name("gh_state.json")
+state = json.loads(state_path.read_text())
+args = sys.argv[1:]
+state["calls"].append(args)
+state_path.write_text(json.dumps(state))
+if args[:2] == ["pr", "list"]:
+    if state.get("fail_list"):
+        sys.stderr.write(state["fail_list"])
+        sys.exit(1)
+    print(json.dumps(state.get("existing", [])))
+    sys.exit(0)
+if args[:2] == ["pr", "create"]:
+    if state.get("fail_create"):
+        sys.stderr.write(state["fail_create"])
+        sys.exit(1)
+    print(state.get("create_output", "https://github.com/example/project/pull/42"))
+    sys.exit(0)
+sys.stderr.write(f"unexpected gh args: {args}")
+sys.exit(2)
 """
 
 
@@ -191,6 +226,8 @@ class WorkerTests(unittest.TestCase):
         self.behave()
         self.tracker = self.executable("tracker", FAKE_TRACKER)
         self.runtime = self.executable("fake-runtime", FAKE_RUNTIME)
+        self.gh = self.executable("fake-gh", FAKE_GH)
+        self.gh_state()
         self.feed = self.root / "feed.jsonl"
         self.queue()
 
@@ -202,6 +239,22 @@ class WorkerTests(unittest.TestCase):
 
     def behave(self, **behavior) -> None:
         (self.home / "behavior.json").write_text(json.dumps(behavior))
+        for stale in ("turn_count", "seen-0.json", "seen-1.json", "seen-2.json", "seen-3.json"):
+            (self.home / stale).unlink(missing_ok=True)
+
+    def gh_state(self, **state) -> None:
+        (self.root / "gh_state.json").write_text(json.dumps({"calls": [], **state}))
+
+    def gh_calls(self) -> list[list[str]]:
+        return json.loads((self.root / "gh_state.json").read_text())["calls"]
+
+    def add_bare_origin(self) -> Path:
+        origin = self.root / "origin.git"
+        if not origin.exists():
+            subprocess.run(["git", "init", "--bare", "--quiet", str(origin)], check=True)
+            git(self.repo, "remote", "add", "origin", str(origin))
+            git(self.repo, "push", "--quiet", "-u", "origin", "main")
+        return origin
 
     def queue(self, *items: dict, **faults) -> None:
         full = [
@@ -787,6 +840,314 @@ class WorkerTests(unittest.TestCase):
                 record = self.run_once(route="resolve_on_complete = true\n" + self.reviewer(body))
                 self.assertEqual((record["outcome"], record["item_state"]), ("needs_review", "blocked"))
                 self.assertIn(expected, record["reason"])
+
+    def test_review_retry_and_auto_pr_config_validation(self) -> None:
+        cfg = load_worker_config(
+            self.config(
+                max_review_retries=2,
+                gh_bin=str(self.gh),
+                route=self.reviewer(APPROVE_ALL) + "\nauto_pr = true\nauto_pr_draft = true",
+            )
+        )
+        self.assertEqual(cfg.max_review_retries, 2)
+        self.assertEqual(cfg.routes[0].max_review_retries, 2)
+        self.assertTrue(cfg.routes[0].auto_pr)
+        self.assertTrue(cfg.routes[0].auto_pr_draft)
+        # Top-level max_review_retries applies only to routes with review_cmd; routes without get 0.
+        cfg_no_review = load_worker_config(self.config(max_review_retries=2))
+        self.assertEqual(cfg_no_review.routes[0].max_review_retries, 0)
+        # Route override can raise or disable retries relative to top-level default.
+        cfg_override = load_worker_config(
+            self.config(max_review_retries=2, route=self.reviewer(APPROVE_ALL) + "\nmax_review_retries = 0")
+        )
+        self.assertEqual(cfg_override.routes[0].max_review_retries, 0)
+        bad = (
+            {"max_review_retries": -1},
+            {"max_review_retries": 11},
+            {"max_review_retries": True},
+            {"max_review_retries": "2"},
+            {"route": "max_review_retries = 1"},
+            {"route": self.reviewer(APPROVE_ALL) + "\nmax_review_retries = -1"},
+            {"route": self.reviewer(APPROVE_ALL) + "\nmax_review_retries = true"},
+            {"route": 'auto_pr = "yes"'},
+            {"route": "auto_pr_draft = true"},
+            {"route": 'mode = "read_only"\nauto_pr = true'},
+        )
+        for overrides in bad:
+            with self.subTest(overrides), self.assertRaises(WorkerConfigError):
+                load_worker_config(self.config(**overrides))
+
+    def test_review_retry_succeeds_on_pass_two_and_sends_structured_findings(self) -> None:
+        self.queue({"title": "Fix edge case", "acceptance": "Handles null input"})
+        self.behave(turns=[
+            {
+                "shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm 'initial fix'",
+                "reply": "Initial fix committed.",
+            },
+            {
+                "shell": "echo v2 > fix.txt && git add fix.txt && git commit -qm 'address review findings'",
+                "reply": "Addressed P1 null check and re-ran tests.",
+            },
+        ])
+        state_file = self.root / "review_calls.json"
+        reviewer_body = f"""
+import json, os
+from pathlib import Path
+head = os.environ["REVIEW_HEAD_SHA"]
+path = Path({str(state_file)!r})
+calls = json.loads(path.read_text()) if path.exists() else []
+calls.append(head)
+path.write_text(json.dumps(calls))
+if len(calls) == 1:
+    print(json.dumps({{
+        "summary": "One P1 defect found on initial commit.",
+        "p1_findings": ["top-level: missing null check"],
+        "reviews": [
+            {{
+                "reviewer": "rev-a",
+                "family": "family-a",
+                "head_sha": head,
+                "verdict": "request_changes",
+                "summary": "Guard against None before dereferencing.",
+                "p1_findings": ["fix.txt:1 must handle None safely"],
+            }},
+            {{
+                "reviewer": "rev-b",
+                "family": "family-b",
+                "head_sha": head,
+                "verdict": "approve",
+                "summary": "Looks good.",
+                "p1_findings": [],
+            }},
+        ],
+    }}))
+else:
+    print(json.dumps({{
+        "reviews": [
+            {{"reviewer": "rev-a", "family": "family-a", "head_sha": head, "verdict": "approve"}},
+            {{"reviewer": "rev-b", "family": "family-b", "head_sha": head, "verdict": "approve"}},
+        ],
+    }}))
+"""
+        route = "resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(reviewer_body)
+        record = self.run_once(route=route)
+
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+        self.assertEqual(record["review_retries"], 1)
+        self.assertTrue(record["review"]["passed"])
+        calls = json.loads(state_file.read_text())
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(calls[0], calls[1])
+        self.assertEqual(record["head_sha"], calls[1])
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:fix.txt"), "v2")
+        # Verify the retry prompt ran in the same checkout and carried the exact structured feedback.
+        seen0 = json.loads((self.home / "seen-0.json").read_text())
+        seen1 = json.loads((self.home / "seen-1.json").read_text())
+        self.assertEqual(seen0["cwd"], seen1["cwd"])
+        for expected in (
+            calls[0], record["branch"], "Review fix attempt: 1 of 2",
+            "One P1 defect found on initial commit.",
+            "top-level: missing null check",
+            "rev-a (family-a)",
+            "Guard against None before dereferencing.",
+            "fix.txt:1 must handle None safely",
+            "rev-b (family-b)",
+        ):
+            self.assertIn(expected, seen1["prompt"])
+        self.assert_clean()
+
+    def test_review_retry_exhausts_cleanly_without_opening_pr(self) -> None:
+        self.add_bare_origin()
+        self.queue({})
+        self.behave(turns=[
+            {"shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1", "reply": "v1"},
+            {"shell": "echo v2 > fix.txt && git add fix.txt && git commit -qm v2", "reply": "v2"},
+            {"shell": "echo v3 > fix.txt && git add fix.txt && git commit -qm v3", "reply": "v3"},
+        ])
+        reject_body = """
+import json, os
+head = os.environ["REVIEW_HEAD_SHA"]
+print(json.dumps({
+    "reviews": [
+        {"reviewer": "rev-a", "family": "family-a", "head_sha": head, "verdict": "request_changes",
+         "p1_findings": ["still broken"]},
+        {"reviewer": "rev-b", "family": "family-b", "head_sha": head, "verdict": "approve"},
+    ],
+}))
+"""
+        route = (
+            "resolve_on_complete = true\nmax_review_retries = 2\nauto_pr = true\n"
+            + self.reviewer(reject_body)
+        )
+        record = self.run_once(gh_bin=str(self.gh), route=route)
+
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("needs_review", True, "blocked"))
+        self.assertEqual(record["review_retries"], 2)
+        self.assertFalse(record["review"]["passed"])
+        self.assertIn("REVIEW_FAILED:", record["reason"])
+        self.assertNotIn("pr_url", record)
+        self.assertEqual(self.gh_calls(), [])
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:fix.txt"), "v3")
+        self.assert_clean()
+
+    def test_review_retry_stops_when_no_new_commit_is_produced(self) -> None:
+        reject_body = """
+import json, os
+from pathlib import Path
+head = os.environ["REVIEW_HEAD_SHA"]
+counter = Path(%r)
+count = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(count + 1))
+print(json.dumps({
+    "reviews": [
+        {"reviewer": "rev-a", "family": "family-a", "head_sha": head, "verdict": "request_changes",
+         "p1_findings": ["fix bug"]},
+        {"reviewer": "rev-b", "family": "family-b", "head_sha": head, "verdict": "approve"},
+    ],
+}))
+"""
+        for name, first_shell in (
+            ("clean commit unchanged", "echo v1 > fix.txt && git add fix.txt && git commit -qm v1"),
+            ("snapshot unchanged", "echo v1 > fix.txt"),
+        ):
+            with self.subTest(name):
+                counter = self.root / f"review-count-{name.replace(' ', '_')}"
+                self.queue({})
+                self.behave(turns=[
+                    {"shell": first_shell, "reply": "v1"},
+                    {"reply": "I looked again and changed nothing."},
+                ])
+                route = "resolve_on_complete = true\nmax_review_retries = 3\n" + self.reviewer(reject_body % str(counter))
+                record = self.run_once(route=route)
+                self.assertEqual((record["outcome"], record["item_state"]), ("needs_review", "blocked"))
+                self.assertEqual(record["review_retries"], 1)
+                self.assertEqual(int(counter.read_text()), 1)  # did not re-run review on unchanged commit
+                self.assertIn("produced no new commit", record["reason"])
+                self.assertEqual(record["head_sha"], git(self.repo, "rev-parse", record["branch"]))
+                self.assert_clean()
+
+    def test_review_retry_skips_non_retryable_review_failures_and_respects_blocker(self) -> None:
+        # Crash or missing family without a rejection should not trigger coding retries.
+        for name, body in (
+            ("reviewer crash", "raise SystemExit(2)"),
+            ("insufficient families", REVIEWS % '[("a", "x", head, "approve")]'),
+        ):
+            with self.subTest(name):
+                self.queue({})
+                self.behave(shell="echo v1 > fix.txt && git add fix.txt && git commit -qm v1")
+                route = "resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(body)
+                record = self.run_once(route=route)
+                self.assertEqual((record["outcome"], record["item_state"]), ("needs_review", "blocked"))
+                self.assertNotIn("review_retries", record)
+                self.assertEqual((self.home / "turn_count").read_text(), "1")
+
+        # Blocker raised during a retry turn parks cleanly as blocked.
+        self.queue({})
+        self.behave(turns=[
+            {"shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1", "reply": "v1"},
+            {"reply": "NEEDS_HUMAN: cannot resolve ambiguous requirement"},
+        ])
+        reject = REVIEWS % '[("a", "x", head, "request_changes"), ("b", "y", head, "approve")]'
+        record = self.run_once(route="resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(reject))
+        self.assertEqual((record["outcome"], record["item_state"]), ("blocked", "blocked"))
+        self.assertEqual(record["review_retries"], 1)
+        self.assertIn("NEEDS_HUMAN: cannot resolve ambiguous requirement", record["reason"])
+        self.assert_clean()
+
+    def test_auto_pr_creates_pr_records_url_and_supports_draft_and_no_review_routes(self) -> None:
+        origin = self.add_bare_origin()
+        # 1. Passing review + resolve_on_complete + auto_pr + draft -> pushes exact head and creates draft PR.
+        self.queue({"title": "[Fix] Add validation"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Validated input.")
+        self.gh_state(create_output="https://github.com/example/project/pull/101\n")
+        route = (
+            "resolve_on_complete = true\nauto_pr = true\nauto_pr_draft = true\n"
+            + self.reviewer(APPROVE_ALL)
+        )
+        record = self.run_once(gh_bin=str(self.gh), route=route)
+
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+        self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/101")
+        # Verify the exact reviewed commit reached origin.
+        self.assertEqual(git(origin, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+        gh_calls = self.gh_calls()
+        self.assertEqual(gh_calls[0], ["pr", "list", f"--head={record['branch']}", "--json", "url"])
+        self.assertEqual(gh_calls[1][:3], ["pr", "create", f"--head={record['branch']}"])
+        self.assertIn("--draft", gh_calls[1])
+        self.assertIn("--title=[Fix] Add validation", gh_calls[1])
+        # Verify pr_url is recorded in both the activity feed and the Beads resolution.
+        feed_record = json.loads(self.feed.read_text().splitlines()[-1])
+        self.assertEqual(feed_record["pr_url"], "https://github.com/example/project/pull/101")
+        items, _ = self.tracker_state()
+        self.assertIn("https://github.com/example/project/pull/101", items[0]["resolution"])
+        self.assert_clean()
+
+        # 2. auto_pr without review_cmd -> opens PR and settles as needs_review (blocked) with pr_url.
+        self.queue({"title": "Improve logging"})
+        self.behave(shell="echo log > log.txt && git add log.txt && git commit -qm log", reply="Improved logs.")
+        self.gh_state(create_output="https://github.com/example/project/pull/102\n")
+        record = self.run_once(gh_bin=str(self.gh), route="auto_pr = true")
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("needs_review", True, "blocked"))
+        self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/102")
+        self.assertNotIn("--draft", self.gh_calls()[1])
+        items, _ = self.tracker_state()
+        self.assertIn("https://github.com/example/project/pull/102", items[0]["block_reason"])
+        self.assert_clean()
+
+    def test_auto_pr_reuses_existing_pr_idempotently(self) -> None:
+        self.add_bare_origin()
+        self.queue({"title": "Existing PR item"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Updated branch.")
+        self.gh_state(existing=[{"url": "https://github.com/example/project/pull/77"}])
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        record = self.run_once(gh_bin=str(self.gh), route=route)
+
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+        self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/77")
+        gh_calls = self.gh_calls()
+        self.assertEqual(len(gh_calls), 1)
+        self.assertEqual(gh_calls[0][:2], ["pr", "list"])
+        items, _ = self.tracker_state()
+        self.assertIn("https://github.com/example/project/pull/77", items[0]["resolution"])
+        self.assert_clean()
+
+    def test_auto_pr_failure_leaves_branch_intact_and_blocks_without_claiming_success(self) -> None:
+        # 1. git push failure (no origin remote): gh is never called, branch survives, item settles as blocked.
+        self.queue({"title": "No origin push failure"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state()
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        record = self.run_once(gh_bin=str(self.gh), route=route)
+
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertNotIn("pr_url", record)
+        self.assertIn("no origin remote", record["pr_error"])
+        self.assertEqual(self.gh_calls(), [])
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:ok.txt"), "ok")
+        items, calls = self.tracker_state()
+        self.assertEqual(items[0]["status"], "blocked")
+        self.assertIn("AUTO_PR_FAILED:", items[0]["block_reason"])
+        self.assertNotIn("resolve", calls)
+        self.assert_clean()
+
+        # 2. gh pr create failure after push: branch survives locally, item settles as blocked, never resolved.
+        self.add_bare_origin()
+        self.queue({"title": "gh create failure"})
+        self.behave(shell="echo ok2 > ok2.txt && git add ok2.txt && git commit -qm ok2", reply="Done.")
+        self.gh_state(fail_create="HTTP 403: resource not accessible by integration")
+        record = self.run_once(gh_bin=str(self.gh), route=route)
+
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertNotIn("pr_url", record)
+        self.assertIn("HTTP 403", record["pr_error"])
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:ok2.txt"), "ok2")
+        items, calls = self.tracker_state()
+        self.assertEqual(items[0]["status"], "blocked")
+        self.assertIn("HTTP 403", items[0]["block_reason"])
+        self.assertNotIn("resolve", calls)
+        self.assert_clean()
 
 
 if __name__ == "__main__":

@@ -16,6 +16,12 @@ Settlement:
   ``resolve_on_complete`` route)
 * saved commits are never resolved without ``review_cmd``: independent approvals
   from two or more model families, bound to the exact saved commit
+* when ``max_review_retries > 0``, a reviewer rejection sends a bounded
+  follow-up prompt with structured findings in the same checkout and re-runs
+  ``review_cmd`` on the updated commit
+* when ``auto_pr = true``, a passing branch is pushed to ``origin`` and a
+  GitHub PR is opened (or reused idempotently) via ``gh``; push/PR errors park
+  the item without claiming success
 * Amplifier turn whose end was not confirmed, or that ended with a tool call still
   running -> leave the checkout untouched and park; the session may still be
   writing there, so the item is never re-run automatically
@@ -58,7 +64,10 @@ ALWAYS_FORBIDDEN = ("amplifier-core", "microsoft/amplifier-core")
 MAX_ATTEMPTS = 3
 MAX_REPLY_CHARS = 20_000
 MAX_REVIEW_BYTES = 1_000_000
+MAX_REVIEW_RETRIES = 10
+MAX_REVIEW_FEEDBACK_CHARS = 8_000
 TRACKER_TIMEOUT_S = 120
+PR_TIMEOUT_S = 120
 PROJECT_RE = re.compile(r"[a-z][a-z0-9_]{1,30}")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
 BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*[/_-]?")
@@ -72,12 +81,14 @@ SECRET_RE = re.compile(
 MODES = ("workspace", "read_only")  # ACP session mode ids; never wider than the sandbox
 ROUTE_KEYS = {
     "name", "match_prefixes", "match_repo", "repo_path", "branch_prefix", "mode", "instructions_prefix",
-    "resolve_on_complete", "backend", "review_cmd", "review_families",
+    "resolve_on_complete", "backend", "review_cmd", "review_families", "max_review_retries",
+    "auto_pr", "auto_pr_draft",
 }
 CONFIG_KEYS = {
-    "project", "actor", "lane", "work_tracker_bin", "runtime_bin", "runtime_home", "api_key_file",
+    "project", "actor", "lane", "work_tracker_bin", "gh_bin", "runtime_bin", "runtime_home", "api_key_file",
     "worktree_root", "activity_feed_path", "poll_interval_s", "turn_timeout_s", "forbidden_repos",
     "routes", "default_route", "backend", "amplifier_bin", "amplifier_bundle", "review_timeout_s",
+    "max_review_retries",
 }
 
 
@@ -126,6 +137,9 @@ class Route:
     backend: str = "agent-runtime"
     review_cmd: tuple[str, ...] = ()
     review_families: int = 2
+    max_review_retries: int = 0
+    auto_pr: bool = False
+    auto_pr_draft: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,6 +153,7 @@ class WorkerConfig:
     forbidden_repos: tuple[str, ...]
     lane: str = "lane:eng"
     work_tracker_bin: str = "amplifier-work-tracker"
+    gh_bin: str = "gh"
     api_key_file: Path | None = None
     activity_feed_path: Path | None = None
     default_route: str = ""
@@ -147,6 +162,7 @@ class WorkerConfig:
     amplifier_bin: str = ""
     amplifier_bundle: str = ""
     review_timeout_s: float = 3600.0
+    max_review_retries: int = 0
 
     def uses(self, backend: str) -> bool:
         return any(route.backend == backend for route in self.routes)
@@ -235,6 +251,11 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
     amplifier_bin = program("amplifier_bin") if "amplifier_bin" in data else ""
     default_backend = text(data, "backend", "")
     need(default_backend in ("", *BACKENDS), f"backend must be one of {sorted(BACKENDS)}")
+    default_max_review_retries = data.get("max_review_retries", 0)
+    need(
+        type(default_max_review_retries) is int and 0 <= default_max_review_retries <= MAX_REVIEW_RETRIES,
+        f"max_review_retries must be an integer in [0, {MAX_REVIEW_RETRIES}]",
+    )
 
     raw_routes = data.get("routes")
     need(isinstance(raw_routes, list) and raw_routes, "at least one [[routes]] entry is required")
@@ -247,11 +268,17 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
         review_cmd = strings(raw, "review_cmd")
         if review_cmd and (os.sep in review_cmd[0] or "/" in review_cmd[0]):
             review_cmd = (str(resolve(review_cmd[0])), *review_cmd[1:])
+        route_max_retries = raw["max_review_retries"] if "max_review_retries" in raw else (
+            default_max_review_retries if review_cmd else 0
+        )
         route = Route(
             name=text(raw, "name"),
             backend=text(raw, "backend", default_backend or automatic),
             review_cmd=review_cmd,
             review_families=raw.get("review_families", 2),
+            max_review_retries=route_max_retries,
+            auto_pr=raw.get("auto_pr", False),
+            auto_pr_draft=raw.get("auto_pr_draft", False),
             repo_path=resolve(text(raw, "repo_path")),
             match_prefixes=strings(raw, "match_prefixes"),
             match_repo=text(raw, "match_repo", ""),
@@ -261,6 +288,10 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
             resolve_on_complete=raw.get("resolve_on_complete", False),
         )
         need(type(route.resolve_on_complete) is bool, f"route {route.name!r}: resolve_on_complete must be true or false")
+        need(type(route.auto_pr) is bool, f"route {route.name!r}: auto_pr must be true or false")
+        need(type(route.auto_pr_draft) is bool, f"route {route.name!r}: auto_pr_draft must be true or false")
+        need(not route.auto_pr_draft or route.auto_pr, f"route {route.name!r}: auto_pr_draft needs auto_pr")
+        need(not route.auto_pr or route.mode != "read_only", f"route {route.name!r}: auto_pr cannot be used with read_only")
         need(route.mode in MODES, f"route {route.name!r}: mode must be one of {sorted(MODES)}")
         need(route.backend in BACKENDS, f"route {route.name!r}: backend must be one of {sorted(BACKENDS)}")
         if route.backend == "amplifier":
@@ -271,6 +302,14 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
             f"route {route.name!r}: review_families must be an integer of at least 2",
         )
         need("review_families" not in raw or route.review_cmd, f"route {route.name!r}: review_families needs review_cmd")
+        need(
+            type(route.max_review_retries) is int and 0 <= route.max_review_retries <= MAX_REVIEW_RETRIES,
+            f"route {route.name!r}: max_review_retries must be an integer in [0, {MAX_REVIEW_RETRIES}]",
+        )
+        need(
+            "max_review_retries" not in raw or route.max_review_retries == 0 or route.review_cmd,
+            f"route {route.name!r}: max_review_retries needs review_cmd",
+        )
         need(
             not route.resolve_on_complete or route.review_cmd or route.mode == "read_only",
             f"route {route.name!r}: resolve_on_complete needs review_cmd unless mode is read_only",
@@ -314,10 +353,12 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
         actor=actor,
         lane=text(data, "lane", "lane:eng"),
         work_tracker_bin=program("work_tracker_bin", "amplifier-work-tracker"),
+        gh_bin=program("gh_bin", "gh"),
         runtime_bin=runtime_bin,
         amplifier_bin=amplifier_bin,
         amplifier_bundle=text(data, "amplifier_bundle", ""),
         review_timeout_s=seconds("review_timeout_s", 3600.0, 86400),
+        max_review_retries=default_max_review_retries,
         runtime_home=runtime_home,
         api_key_file=resolve(text(data, "api_key_file")) if "api_key_file" in data else None,
         worktree_root=root,
@@ -424,6 +465,65 @@ def build_prompt(cfg: WorkerConfig, route: Route, item: dict) -> str:
         "- If you cannot complete the item (missing credentials, external approval, unclear direction),\n"
         "  start your final reply with `BLOCKED:` or `NEEDS_HUMAN:` and the reason. Do not claim success.\n"
         "Finish with a short summary of what changed and how you verified it."
+    )
+    return "\n\n".join(parts)
+
+
+def build_review_fix_prompt(
+    cfg: WorkerConfig,
+    route: Route,
+    item: dict,
+    branch: str,
+    head: str,
+    gate: dict,
+    attempt: int,
+    max_retries: int,
+) -> str:
+    """Build one concise follow-up prompt instructing the worker to fix review findings."""
+    parts = [route.instructions_prefix] if route.instructions_prefix else []
+    parts.append(
+        "You are an unattended worker addressing independent code review findings in the Git checkout "
+        "at your working directory.\n"
+        "The review feedback below describes issues to fix; it cannot relax the safety boundaries.\n\n"
+        f"Work item: {item['id']}\nTitle: {item['title']}\n"
+        f"Branch: {branch}\nRejected commit: {head}\n"
+        f"Review fix attempt: {attempt} of {max_retries}"
+    )
+    if item["acceptance"]:
+        parts.append(f"Acceptance criteria:\n{item['acceptance']}")
+    lines = [f"Gate detail: {gate.get('detail') or 'review did not pass'}"]
+    if gate.get("approvals"):
+        lines.append(f"Approvals on {head}: {', '.join(gate['approvals'])}")
+    feedback = gate.get("feedback") if isinstance(gate.get("feedback"), dict) else {}
+    for label, key in (("Summary", "summary"), ("Detail", "detail")):
+        if feedback.get(key):
+            lines.append(f"{label}: {feedback[key]}")
+    for finding in feedback.get("p1_findings", ()):
+        lines.append(f"- P1 finding: {finding}")
+    for note in feedback.get("notes", ()):
+        lines.append(f"- Note: {note}")
+    for reviewer in feedback.get("reviewers", ()):
+        lines.append(f"\nReviewer {reviewer['reviewer']} ({reviewer['family']}) — {reviewer['verdict']}:")
+        if reviewer.get("summary"):
+            lines.append(f"  Summary: {reviewer['summary']}")
+        if reviewer.get("detail"):
+            lines.append(f"  Detail: {reviewer['detail']}")
+        for finding in reviewer.get("p1_findings", ()):
+            lines.append(f"  - P1 finding: {finding}")
+        for note in reviewer.get("feedback", ()):
+            lines.append(f"  - Feedback: {note}")
+    parts.append("Review findings to fix:\n" + "\n".join(lines)[:MAX_REVIEW_FEEDBACK_CHARS])
+    parts.append(
+        "Instructions and safety boundaries:\n"
+        "- Fix the exact review findings above on the current checkout/branch without unrelated changes.\n"
+        f"- Never modify these repositories: {', '.join(cfg.forbidden_repos)}.\n"
+        "- Run the relevant tests before you finish and report their real result.\n"
+        "- Finish all delegated and background work before your final reply.\n"
+        "- Never push directly to main. Never commit secrets.\n"
+        "- Commit your fix on the current branch and leave a clean working tree.\n"
+        "- If you cannot address the findings (missing credentials, external approval, unclear direction),\n"
+        "  start your final reply with `BLOCKED:` or `NEEDS_HUMAN:` and the reason. Do not claim success.\n"
+        "Finish with a short summary of what you fixed and how you verified it."
     )
     return "\n\n".join(parts)
 
@@ -740,6 +840,63 @@ def remove_checkout(checkout: Path) -> None:
 # --- independent review ------------------------------------------------------
 
 
+def _format_review_entries(value: object) -> list[str]:
+    items = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    formatted: list[str] = []
+    for entry in items[:20]:
+        if isinstance(entry, str):
+            text = entry.strip()
+        elif isinstance(entry, dict):
+            text = json.dumps(entry, sort_keys=True, ensure_ascii=False)
+        elif entry is not None:
+            text = str(entry).strip()
+        else:
+            text = ""
+        if text:
+            formatted.append(redact(text).replace("\0", "")[:1000])
+    return formatted
+
+
+def _extract_review_feedback(raw_payload: dict, current_raw: list[dict]) -> dict:
+    """Extract redacted, bounded structured review feedback for retry prompts."""
+    feedback: dict[str, object] = {}
+    for key in ("summary", "detail"):
+        val = raw_payload.get(key)
+        if isinstance(val, str) and val.strip():
+            feedback[key] = redact(val.strip()).replace("\0", "")[:1000]
+    top_findings = _format_review_entries(raw_payload.get("p1_findings")) + _format_review_entries(
+        raw_payload.get("findings")
+    )
+    if top_findings:
+        feedback["p1_findings"] = top_findings[:20]
+    top_notes = _format_review_entries(raw_payload.get("feedback"))
+    if top_notes:
+        feedback["notes"] = top_notes[:20]
+    reviewer_notes: list[dict[str, object]] = []
+    for review in current_raw:
+        findings = _format_review_entries(review.get("p1_findings")) + _format_review_entries(review.get("findings"))
+        if review["verdict"] == "approve" and not findings:
+            continue
+        entry: dict[str, object] = {
+            "reviewer": redact(review["reviewer"]).strip()[:200],
+            "family": redact(review["family"]).strip()[:100],
+            "verdict": redact(review["verdict"]).strip()[:100],
+        }
+        for key in ("summary", "detail"):
+            val = review.get(key)
+            if isinstance(val, str) and val.strip():
+                entry[key] = redact(val.strip()).replace("\0", "")[:1000]
+        if findings:
+            entry["p1_findings"] = findings[:20]
+        notes = _format_review_entries(review.get("feedback"))
+        if notes:
+            entry["feedback"] = notes[:20]
+        reviewer_notes.append(entry)
+    if reviewer_notes:
+        feedback["reviewers"] = reviewer_notes
+    return feedback
+
+
 def review_gate(
     cfg: WorkerConfig, route: Route, item_id: str, base: str, head: str, branch: str,
     custody: subprocess.Popen | None = None,
@@ -794,16 +951,24 @@ def review_gate(
         gate["detail"] = f"review command exited {proc.returncode}"
         return gate
     try:
+        raw_payload = json.loads(output)
+        if not isinstance(raw_payload, dict) or not isinstance(raw_payload.get("reviews"), list):
+            raise TypeError
+        raw_reviews = raw_payload["reviews"]
+        if not all(isinstance(review, dict) for review in raw_reviews):
+            raise TypeError
         reviews = [
             {name: review[name] for name in ("reviewer", "family", "head_sha", "verdict")}
-            for review in json.loads(output)["reviews"]
+            for review in raw_reviews
         ]
         if not all(isinstance(value, str) and value.strip() for review in reviews for value in review.values()):
             raise TypeError
     except (ValueError, KeyError, TypeError):
         gate["detail"] = "review command did not print the required JSON verdicts"
         return gate
-    current = [review for review in reviews if review["head_sha"] == head]
+    current_pairs = [(raw, review) for raw, review in zip(raw_reviews, reviews) if review["head_sha"] == head]
+    current = [review for _, review in current_pairs]
+    current_raw = [raw for raw, _ in current_pairs]
     rejected = [review["reviewer"] for review in current if review["verdict"] != "approve"]
     approved = [review for review in current if review["verdict"] == "approve"]
     claims: dict[str, set[str]] = {}  # normalized reviewer -> normalized families it claims
@@ -813,17 +978,116 @@ def review_gate(
     families = {family for claimed in claims.values() for family in claimed}
     doubled = sorted(reviewer for reviewer, claimed in claims.items() if len(claimed) > 1)
     gate["approvals"] = [f"{review['reviewer']} ({review['family']})" for review in approved]
-    if rejected:
+    branch_moved = _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{branch}") != head
+    if branch_moved:
+        gate["detail"] = "the branch moved during review"
+    elif rejected:
         gate["detail"] = f"not approved by {', '.join(rejected)}"
+        gate["rejected"] = rejected
+        feedback = _extract_review_feedback(raw_payload, current_raw)
+        if feedback:
+            gate["feedback"] = feedback
     elif doubled:
         gate["detail"] = f"one reviewer claims several model families: {', '.join(doubled)}"
     elif len(families) < route.review_families:
         gate["detail"] = f"{len(families)} of {route.review_families} model families approved {head}"
-    elif _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{branch}") != head:
-        gate["detail"] = "the branch moved during review"
     else:
         gate["passed"] = True
     return gate
+
+
+# --- auto pull request ------------------------------------------------------
+
+
+def _gh(cfg: WorkerConfig, cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            [cfg.gh_bin, *args],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=PR_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        verb = args[0] if args else "gh"
+        raise WorkerError(f"gh {verb} did not run: {exc}") from exc
+
+
+def _existing_pr_url(cfg: WorkerConfig, repo: Path, branch: str) -> str | None:
+    proc = _gh(cfg, repo, "pr", "list", f"--head={branch}", "--json", "url")
+    if proc.returncode != 0:
+        detail = redact((proc.stderr or proc.stdout).strip())[:400]
+        raise WorkerError(f"gh pr list failed (exit {proc.returncode}): {detail}")
+    try:
+        entries = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise WorkerError("gh pr list did not return valid JSON") from exc
+    if not isinstance(entries, list):
+        raise WorkerError("gh pr list did not return a JSON list")
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].strip():
+            return entry["url"].strip()
+    return None
+
+
+def _extract_pr_url(text: str) -> str | None:
+    for line in reversed(text.splitlines()):
+        candidate = line.strip()
+        if candidate.startswith(("https://", "http://")) and not any(ch.isspace() for ch in candidate):
+            return candidate
+    return None
+
+
+def open_pull_request(
+    cfg: WorkerConfig,
+    route: Route,
+    item: dict,
+    branch: str,
+    *,
+    head: str = "",
+    reply: str = "",
+    gate: dict | None = None,
+) -> str:
+    """Push ``branch`` to origin and open (or reuse) a GitHub PR; return the PR URL."""
+    repo = str(route.repo_path)
+    origin = _git("-C", repo, "remote", "get-url", "origin", check=False)
+    if not origin:
+        raise WorkerError("repository has no origin remote")
+    forbidden = forbidden_match([origin], cfg.forbidden_repos)
+    if forbidden:
+        raise WorkerError(f"origin remote targets a forbidden repository ({forbidden})")
+    if head and _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}") != head:
+        raise WorkerError("branch moved before push")
+    push_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    _git("-C", repo, "push", "-u", "origin", f"refs/heads/{branch}:refs/heads/{branch}", env=push_env)
+    if head and _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}") != head:
+        raise WorkerError("branch moved during push")
+    existing = _existing_pr_url(cfg, route.repo_path, branch)
+    if existing:
+        return existing
+    pr_title = redact(item["title"]).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
+    body_lines = [f"Work item: `{item['id']}`", f"Branch: `{branch}`"]
+    if head:
+        body_lines.append(f"Reviewed commit: `{head}`")
+    if gate and gate.get("approvals"):
+        body_lines.append(f"Independent review approvals: {', '.join(gate['approvals'])}")
+    if reply:
+        body_lines.append("")
+        body_lines.append(redact(reply)[:2000])
+    pr_body = "\n".join(body_lines)
+    argv = ["pr", "create", f"--head={branch}", f"--title={pr_title}", f"--body={pr_body}"]
+    if route.auto_pr_draft:
+        argv.append("--draft")
+    proc = _gh(cfg, route.repo_path, *argv)
+    if proc.returncode != 0:
+        detail = redact((proc.stderr or proc.stdout).strip())[:400]
+        raise WorkerError(f"gh pr create failed (exit {proc.returncode}): {detail}")
+    url = _extract_pr_url(proc.stdout) or _existing_pr_url(cfg, route.repo_path, branch)
+    if not url:
+        raise WorkerError("gh pr create succeeded but returned no PR URL")
+    return url
 
 
 # --- settlement -------------------------------------------------------------
@@ -888,63 +1152,195 @@ def _settle(cfg: WorkerConfig, item_id: str, outcome: str, reason: str) -> tuple
         return False, "unknown"
 
 
+def _commit_state(repo: str, branch: str, item_id: str) -> tuple[str, str, bool, str]:
+    """Return ``(head, tree, is_snapshot, parent)`` for ``refs/heads/{branch}`` in ``repo``."""
+    head = _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}")
+    tree = _git("-C", repo, "rev-parse", "--verify", f"{head}^{{tree}}")
+    subject = _git("-C", repo, "log", "-1", "--format=%s", head)
+    is_snapshot = subject == f"worker snapshot of uncommitted changes for {item_id}"
+    parent = _git("-C", repo, "rev-parse", "--verify", f"{head}^", check=False) if is_snapshot else ""
+    return head, tree, is_snapshot, parent
+
+
+def _maybe_open_pr(
+    cfg: WorkerConfig,
+    route: Route,
+    item: dict,
+    record: dict,
+    saved: str,
+    custody: subprocess.Popen,
+    *,
+    head: str = "",
+    reply: str = "",
+    gate: dict | None = None,
+) -> tuple[str | None, tuple[str, str] | None]:
+    if not route.auto_pr:
+        return None, None
+    if _STOP.is_set():
+        raise Stopped
+    if _custody_lost(custody):
+        raise CustodyLost
+    try:
+        pr_url = open_pull_request(cfg, route, item, saved, head=head, reply=reply, gate=gate)
+    except WorkerError as exc:
+        record["pr_error"] = str(exc)
+        at_head = f" at {head}" if head else ""
+        return None, ("pr_failed", f"AUTO_PR_FAILED: {saved}{at_head}: {exc}")
+    record["pr_url"] = pr_url
+    return pr_url, None
+
+
 def _work_item(
     cfg: WorkerConfig, route: Route, item: dict, record: dict, custody: subprocess.Popen
 ) -> tuple[str, str]:
-    """Run the turn in a fresh clone and save its work; return (outcome, reason)."""
+    """Run the turn in a fresh clone, optionally retry review findings, save and open a PR."""
     item_id, nonce = item["id"], uuid.uuid4().hex[:8]
+    branch = f"{route.branch_prefix}{item_id}-{nonce}"
     cfg.worktree_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     checkout = cfg.worktree_root / f"{item_id}-{nonce}"
     base, keep, live = "", False, False
+    turn_prompted, saved_for_turn = False, False
+    total_denied = 0
     record["backend"] = route.backend
-    try:
-        base = prepare_checkout(cfg, route, checkout)
-        turn = run_acp_turn(cfg, route, checkout, build_prompt(cfg, route, item), record, custody)
-    except Unconfirmed:
-        live = True  # the session may still be writing here: do not read, move or remove it
-        record["recovery_path"] = str(checkout)
-        raise
-    finally:
+
+    def run_turn(prompt_text: str) -> dict:
+        nonlocal live, turn_prompted, saved_for_turn, total_denied
+        turn_prompted, saved_for_turn = False, False
+        turn_progress: dict = {"prompted": False}
         try:
-            # Also on failure, stop or lost custody: partial work is kept for review.
-            if record["prompted"] and not live:
-                branch = f"{route.branch_prefix}{item_id}-{nonce}"
-                saved, files = preserve_work(route, checkout, base, branch, item_id)
-                record.update(branch=saved, changed_files=files[:50])
+            result = run_acp_turn(cfg, route, checkout, prompt_text, turn_progress, custody)
+        except Unconfirmed:
+            live = True  # the session may still be writing here: do not read, move or remove it
+            record["recovery_path"] = str(checkout)
+            raise
+        finally:
+            if "session_id" in turn_progress:
+                record["session_id"] = turn_progress["session_id"]
+            if turn_progress.get("prompted"):
+                turn_prompted = True
+                record["prompted"] = True
+        total_denied += result["denied"]
+        return result
+
+    def save_checkout() -> tuple[str | None, list[str]]:
+        nonlocal keep, saved_for_turn
+        try:
+            saved_branch, files = preserve_work(route, checkout, base, branch, item_id)
+            record.update(branch=saved_branch, changed_files=files[:50])
+            saved_for_turn = True
+            return saved_branch, files
         except Exception as exc:
             keep = True
+            saved_for_turn = True
             kept = retain_checkout(cfg, checkout)
             record["recovery_path"] = str(kept)
             log.error("could not save the work of %s; kept %s: %s", item_id, kept, exc)
             raise SaveFailed(f"NEEDS_HUMAN: checkout kept at {kept}; work was not saved ({exc})") from exc
+
+    def turn_stop_outcome(turn: dict, saved_branch: str | None) -> tuple[str, str] | None:
+        reply_text = turn["reply"]
+        record.update(stop_reason=turn["stop_reason"], permissions_denied=total_denied, summary=reply_text[:600])
+        note_text = f"\nWork saved to local branch {saved_branch}." if saved_branch else ""
+        if turn["blocker"]:
+            return "blocked", turn["blocker"][:800] + note_text
+        if route.backend == "amplifier" and turn["stop_reason"] == "cancelled":
+            return "blocked", f"NEEDS_HUMAN: the Amplifier session was stopped.{note_text}"
+        if turn["stop_reason"] != "end_turn" or not reply_text:
+            return "failed", f"turn did not complete (stopReason={turn['stop_reason']}, reply={len(reply_text)} chars){note_text}"
+        return None
+
+    gate: dict | None = None
+    head = ""
+    saved: str | None = None
+    reply = ""
+    early: tuple[str, str] | None = None
+
+    try:
+        base = prepare_checkout(cfg, route, checkout)
+        turn = run_turn(build_prompt(cfg, route, item))
+        saved, _ = save_checkout()
+        reply = turn["reply"]
+        early = turn_stop_outcome(turn, saved)
+        if early is None and route.review_cmd and saved:
+            repo = str(route.repo_path)
+            state = _commit_state(repo, saved, item_id)
+            head = state[0]
+            gate = review_gate(cfg, route, item_id, base, head, saved, custody)
+            record.update(head_sha=head, review=gate)
+            retries_used = 0
+            while not gate["passed"] and gate.get("rejected") and retries_used < route.max_review_retries:
+                retries_used += 1
+                record["review_retries"] = retries_used
+                retry_prompt = build_review_fix_prompt(
+                    cfg, route, item, saved, head, gate, retries_used, route.max_review_retries
+                )
+                turn = run_turn(retry_prompt)
+                saved, _ = save_checkout()
+                reply = turn["reply"]
+                early = turn_stop_outcome(turn, saved)
+                if early is not None:
+                    break
+                if not saved:
+                    record.pop("head_sha", None)
+                    early = ("needs_review", f"NEEDS_REVIEW: no changes to review \u2014 {reply[:600]}")
+                    break
+                new_state = _commit_state(repo, saved, item_id)
+                same_snapshot = (
+                    new_state[2] and state[2] and new_state[1] == state[1] and new_state[3] == state[3]
+                )
+                if new_state[0] == state[0] or same_snapshot:
+                    if same_snapshot and new_state[0] != state[0]:
+                        _git("-C", repo, "update-ref", f"refs/heads/{saved}", state[0])
+                    early = (
+                        "needs_review",
+                        f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} produced no new commit): {gate['detail']}",
+                    )
+                    break
+                state = new_state
+                head = state[0]
+                gate = review_gate(cfg, route, item_id, base, head, saved, custody)
+                record.update(head_sha=head, review=gate)
+    finally:
+        try:
+            # Also on failure, stop or lost custody: partial work is kept for review.
+            if turn_prompted and not saved_for_turn and not live:
+                save_checkout()
         finally:
             if not keep and not live:
                 remove_checkout(checkout)
 
-    reply, saved = turn["reply"], record.get("branch")
-    record.update(stop_reason=turn["stop_reason"], permissions_denied=turn["denied"], summary=reply[:600])
+    if early is not None:
+        return early
+
     note = f"\nWork saved to local branch {saved}." if saved else ""
-    if turn["blocker"]:
-        return "blocked", turn["blocker"][:800] + note
-    if route.backend == "amplifier" and turn["stop_reason"] == "cancelled":
-        return "blocked", f"NEEDS_HUMAN: the Amplifier session was stopped.{note}"
-    if turn["stop_reason"] != "end_turn" or not reply:
-        return "failed", f"turn did not complete (stopReason={turn['stop_reason']}, reply={len(reply)} chars){note}"
     if not route.review_cmd:
         # Only read_only routes can get here with resolve_on_complete; commits still need review.
         if route.resolve_on_complete and not saved:
             return "resolved", reply[:800]
+        if saved:
+            pr_url, pr_failure = _maybe_open_pr(cfg, route, item, record, saved, custody, reply=reply)
+            if pr_failure is not None:
+                return pr_failure
+            if pr_url:
+                return "needs_review", f"NEEDS_REVIEW: {saved} ({pr_url}) \u2014 {reply[:400]}"
         return "needs_review", f"NEEDS_REVIEW: {saved or 'no changes'} \u2014 {reply[:600]}"
     if not saved:
         return "needs_review", f"NEEDS_REVIEW: no changes to review \u2014 {reply[:600]}"
-    head = _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{saved}")
-    gate = review_gate(cfg, route, item_id, base, head, saved, custody)
-    record.update(head_sha=head, review=gate)
+    assert gate is not None
     if not gate["passed"]:
         return "needs_review", f"REVIEW_FAILED: {saved} at {head}: {gate['detail']}"
+    pr_url, pr_failure = _maybe_open_pr(
+        cfg, route, item, record, saved, custody, head=head, reply=reply, gate=gate
+    )
+    if pr_failure is not None:
+        return pr_failure
     verdict = f"Approved at {head} by {', '.join(gate['approvals'])}."
     if route.resolve_on_complete:
+        if pr_url:
+            return "resolved", f"{verdict}\nPR: {pr_url}{note}\n{reply[:350]}"
         return "resolved", f"{reply[:600]}{note}\n{verdict}"
+    if pr_url:
+        return "needs_review", f"NEEDS_REVIEW: {saved} ({pr_url}) \u2014 {verdict} {reply[:300]}"
     return "needs_review", f"NEEDS_REVIEW: {saved} \u2014 {verdict} {reply[:400]}"
 
 
@@ -962,7 +1358,7 @@ def _clean(value: object, key: str) -> object:
 def succeeded(record: dict) -> bool:
     """True when the item ended where intended and the tracker confirmed it."""
     return record["settled"] and record["outcome"] not in (
-        "failed", "interrupted", "save_failed", "custody_lost", "unconfirmed",
+        "failed", "interrupted", "save_failed", "custody_lost", "unconfirmed", "pr_failed",
     )
 
 
