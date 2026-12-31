@@ -1118,6 +1118,14 @@ def _resolve_push_target(cfg: WorkerConfig, route: Route) -> tuple[str, str]:
     if any(_has_http_userinfo(url) for url in (*push_urls, *fetch_urls)):
         raise _InvalidPushTarget("origin HTTP(S) URL must not embed credentials; use a credential helper")
     push_url = push_urls[0]
+    raw_rewrites = _git("-C", repo, "config", "--null", "--get-regexp", r"^url\..*\.(push)?insteadof$", check=False)
+    for entry in raw_rewrites.split("\0"):
+        if "\n" in entry:
+            _, prefix = entry.split("\n", 1)
+            if prefix and push_url.startswith(prefix):
+                raise _InvalidPushTarget(
+                    "origin push URL is subject to Git URL rewriting; refusing ambiguous push destination"
+                )
     gh_repo = _github_repo_slug(push_url)
     if not gh_repo:
         raise _InvalidPushTarget("cannot derive an unambiguous GitHub repository from origin push URL")
@@ -1731,6 +1739,14 @@ def _work_item(
         try:
             saved_branch, files = preserve_work(route, checkout, base, branch, item_id)
             record.update(branch=saved_branch, changed_files=files[:50])
+            if saved_branch:
+                saved_head = _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{saved_branch}")
+                if record.get("head_sha") and record["head_sha"] != saved_head:
+                    record.pop("review", None)
+                record["head_sha"] = saved_head
+            else:
+                record.pop("head_sha", None)
+                record.pop("review", None)
             saved_for_turn = True
             return saved_branch, files
         except Exception as exc:
@@ -1798,6 +1814,8 @@ def _work_item(
                 if new_state[0] == state[0] or same_snapshot:
                     if same_snapshot and new_state[0] != state[0]:
                         _git("-C", repo, "update-ref", f"refs/heads/{saved}", state[0])
+                        record["head_sha"] = state[0]
+                        record["review"] = gate
                     early = (
                         "needs_review",
                         f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} produced no new commit): {gate['detail']}",

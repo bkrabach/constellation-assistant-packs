@@ -1166,17 +1166,37 @@ print(json.dumps({
                 self.assertNotIn("review_retries", record)
                 self.assertEqual((self.home / "turn_count").read_text(), "1")
 
-        # Blocker raised during a retry turn parks cleanly as blocked.
+        # Blocker raised during a retry turn (with committed changes) updates head_sha and clears stale review.
         self.queue({})
         self.behave(turns=[
             {"shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1", "reply": "v1"},
-            {"reply": "NEEDS_HUMAN: cannot resolve ambiguous requirement"},
+            {
+                "shell": "echo v2 > fix.txt && git add fix.txt && git commit -qm v2",
+                "reply": "NEEDS_HUMAN: cannot resolve ambiguous requirement",
+            },
         ])
         reject = REVIEWS % '[("a", "x", head, "request_changes"), ("b", "y", head, "approve")]'
         record = self.run_once(route="resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(reject))
         self.assertEqual((record["outcome"], record["item_state"]), ("blocked", "blocked"))
         self.assertEqual(record["review_retries"], 1)
+        self.assertEqual(record["head_sha"], git(self.repo, "rev-parse", f"refs/heads/{record['branch']}"))
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:fix.txt"), "v2")
+        self.assertNotIn("review", record)
         self.assertIn("NEEDS_HUMAN: cannot resolve ambiguous requirement", record["reason"])
+        self.assert_clean()
+
+        # Cancelled Amplifier retry turn (with uncommitted changes) also updates head_sha and clears stale review.
+        self.queue({})
+        self.behave(turns=[
+            {"no_modes": True, "shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1", "reply": "v1"},
+            {"no_modes": True, "shell": "echo v2-wip > fix.txt", "stop_reason": "cancelled", "reply": ""},
+        ])
+        record = self.amplifier_once("resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(reject))
+        self.assertEqual((record["outcome"], record["item_state"]), ("blocked", "blocked"))
+        self.assertEqual(record["review_retries"], 1)
+        self.assertEqual(record["head_sha"], git(self.repo, "rev-parse", f"refs/heads/{record['branch']}"))
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:fix.txt"), "v2-wip")
+        self.assertNotIn("review", record)
         self.assert_clean()
 
     def test_auto_pr_creates_verified_pr_overrides_ambient_gh_repo_and_uses_minimal_body(self) -> None:
@@ -1330,10 +1350,20 @@ print(json.dumps({
                 git(self.repo, "remote", "set-url", "--add", "--push", "origin", "https://github.com/example/project.git"),
                 git(self.repo, "remote", "set-url", "--add", "--push", "origin", "https://github.com/example/mirror.git"),
             ), "multiple push URLs"),
+            ("chained git pushInsteadOf url rewrite", lambda: (
+                git(self.repo, "remote", "add", "origin", "https://github.com/example/start.git"),
+                git(self.repo, "config", "url.https://github.com/example/project.git.pushInsteadOf", "https://github.com/example/start.git"),
+                git(self.repo, "config", "url.https://github.com/other/hijack.git.pushInsteadOf", "https://github.com/example/project.git"),
+            ), "Git URL rewriting"),
         )
         for name, setup_remote, expected_error in cases:
             with self.subTest(name):
                 git(self.repo, "remote", "remove", "origin") if "origin" in git(self.repo, "remote").splitlines() else None
+                for key in (
+                    "url.https://github.com/example/project.git.pushInsteadOf",
+                    "url.https://github.com/other/hijack.git.pushInsteadOf",
+                ):
+                    subprocess.run(["git", "-C", str(self.repo), "config", "--unset-all", key], capture_output=True)
                 setup_remote()
                 self.queue({"title": "Push target validation"})
                 self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
@@ -1351,6 +1381,11 @@ print(json.dumps({
                 self.assert_clean()
 
         # Forbidden pushurl despite safe fetch URL is blocked by both checkout and _resolve_push_target.
+        for key in (
+            "url.https://github.com/example/project.git.pushInsteadOf",
+            "url.https://github.com/other/hijack.git.pushInsteadOf",
+        ):
+            subprocess.run(["git", "-C", str(self.repo), "config", "--unset-all", key], capture_output=True)
         git(self.repo, "remote", "remove", "origin")
         git(self.repo, "remote", "add", "origin", "https://github.com/example/project.git")
         git(self.repo, "remote", "set-url", "--push", "origin", "git@github.com:microsoft/amplifier-core.git")
