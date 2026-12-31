@@ -1042,6 +1042,44 @@ else:
             self.assertIn(expected, seen1["prompt"])
         self.assert_clean()
 
+        # Sensitive values in reviewer names, families, or gate detail are redacted before entering retry prompts.
+        secret_rev = "ghp_RejectingReviewerSecret123456"
+        secret_fam = "ghp_ApprovingFamilySecret987654"
+        self.queue({"title": "Redact retry prompt"})
+        self.behave(turns=[
+            {"shell": "echo v1 > r.txt && git add r.txt && git commit -qm v1", "reply": "v1"},
+            {"shell": "echo v2 > r.txt && git add r.txt && git commit -qm v2", "reply": "v2"},
+        ])
+        secret_reviewer_body = f"""
+import json, os
+from pathlib import Path
+head = os.environ["REVIEW_HEAD_SHA"]
+flag = Path({str(self.root / "sec_review_ran")!r})
+if not flag.exists():
+    flag.write_text("1")
+    print(json.dumps({{
+        "reviews": [
+            {{"reviewer": "rev-{secret_rev}", "family": "fam-a", "head_sha": head, "verdict": "request_changes",
+              "summary": "Check token {secret_rev}"}},
+            {{"reviewer": "rev-b", "family": "fam-{secret_fam}", "head_sha": head, "verdict": "approve"}},
+        ],
+    }}))
+else:
+    print(json.dumps({{
+        "reviews": [
+            {{"reviewer": "rev-a", "family": "fam-a", "head_sha": head, "verdict": "approve"}},
+            {{"reviewer": "rev-b", "family": "fam-b", "head_sha": head, "verdict": "approve"}},
+        ],
+    }}))
+"""
+        record = self.run_once(route="resolve_on_complete = true\nmax_review_retries = 1\n" + self.reviewer(secret_reviewer_body))
+        self.assertEqual((record["outcome"], record["item_state"]), ("resolved", "resolved"))
+        seen1_prompt = json.loads((self.home / "seen-1.json").read_text())["prompt"]
+        self.assertNotIn(secret_rev, seen1_prompt)
+        self.assertNotIn(secret_fam, seen1_prompt)
+        self.assertIn("[redacted]", seen1_prompt)
+        self.assert_clean()
+
     def test_review_retry_exhausts_cleanly_without_opening_pr(self) -> None:
         origin = self.add_bare_origin()
         self.queue({})
@@ -1353,6 +1391,18 @@ print(json.dumps({
              "", APPROVE_ALL),
             ("repeated-suffix blob content", {"title": "Clean"},
              "echo 'org/-personal-personal' > ok.txt && git add ok.txt && git commit -qm ok",
+             "", APPROVE_ALL),
+            ("punctuation-only prefix PR title", {"title": "Sync org/.-personal"},
+             "echo clean > ok.txt && git add ok.txt && git commit -qm ok",
+             "", APPROVE_ALL),
+            ("punctuation-only prefix filename", {"title": "Clean"},
+             "echo clean > .-personal && git add -- .-personal && git commit -qm ok",
+             "", APPROVE_ALL),
+            ("punctuation-only prefix commit message", {"title": "Clean"},
+             "echo clean > ok.txt && git add ok.txt && git commit -qm 'from org/_-personal'",
+             "", APPROVE_ALL),
+            ("punctuation-only prefix blob content", {"title": "Clean"},
+             "echo 'org/--personal' > ok.txt && git add ok.txt && git commit -qm ok",
              "", APPROVE_ALL),
             ("binary blob private name", {"title": "Clean"}, (
                 f"{sys.executable} -c \"open('blob.bin', 'wb').write(b'\\x00\\x01\\xfforg/ops-personal\\x00')\" "

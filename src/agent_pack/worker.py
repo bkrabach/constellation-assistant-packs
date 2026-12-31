@@ -502,28 +502,37 @@ def build_review_fix_prompt(
     )
     if item["acceptance"]:
         parts.append(f"Acceptance criteria:\n{item['acceptance']}")
-    lines = [f"Gate detail: {gate.get('detail') or 'review did not pass'}"]
-    if gate.get("approvals"):
-        lines.append(f"Approvals on {head}: {', '.join(gate['approvals'])}")
+    gate_detail = redact(str(gate.get("detail") or "review did not pass")).replace("\0", "")[:1000]
+    lines = [f"Gate detail: {gate_detail}"]
+    approvals = [
+        redact(str(entry)).replace("\0", "").strip()[:200]
+        for entry in gate.get("approvals", ())
+        if str(entry).strip()
+    ]
+    if approvals:
+        lines.append(f"Approvals on {head}: {', '.join(approvals)}")
     feedback = gate.get("feedback") if isinstance(gate.get("feedback"), dict) else {}
     for label, key in (("Summary", "summary"), ("Detail", "detail")):
         if feedback.get(key):
-            lines.append(f"{label}: {feedback[key]}")
+            lines.append(f"{label}: {redact(str(feedback[key])).replace(chr(0), '')[:1000]}")
     for finding in feedback.get("p1_findings", ()):
-        lines.append(f"- P1 finding: {finding}")
+        lines.append(f"- P1 finding: {redact(str(finding)).replace(chr(0), '')[:1000]}")
     for note in feedback.get("notes", ()):
-        lines.append(f"- Note: {note}")
+        lines.append(f"- Note: {redact(str(note)).replace(chr(0), '')[:1000]}")
     for reviewer in feedback.get("reviewers", ()):
-        lines.append(f"\nReviewer {reviewer['reviewer']} ({reviewer['family']}) — {reviewer['verdict']}:")
+        rev_name = redact(str(reviewer.get("reviewer", ""))).replace("\0", "").strip()[:200]
+        rev_family = redact(str(reviewer.get("family", ""))).replace("\0", "").strip()[:100]
+        rev_verdict = redact(str(reviewer.get("verdict", ""))).replace("\0", "").strip()[:100]
+        lines.append(f"\nReviewer {rev_name} ({rev_family}) — {rev_verdict}:")
         if reviewer.get("summary"):
-            lines.append(f"  Summary: {reviewer['summary']}")
+            lines.append(f"  Summary: {redact(str(reviewer['summary'])).replace(chr(0), '')[:1000]}")
         if reviewer.get("detail"):
-            lines.append(f"  Detail: {reviewer['detail']}")
+            lines.append(f"  Detail: {redact(str(reviewer['detail'])).replace(chr(0), '')[:1000]}")
         for finding in reviewer.get("p1_findings", ()):
-            lines.append(f"  - P1 finding: {finding}")
+            lines.append(f"  - P1 finding: {redact(str(finding)).replace(chr(0), '')[:1000]}")
         for note in reviewer.get("feedback", ()):
-            lines.append(f"  - Feedback: {note}")
-    parts.append("Review findings to fix:\n" + "\n".join(lines)[:MAX_REVIEW_FEEDBACK_CHARS])
+            lines.append(f"  - Feedback: {redact(str(note)).replace(chr(0), '')[:1000]}")
+    parts.append("Review findings to fix:\n" + redact("\n".join(lines)).replace("\0", "")[:MAX_REVIEW_FEEDBACK_CHARS])
     parts.append(
         "Instructions and safety boundaries:\n"
         "- Fix the exact review findings above on the current checkout/branch without unrelated changes.\n"
@@ -1185,16 +1194,8 @@ def _resolve_remote_base(
 
 
 def _has_private_repo_ref(text: str) -> bool:
-    """Linear-time check for private ``*-personal`` repository references."""
-    floor = 0
-    for match in PRIVATE_SUFFIX_RE.finditer(text):
-        idx = match.start() - 1
-        while idx >= floor and text[idx] in "._-":
-            idx -= 1
-        if idx >= floor and text[idx].isascii() and text[idx].isalnum():
-            return True
-        floor = match.start()
-    return False
+    """Linear-time check for private ``-personal`` repository references (all prefix forms)."""
+    return bool(PRIVATE_SUFFIX_RE.search(text))
 
 
 def _blob_has_match(data: bytes, predicate) -> bool:
