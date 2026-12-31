@@ -1151,36 +1151,94 @@ print(json.dumps({
                 self.assertEqual(record["head_sha"], git(self.repo, "rev-parse", record["branch"]))
                 self.assert_clean()
 
-        # Concurrent branch advance between _commit_state and rollback CAS preserves the newer branch tip.
+        # Concurrent branch advance during a retry turn (before preserve_work runs) preserves BOTH the
+        # concurrent commit on refs/heads/<branch> AND the retry checkout in recovery/, without opening a PR.
+        origin = self.add_bare_origin()
         counter = self.root / "review-count-cas"
-        self.queue({})
+        self.queue({"title": "Concurrent retry branch update"})
         self.behave(turns=[
-            {"shell": "echo v1 > fix.txt", "reply": "v1"},
-            {"sleep": 1.1, "reply": "Changed nothing."},
+            {"shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1", "reply": "v1"},
+            {"shell": "echo v2 > fix.txt && git add fix.txt && git commit -qm v2", "reply": "v2"},
         ])
-        route = "resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(reject_body % str(counter))
-        real_commit_state = worker._commit_state
-        calls_seen = 0
+        self.gh_state(create_output="https://github.com/example/project/pull/999\n")
+        route = (
+            "resolve_on_complete = true\nauto_pr = true\nmax_review_retries = 2\n"
+            + self.reviewer(reject_body % str(counter))
+        )
+        real_preserve = worker.preserve_work
+        preserve_calls = 0
         concurrent_sha = ""
 
-        def advance_branch_on_second_state(repo_str: str, branch_name: str, item_id: str):
-            nonlocal calls_seen, concurrent_sha
-            res = real_commit_state(repo_str, branch_name, item_id)
-            calls_seen += 1
-            if calls_seen == 2:
-                # Simulate another writer advancing refs/heads/<branch> right before CAS rollback runs.
-                concurrent_sha = git(self.repo, "commit-tree", f"{res[0]}^{{tree}}", "-p", res[0], "-m", "concurrent work")
-                git(self.repo, "update-ref", f"refs/heads/{branch_name}", concurrent_sha)
-            return res
+        def advance_branch_before_retry_preserve(route_arg, checkout_arg, base_arg, branch_arg, item_id_arg, **kwargs):
+            nonlocal preserve_calls, concurrent_sha
+            preserve_calls += 1
+            if preserve_calls == 2:
+                prev = git(self.repo, "rev-parse", f"refs/heads/{branch_arg}")
+                concurrent_sha = git(self.repo, "commit-tree", f"{prev}^{{tree}}", "-p", prev, "-m", "concurrent work")
+                git(self.repo, "update-ref", f"refs/heads/{branch_arg}", concurrent_sha)
+            return real_preserve(route_arg, checkout_arg, base_arg, branch_arg, item_id_arg, **kwargs)
 
-        with mock.patch.object(worker, "_commit_state", side_effect=advance_branch_on_second_state):
-            record = self.run_once(route=route)
-        self.assertEqual((record["outcome"], record["item_state"]), ("needs_review", "blocked"))
-        self.assertIn("moved during retry 1 rollback", record["reason"])
+        with self.patch_origin_slug(origin), mock.patch.object(
+            worker, "preserve_work", side_effect=advance_branch_before_retry_preserve
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("save_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("moved concurrently", record["reason"])
         self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{record['branch']}"), concurrent_sha)
         self.assertEqual(record["head_sha"], concurrent_sha)
         self.assertNotIn("review", record)
+        self.assertNotIn("pr_url", record)
+        kept = Path(record["recovery_path"])
+        self.assertEqual(kept.parent, self.workspace / "checkouts" / "recovery")
+        self.assertTrue(kept.is_dir())
+        self.assertEqual((kept / "fix.txt").read_text().strip(), "v2")
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        worker.remove_checkout(self.workspace / "checkouts" / "recovery")
         self.assert_clean()
+
+        # Retry reverting all changes back to base retains the previously saved rejected revision
+        # (both for a committed change and for an uncommitted snapshot) and neither opens a PR nor resolves.
+        for name, first_shell, revert_shell in (
+            (
+                "committed rejected change reverted",
+                "echo v1 > fix.txt && git add fix.txt && git commit -qm v1",
+                "git reset --hard HEAD~1",
+            ),
+            (
+                "uncommitted snapshot reverted",
+                "echo v1 > fix.txt",
+                "rm -f fix.txt",
+            ),
+        ):
+            with self.subTest(name):
+                counter = self.root / f"review-count-revert-{name.replace(' ', '_')}"
+                self.queue({"title": f"Revert check {name}"})
+                self.behave(turns=[
+                    {"shell": first_shell, "reply": "v1"},
+                    {"shell": revert_shell, "reply": "Reverted everything."},
+                ])
+                self.gh_state(create_output="https://github.com/example/project/pull/998\n")
+                route = (
+                    "resolve_on_complete = true\nauto_pr = true\nmax_review_retries = 2\n"
+                    + self.reviewer(reject_body % str(counter))
+                )
+                with self.patch_origin_slug(origin):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("needs_review", True, "blocked"))
+                self.assertEqual(record["review_retries"], 1)
+                self.assertIn("reverted all changes; retained previous revision", record["reason"])
+                self.assertTrue(record["branch"])
+                self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+                self.assertEqual(git(self.repo, "show", f"{record['branch']}:fix.txt"), "v1")
+                self.assertFalse(record["review"]["passed"])
+                self.assertNotIn("pr_url", record)
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+                self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
 
     def test_review_retry_skips_non_retryable_review_failures_and_respects_blocker(self) -> None:
         # Crash, missing family, or operational/unknown verdicts must not trigger coding retries.

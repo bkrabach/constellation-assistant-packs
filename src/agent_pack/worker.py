@@ -786,13 +786,26 @@ def prepare_checkout(cfg: WorkerConfig, route: Route, checkout: Path) -> str:
     return base
 
 
-def preserve_work(route: Route, checkout: Path, base: str, branch: str, item_id: str) -> tuple[str | None, list[str]]:
+def preserve_work(
+    route: Route,
+    checkout: Path,
+    base: str,
+    branch: str,
+    item_id: str,
+    *,
+    expected_old: str | None = None,
+) -> tuple[str | None, list[str]]:
     """Save the checkout's commits and uncommitted files to ``branch`` in the source repository.
 
     The agent controls the checkout's ``.git``, so no Git command here runs with
-    its configuration or hooks: commits are fetched, and files are staged with
-    the source repository's Git directory and a temporary index. Raises unless
-    everything was saved, so the caller keeps the checkout.
+    its configuration or hooks: commits are fetched into a temporary staging ref,
+    uncommitted files are snapshotted with the source repository's Git directory
+    and a temporary index, and ``refs/heads/{branch}`` is updated atomically with
+    compare-and-swap only after all validations pass. When ``expected_old`` is
+    given (a retry save), a concurrent branch update fails closed without
+    overwriting ``refs/heads/{branch}``, an identical snapshot leaves the prior
+    commit untouched, and a retry that reverts all changes leaves the previously
+    saved revision intact and returns ``(None, [])``.
     """
     if checkout.is_symlink() or not checkout.is_dir():
         raise WorkerError("checkout was replaced; its work cannot be saved")
@@ -803,41 +816,72 @@ def preserve_work(route: Route, checkout: Path, base: str, branch: str, item_id:
     tips = {name: sha for sha, name in (line.split("\t") for line in _git("ls-remote", str(checkout)).splitlines())}
     if "HEAD" not in tips:
         raise WorkerError("checkout has no HEAD commit")
-    _git(
-        "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-        str(checkout), f"+HEAD:{ref}",
-    )
-    parent = _git("-C", repo, "rev-parse", "--verify", ref)
-    if parent != tips["HEAD"]:
-        raise WorkerError("saved branch does not match the checkout HEAD")
-    source = _git("-C", repo, "rev-parse", "--absolute-git-dir")
-    with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
-        for role in ("AUTHOR", "COMMITTER"):
-            env.setdefault(f"GIT_{role}_NAME", "Autonomous Worker")
-            env.setdefault(f"GIT_{role}_EMAIL", "worker@localhost")
-        snapshot = ("--git-dir", source, "--work-tree", str(checkout))
-        _git(*snapshot, "read-tree", parent, env=env)
-        _git(*snapshot, "add", "--all", env=env)
-        tree = _git(*snapshot, "write-tree", env=env)
-        if tree != _git("-C", repo, "rev-parse", f"{parent}^{{tree}}"):
-            message = f"worker snapshot of uncommitted changes for {item_id}"
-            commit = _git(*snapshot, "commit-tree", tree, "-p", parent, "-m", message, env=env)
-            _git("-C", repo, "update-ref", ref, commit)
-    head = _git("-C", repo, "rev-parse", "--verify", ref)
-    files = _git("-C", repo, "diff", "--name-only", base, head).splitlines()
-    # Commits outside HEAD (other branches, stashes) and nested repositories are not in ``ref``.
-    for name, sha in tips.items():
-        if name.startswith("refs/heads/") or name == "refs/stash":
-            if subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode:
-                raise WorkerError(f"checkout has unsaved commits on {name}")
-    raw = _git("-C", repo, "diff", "--raw", "-z", "--no-renames", base, head).split("\0")
-    for meta, name in zip(raw[::2], raw[1::2]):
-        if meta.split()[1] == "160000" and (checkout / name / ".git").exists():
-            raise WorkerError(f"checkout has a nested repository at {name}")
-    if not files:
-        _git("-C", repo, "update-ref", "-d", ref)
-    return (branch if files else None), files
+    staging = f"refs/worker-staging/{uuid.uuid4().hex}"
+    try:
+        _git(
+            "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+            str(checkout), f"+HEAD:{staging}",
+        )
+        parent = _git("-C", repo, "rev-parse", "--verify", staging)
+        if parent != tips["HEAD"]:
+            raise WorkerError("saved branch does not match the checkout HEAD")
+        source = _git("-C", repo, "rev-parse", "--absolute-git-dir")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+            for role in ("AUTHOR", "COMMITTER"):
+                env.setdefault(f"GIT_{role}_NAME", "Autonomous Worker")
+                env.setdefault(f"GIT_{role}_EMAIL", "worker@localhost")
+            snapshot = ("--git-dir", source, "--work-tree", str(checkout))
+            _git(*snapshot, "read-tree", parent, env=env)
+            _git(*snapshot, "add", "--all", env=env)
+            tree = _git(*snapshot, "write-tree", env=env)
+            if tree != _git("-C", repo, "rev-parse", f"{parent}^{{tree}}"):
+                message = f"worker snapshot of uncommitted changes for {item_id}"
+                commit = _git(*snapshot, "commit-tree", tree, "-p", parent, "-m", message, env=env)
+                _git("-C", repo, "update-ref", staging, commit)
+        head = _git("-C", repo, "rev-parse", "--verify", staging)
+        files = _git("-C", repo, "diff", "--name-only", base, head).splitlines()
+        # Commits outside HEAD (other branches, stashes) and nested repositories are not in ``ref``.
+        for name, sha in tips.items():
+            if name.startswith("refs/heads/") or name == "refs/stash":
+                if subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode:
+                    raise WorkerError(f"checkout has unsaved commits on {name}")
+        raw = _git("-C", repo, "diff", "--raw", "-z", "--no-renames", base, head).split("\0")
+        for meta, name in zip(raw[::2], raw[1::2]):
+            if meta.split()[1] == "160000" and (checkout / name / ".git").exists():
+                raise WorkerError(f"checkout has a nested repository at {name}")
+
+        def cas_ref(new_sha: str, old_value: str) -> None:
+            proc = subprocess.run(
+                _git_prefix("-C", repo, "update-ref", ref, new_sha, old_value),
+                capture_output=True, text=True, errors="replace", timeout=60,
+            )
+            if proc.returncode != 0:
+                detail = redact(proc.stderr).strip()[:300]
+                if expected_old is not None:
+                    raise WorkerError(
+                        f"saved branch {branch} moved concurrently (expected {expected_old[:12]}): {detail}"
+                    )
+                raise WorkerError(f"could not create saved branch {branch}: {detail}")
+
+        if not files:
+            if expected_old is not None:
+                cas_ref(expected_old, expected_old)
+            return None, []
+
+        if expected_old is not None:
+            old_state = _commit_state(repo, expected_old, item_id)
+            new_state = _commit_state(repo, head, item_id)
+            same_snapshot = (
+                new_state[2] and old_state[2] and new_state[1] == old_state[1] and new_state[3] == old_state[3]
+            )
+            target_head = expected_old if (head == expected_old or same_snapshot) else head
+            cas_ref(target_head, expected_old)
+        else:
+            cas_ref(head, "")
+        return branch, files
+    finally:
+        subprocess.run(_git_prefix("-C", repo, "update-ref", "-d", staging), capture_output=True, timeout=60)
 
 
 def retain_checkout(cfg: WorkerConfig, checkout: Path) -> Path:
@@ -1723,9 +1767,10 @@ def _settle(cfg: WorkerConfig, item_id: str, outcome: str, reason: str) -> tuple
         return False, "unknown"
 
 
-def _commit_state(repo: str, branch: str, item_id: str) -> tuple[str, str, bool, str]:
-    """Return ``(head, tree, is_snapshot, parent)`` for ``refs/heads/{branch}`` in ``repo``."""
-    head = _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}")
+def _commit_state(repo: str, rev: str, item_id: str) -> tuple[str, str, bool, str]:
+    """Return ``(head, tree, is_snapshot, parent)`` for ``rev`` (branch name, ref, or SHA) in ``repo``."""
+    target = rev if (SHA_RE.fullmatch(rev) or rev.startswith("refs/")) else f"refs/heads/{rev}"
+    head = _git("-C", repo, "rev-parse", "--verify", f"{target}^{{commit}}")
     tree = _git("-C", repo, "rev-parse", "--verify", f"{head}^{{tree}}")
     subject = _git("-C", repo, "log", "-1", "--format=%s", head)
     is_snapshot = subject == f"worker snapshot of uncommitted changes for {item_id}"
@@ -1800,17 +1845,22 @@ def _work_item(
         total_denied += result["denied"]
         return result
 
+    saved_head: str | None = None
+
     def save_checkout() -> tuple[str | None, list[str]]:
-        nonlocal keep, saved_for_turn
+        nonlocal keep, saved_for_turn, saved_head
+        expected_old = saved_head
         try:
-            saved_branch, files = preserve_work(route, checkout, base, branch, item_id)
-            record.update(branch=saved_branch, changed_files=files[:50])
+            saved_branch, files = preserve_work(route, checkout, base, branch, item_id, expected_old=expected_old)
             if saved_branch:
-                saved_head = _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{saved_branch}")
-                if record.get("head_sha") and record["head_sha"] != saved_head:
+                new_head = _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{saved_branch}")
+                record.update(branch=saved_branch, changed_files=files[:50])
+                if record.get("head_sha") and record["head_sha"] != new_head:
                     record.pop("review", None)
-                record["head_sha"] = saved_head
-            else:
+                record["head_sha"] = new_head
+                saved_head = new_head
+            elif expected_old is None:
+                record.update(branch=None, changed_files=[])
                 record.pop("head_sha", None)
                 record.pop("review", None)
             saved_for_turn = True
@@ -1820,6 +1870,11 @@ def _work_item(
             saved_for_turn = True
             kept = retain_checkout(cfg, checkout)
             record["recovery_path"] = str(kept)
+            if expected_old is not None:
+                current = _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{branch}", check=False)
+                if current and current != expected_old:
+                    record["head_sha"] = current
+                    record.pop("review", None)
             log.error("could not save the work of %s; kept %s: %s", item_id, kept, exc)
             raise SaveFailed(f"NEEDS_HUMAN: checkout kept at {kept}; work was not saved ({exc})") from exc
 
@@ -1864,38 +1919,20 @@ def _work_item(
                     cfg, route, item, saved, head, gate, retries_used, route.max_review_retries
                 )
                 turn = run_turn(retry_prompt)
-                saved, _ = save_checkout()
+                retry_saved, _ = save_checkout()
                 reply = turn["reply"]
-                early = turn_stop_outcome(turn, saved)
+                early = turn_stop_outcome(turn, retry_saved or saved)
                 if early is not None:
                     break
-                if not saved:
-                    record.pop("head_sha", None)
-                    early = ("needs_review", f"NEEDS_REVIEW: no changes to review \u2014 {reply[:600]}")
+                if not retry_saved:
+                    early = (
+                        "needs_review",
+                        f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} reverted all changes; retained previous revision): {gate['detail']}",
+                    )
                     break
+                saved = retry_saved
                 new_state = _commit_state(repo, saved, item_id)
-                same_snapshot = (
-                    new_state[2] and state[2] and new_state[1] == state[1] and new_state[3] == state[3]
-                )
-                if new_state[0] == state[0] or same_snapshot:
-                    if same_snapshot and new_state[0] != state[0]:
-                        cas = subprocess.run(
-                            _git_prefix("-C", repo, "update-ref", f"refs/heads/{saved}", state[0], new_state[0]),
-                            capture_output=True, text=True, errors="replace", timeout=60,
-                        )
-                        if cas.returncode == 0:
-                            record["head_sha"] = state[0]
-                            record["review"] = gate
-                        else:
-                            current_head = _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{saved}", check=False)
-                            if current_head:
-                                record["head_sha"] = current_head
-                            record.pop("review", None)
-                            early = (
-                                "needs_review",
-                                f"REVIEW_FAILED: {saved} moved during retry {retries_used} rollback; preserving current branch",
-                            )
-                            break
+                if new_state[0] == state[0]:
                     early = (
                         "needs_review",
                         f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} produced no new commit): {gate['detail']}",
