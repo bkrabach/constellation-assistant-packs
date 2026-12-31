@@ -1686,16 +1686,36 @@ def open_pull_request(
         custody=custody,
     )
 
-    push_argv = _git_prefix(
-        "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
-        "-C", repo, "push", "--no-follow-tags", "--recurse-submodules=no",
-        push_url, f"{head}:refs/heads/{branch}",
-    )
-    rc, stdout, stderr = _run_interruptible(
-        push_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git push",
+    remote_ref = f"refs/heads/{branch}"
+    ls_argv = _git_prefix("-C", repo, "ls-remote", push_url, remote_ref)
+    rc, ls_stdout, ls_stderr = _run_interruptible(
+        ls_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
     )
     if rc != 0:
-        raise WorkerError(f"git push failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+        raise WorkerError(f"git ls-remote {branch} failed (exit {rc}): {redact((ls_stderr or ls_stdout).strip())[:400]}")
+    remote_branch_sha = ""
+    for line in ls_stdout.splitlines():
+        if line.endswith(f"\t{remote_ref}"):
+            candidate = line.split("\t", 1)[0].strip()
+            if SHA_RE.fullmatch(candidate):
+                remote_branch_sha = candidate
+                break
+    if remote_branch_sha and remote_branch_sha != head:
+        raise WorkerError(
+            f"remote branch {branch} already exists at {remote_branch_sha[:12]}; refusing to overwrite"
+        )
+    if not remote_branch_sha:
+        push_argv = _git_prefix(
+            "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
+            "-C", repo, "push", "--no-follow-tags", "--recurse-submodules=no",
+            f"--force-with-lease={remote_ref}:",
+            push_url, f"{head}:{remote_ref}",
+        )
+        rc, stdout, stderr = _run_interruptible(
+            push_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git push",
+        )
+        if rc != 0:
+            raise WorkerError(f"git push failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
 
     verify_argv = _git_prefix("-C", repo, "ls-remote", push_url, f"refs/heads/{branch}")
     rc, stdout, stderr = _run_interruptible(

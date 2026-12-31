@@ -2076,7 +2076,7 @@ print(json.dumps({
         self.assert_clean()
 
         # 5. Generated branch matching the remote default branch is rejected before git push (PR-only contract).
-        fixed_uuid = worker.uuid.UUID(int=0x5678)
+        fixed_uuid = worker.uuid.UUID(int=0x5678 << 96)
         colliding_branch = f"worker/demo-1-{fixed_uuid.hex[:8]}"
         git(origin, "update-ref", f"refs/heads/{colliding_branch}", self.head)
         git(origin, "symbolic-ref", "HEAD", f"refs/heads/{colliding_branch}")
@@ -2092,6 +2092,51 @@ print(json.dumps({
         self.assertNotIn("pr_url", record)
         self.assertEqual(git(origin, "rev-parse", f"refs/heads/{colliding_branch}"), self.head)
         self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
+
+        # 6. Colliding non-default remote branch already at base SHA is rejected without fast-forwarding it.
+        non_default_uuid = worker.uuid.UUID(int=0x6789 << 96)
+        existing_branch = f"worker/demo-1-{non_default_uuid.hex[:8]}"
+        git(origin, "update-ref", f"refs/heads/{existing_branch}", self.head)
+        self.queue({"title": "Colliding non-default remote branch"})
+        self.behave(shell="echo ok6 > ok6.txt && git add ok6.txt && git commit -qm ok6", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/778\n")
+        with self.patch_origin_slug(origin), mock.patch.object(worker.uuid, "uuid4", return_value=non_default_uuid):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("already exists", record["pr_error"])
+        self.assertNotIn("pr_url", record)
+        self.assertEqual(git(origin, "rev-parse", f"refs/heads/{existing_branch}"), self.head)
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
+
+        # 7. Concurrent remote branch creation between ls-remote check and git push is rejected atomically by lease.
+        race_uuid = worker.uuid.UUID(int=0x789A << 96)
+        race_branch = f"worker/demo-1-{race_uuid.hex[:8]}"
+        self.queue({"title": "Concurrent remote branch creation"})
+        self.behave(shell="echo ok7 > ok7.txt && git add ok7.txt && git commit -qm ok7", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/779\n")
+
+        def create_remote_branch_before_push(argv, **kwargs):
+            if argv[0] == "git" and "push" in argv:
+                git(origin, "update-ref", f"refs/heads/{race_branch}", self.head)
+            return real_run(argv, **kwargs)
+
+        with (
+            self.patch_origin_slug(origin),
+            mock.patch.object(worker.uuid, "uuid4", return_value=race_uuid),
+            mock.patch.object(worker, "_run_interruptible", side_effect=create_remote_branch_before_push),
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("git push failed", record["pr_error"])
+        self.assertNotIn("pr_url", record)
+        self.assertEqual(git(origin, "rev-parse", f"refs/heads/{race_branch}"), self.head)
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
