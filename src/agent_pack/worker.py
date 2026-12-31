@@ -757,7 +757,10 @@ def _git_prefix(*extra: str) -> list[str]:
 
 def _git(*args: str, env: dict | None = None, check: bool = True) -> str:
     command = _git_prefix(*args)
-    proc = subprocess.run(command, capture_output=True, text=True, errors="replace", env=env, timeout=600)
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, errors="replace", env=env, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WorkerError(f"git did not finish: {exc}") from exc
     if proc.returncode != 0:
         if not check:
             return ""
@@ -1752,6 +1755,16 @@ def open_pull_request(
     if existing:
         return existing
 
+    # Revalidate canonical repository identity and visibility immediately before publishing PR metadata.
+    create_id, create_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
+    if create_private != is_private:
+        raise WorkerError("origin repository visibility changed before PR creation")
+    if create_id != repo_id:
+        raise WorkerError("origin repository identity changed before PR creation")
+    if not (create_private and gh_repo.rsplit("/", 1)[-1].casefold().endswith("-personal")):
+        if any(_has_private_repo_ref(val) for val in (pr_title, pr_body)):
+            raise WorkerError(f"refusing to publish private (-personal) reference in PR metadata to {gh_repo}")
+
     argv = [
         "pr", "create",
         f"--repo={gh_repo}",
@@ -1875,9 +1888,10 @@ def _maybe_open_pr(
             expected_target=expected_target,
             custody=custody,
         )
-    except WorkerError as exc:
-        record["pr_error"] = str(exc)
-        return None, ("pr_failed", f"AUTO_PR_FAILED: {saved} at {head}: {exc}")
+    except (WorkerError, OSError, subprocess.SubprocessError) as exc:
+        detail = redact(str(exc))
+        record["pr_error"] = detail
+        return None, ("pr_failed", f"AUTO_PR_FAILED: {saved} at {head}: {detail}")
     record["pr_url"] = pr_url
     return pr_url, None
 
