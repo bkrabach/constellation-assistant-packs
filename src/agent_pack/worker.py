@@ -903,18 +903,19 @@ def preserve_work(
         if not has_changes:
             if expected_old is not None:
                 cas_ref(expected_old, expected_old)
-                if head != base and head != expected_old:
-                    recovery_branch = f"{branch}-retry-{uuid.uuid4().hex[:6]}"
-                    proc = subprocess.run(
-                        _git_prefix("-C", repo, "update-ref", f"refs/heads/{recovery_branch}", head, ""),
-                        capture_output=True, text=True, errors="replace", timeout=60,
+            if head != base and head != expected_old:
+                suffix = "retry" if expected_old is not None else "recovery"
+                recovery_branch = f"{branch}-{suffix}-{uuid.uuid4().hex[:6]}"
+                proc = subprocess.run(
+                    _git_prefix("-C", repo, "update-ref", f"refs/heads/{recovery_branch}", head, ""),
+                    capture_output=True, text=True, errors="replace", timeout=60,
+                )
+                if proc.returncode != 0:
+                    raise WorkerError(
+                        f"could not preserve commits on {recovery_branch}: {redact(proc.stderr).strip()[:300]}"
                     )
-                    if proc.returncode != 0:
-                        raise WorkerError(
-                            f"could not preserve retry commits on {recovery_branch}: {redact(proc.stderr).strip()[:300]}"
-                        )
-                    if recovery is not None:
-                        recovery.update(branch=recovery_branch, head_sha=head)
+                if recovery is not None:
+                    recovery.update(branch=recovery_branch, head_sha=head)
             return None, [], None
 
         if expected_old is not None:
@@ -1677,6 +1678,11 @@ def open_pull_request(
         raise WorkerError(
             f"reviewed base {base[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})"
         )
+    merge_bases = _git("-C", repo, "merge-base", "--all", head, remote_base_sha).splitlines()
+    if merge_bases != [base]:
+        raise WorkerError(
+            f"PR merge-base with remote {base_branch} does not match reviewed base {base[:12]}; refusing to publish unreviewed diff"
+        )
     raw_approvals = [str(entry) for entry in gate.get("approvals", ())]
     if any("\0" in val for val in (item["id"], str(item.get("title") or ""), branch, base_branch, gh_repo, push_url, *raw_approvals)):
         raise WorkerError("refusing to open PR with embedded NUL character in PR metadata")
@@ -1972,6 +1978,9 @@ def _work_item(
                 record.update(branch=None, changed_files=[])
                 record.pop("head_sha", None)
                 record.pop("review", None)
+                if retry_recovery:
+                    record["recovery_branch"] = retry_recovery["branch"]
+                    record["recovery_sha"] = retry_recovery["head_sha"]
             elif retry_recovery:
                 record["retry_recovery_branch"] = retry_recovery["branch"]
                 record["retry_recovery_sha"] = retry_recovery["head_sha"]
@@ -2005,6 +2014,8 @@ def _work_item(
         reply_text = turn["reply"]
         record.update(stop_reason=turn["stop_reason"], permissions_denied=total_denied, summary=reply_text[:600])
         note_text = f"\nWork saved to local branch {saved_branch}." if saved_branch else ""
+        if not saved_branch and record.get("recovery_branch"):
+            note_text = f"\nCommits preserved on local branch {record['recovery_branch']}."
         if turn["blocker"]:
             return "blocked", turn["blocker"][:800] + note_text
         if route.backend == "amplifier" and turn["stop_reason"] == "cancelled":
@@ -2089,13 +2100,15 @@ def _work_item(
         return early
 
     note = f"\nWork saved to local branch {saved}." if saved else ""
+    if not saved and record.get("recovery_branch"):
+        note = f"\nCommits preserved on local branch {record['recovery_branch']}."
     if not route.review_cmd:
         # Only read_only routes can get here with resolve_on_complete; commits still need review.
-        if route.resolve_on_complete and not saved:
+        if route.resolve_on_complete and not saved and not record.get("recovery_branch"):
             return "resolved", reply[:800]
-        return "needs_review", f"NEEDS_REVIEW: {saved or 'no changes'} \u2014 {reply[:600]}"
+        return "needs_review", f"NEEDS_REVIEW: {saved or record.get('recovery_branch') or 'no changes'} \u2014 {reply[:600]}"
     if not saved:
-        return "needs_review", f"NEEDS_REVIEW: no changes to review \u2014 {reply[:600]}"
+        return "needs_review", f"NEEDS_REVIEW: no changes to review{note} \u2014 {reply[:600]}"
     assert gate is not None
     if not gate["passed"]:
         return "needs_review", f"REVIEW_FAILED: {saved} at {head}: {gate['detail']}"

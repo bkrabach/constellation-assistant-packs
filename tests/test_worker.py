@@ -1457,6 +1457,61 @@ print(json.dumps({
                 self.assertNotIn("resolve", self.tracker_state()[1])
                 self.assert_clean()
 
+        # Initial-turn committed reverts and multi-commit sequences ending at the base tree (including blocked turns)
+        # preserve durable recovery branches after checkout cleanup without opening a PR or resolving.
+        for name, init_turn, expected_outcome, check_parent_file in (
+            (
+                "initial turn committed revert",
+                {
+                    "shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1 && git revert --no-edit HEAD",
+                    "reply": "Tried and reverted cleanly.",
+                },
+                "needs_review",
+                "fix.txt",
+            ),
+            (
+                "initial turn multi-commit ending at base tree",
+                {
+                    "shell": (
+                        "echo interim > extra.txt && git add extra.txt && git commit -qm 'interim work' "
+                        "&& git rm -q extra.txt && git commit -qm 'back to base tree'"
+                    ),
+                    "reply": "Backed out multi-commit attempt.",
+                },
+                "needs_review",
+                "extra.txt",
+            ),
+            (
+                "initial turn blocked after committed revert",
+                {
+                    "shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1 && git revert --no-edit HEAD",
+                    "reply": "NEEDS_HUMAN: reverted after discovering missing context",
+                },
+                "blocked",
+                "fix.txt",
+            ),
+        ):
+            with self.subTest(name):
+                self.queue({"title": f"Initial recovery check {name}"})
+                self.behave(turns=[init_turn])
+                self.gh_state(create_output="https://github.com/example/project/pull/995\n")
+                route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+                with self.patch_origin_slug(origin):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), (expected_outcome, True, "blocked"))
+                self.assertIsNone(record["branch"])
+                rec_branch = record["recovery_branch"]
+                self.assertIn("-recovery-", rec_branch)
+                self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{rec_branch}"), record["recovery_sha"])
+                self.assertNotEqual(record["recovery_sha"], self.head)
+                self.assertTrue(git(self.repo, "show", f"{rec_branch}^:{check_parent_file}"))
+                self.assertIn(rec_branch, record["reason"])
+                self.assertNotIn("pr_url", record)
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+                self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
     def test_review_retry_skips_non_retryable_review_failures_and_respects_blocker(self) -> None:
         # Crash, missing family, or operational/unknown verdicts must not trigger coding retries.
         for name, body in (
@@ -2379,6 +2434,35 @@ print(json.dumps({
         self.assertNotIn("pr_url", record)
         self.assertEqual(git(origin, "rev-parse", f"refs/heads/{race_branch}"), self.head)
         self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
+
+        # 8. Worker incorporates an upstream advance R and reverses an upstream change back to base:
+        #    merge-base(head, R) == R != reviewed base, so auto-PR refuses to publish an unreviewed diff.
+        (other / "upstream_keep.txt").write_text("important upstream change\n")
+        git(other, "add", "upstream_keep.txt")
+        git(other, "commit", "--quiet", "-m", "upstream advance R")
+        git(other, "push", "--quiet", "origin", "main")
+        remote_r = git(origin, "rev-parse", "refs/heads/main")
+        self.queue({"title": "Merge-base diverges from reviewed base"})
+        self.behave(
+            shell=(
+                f"git fetch --quiet {str(origin)!r} main && git merge --quiet --no-edit FETCH_HEAD "
+                "&& git rm -q upstream_keep.txt && echo clean > other.txt && git add other.txt "
+                "&& git commit -qm 'reverse upstream file and add other'"
+            ),
+            reply="Done.",
+        )
+        self.gh_state(create_output="https://github.com/example/project/pull/780\n")
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("PR merge-base", record["pr_error"])
+        self.assertNotIn("pr_url", record)
+        self.assertEqual(git(origin, "rev-parse", "refs/heads/main"), remote_r)
+        self.assertNotIn(record["branch"], git(origin, "branch", "--format=%(refname:short)").splitlines())
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
