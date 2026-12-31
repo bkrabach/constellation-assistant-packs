@@ -1272,6 +1272,10 @@ print(json.dumps({
         cases = (
             ("branch name", {"title": "Clean"}, "echo ok > ok.txt && git add ok.txt && git commit -qm ok",
              'branch_prefix = "my-team-personal/"\n', APPROVE_ALL),
+            ("branch prefix trailing hyphen", {"title": "Clean"}, "echo ok > ok.txt && git add ok.txt && git commit -qm ok",
+             'branch_prefix = "my-team-personal-"\n', APPROVE_ALL),
+            ("item id ending in -personal", {"id": "ops-personal", "title": "Clean"},
+             "echo ok > ok.txt && git add ok.txt && git commit -qm ok", "", APPROVE_ALL),
             ("PR title", {"title": "Sync with acme/ops-personal"}, "echo ok > ok.txt && git add ok.txt && git commit -qm ok",
              "", APPROVE_ALL),
             ("PR body approval", {"title": "Clean"}, "echo ok > ok.txt && git add ok.txt && git commit -qm ok",
@@ -1280,6 +1284,17 @@ print(json.dumps({
              "", APPROVE_ALL),
             ("diff content", {"title": "Clean"}, "echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok",
              "", APPROVE_ALL),
+            ("filename embedded private name", {"title": "Clean"},
+             "echo clean > ops-personal-migration.txt && git add ops-personal-migration.txt && git commit -qm ok",
+             "", APPROVE_ALL),
+            ("binary blob private name", {"title": "Clean"}, (
+                f"{sys.executable} -c \"open('blob.bin', 'wb').write(b'\\x00\\x01\\xfforg/ops-personal\\x00')\" "
+                "&& git add blob.bin && git commit -qm bin"
+            ), "", APPROVE_ALL),
+            ("gitattributes -diff suppressed file", {"title": "Clean"}, (
+                "printf '*.dat -diff\\n' > .gitattributes && echo 'org/ops-personal' > secret.dat "
+                "&& git add .gitattributes secret.dat && git commit -qm attrs"
+            ), "", APPROVE_ALL),
             ("intermediate commit removed later", {"title": "Clean"}, (
                 "echo 'org/ops-personal' > leak.txt && git add leak.txt && git commit -qm step1 "
                 "&& rm leak.txt && echo clean > clean.txt && git add -A && git commit -qm step2"
@@ -1363,6 +1378,37 @@ print(json.dumps({
         self.assertEqual(self.gh_calls(), [])
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         git(self.repo, "switch", "-q", "main")
+
+        # 3. Remote origin/main advances in another clone (not fetched locally) -> auto-PR fetches & succeeds.
+        other = self.root / "other-clone"
+        subprocess.run(["git", "clone", "--quiet", str(origin), str(other)], check=True)
+        (other / "upstream.txt").write_text("upstream advance\n")
+        git(other, "add", "upstream.txt")
+        git(other, "commit", "--quiet", "-m", "upstream commit")
+        git(other, "push", "--quiet", "origin", "main")
+        self.queue({"title": "Remote main ahead"})
+        self.behave(shell="echo ok3 > ok3.txt && git add ok3.txt && git commit -qm ok3", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/66\n")
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("resolved", "resolved"))
+        self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/66")
+        self.assertEqual(git(origin, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+        self.assert_clean()
+
+    def test_auto_pr_does_not_push_annotated_tags_even_when_follow_tags_enabled(self) -> None:
+        origin = self.add_bare_origin()
+        git(self.repo, "config", "push.followTags", "true")
+        git(self.repo, "tag", "-a", "v-unreviewed-local", "-m", "should never be pushed")
+        self.queue({"title": "Follow tags disabled on push"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/67\n")
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("resolved", "resolved"))
+        remote_refs = git(origin, "for-each-ref", "--format=%(refname)").splitlines()
+        self.assertEqual(sorted(remote_refs), sorted(["refs/heads/main", f"refs/heads/{record['branch']}"]))
         self.assert_clean()
 
     def test_auto_pr_pushes_immutable_reviewed_sha_even_if_local_branch_moves(self) -> None:

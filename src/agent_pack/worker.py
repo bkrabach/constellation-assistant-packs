@@ -67,6 +67,7 @@ MAX_REPLY_CHARS = 20_000
 MAX_REVIEW_BYTES = 1_000_000
 MAX_REVIEW_RETRIES = 10
 MAX_REVIEW_FEEDBACK_CHARS = 8_000
+MAX_PUBLIC_BLOB_BYTES = 20_000_000
 TRACKER_TIMEOUT_S = 120
 PR_TIMEOUT_S = 120
 PROJECT_RE = re.compile(r"[a-z][a-z0-9_]{1,30}")
@@ -75,7 +76,7 @@ BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*[/_
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REPO_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 PRIVATE_REPO_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)?[A-Za-z0-9][A-Za-z0-9_.-]*[-_]personal(?:\.git)?(?![A-Za-z0-9_-])",
+    r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)?[A-Za-z0-9][A-Za-z0-9_.-]*[-_]personal(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 PR_JSON_FIELDS = "url,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"
@@ -1111,13 +1112,26 @@ def _is_ancestor(repo: str, ancestor: str, descendant: str) -> bool:
         "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
         "-C", repo, "merge-base", "--is-ancestor", ancestor, descendant,
     ]
-    return subprocess.run(command, capture_output=True, text=True, timeout=60).returncode == 0
+    proc = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=60)
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    raise WorkerError(f"git merge-base failed (exit {proc.returncode}): {redact(proc.stderr).strip()[:300]}")
+
+
+def _commit_exists(repo: str, sha: str) -> bool:
+    command = [
+        "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+        "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}",
+    ]
+    return subprocess.run(command, capture_output=True, timeout=60).returncode == 0
 
 
 def _resolve_remote_base(
     repo: str, push_url: str, push_env: dict[str, str], custody: subprocess.Popen | None,
 ) -> tuple[str, str]:
-    """Return ``(base_branch, remote_base_sha)`` for the remote's default branch."""
+    """Return ``(base_branch, remote_base_sha)`` for the remote's default branch, fetching if needed."""
     argv = [
         "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
         "-C", repo, "ls-remote", "--symref", push_url, "HEAD",
@@ -1137,11 +1151,67 @@ def _resolve_remote_base(
                 remote_sha = candidate
     if not base_branch or not remote_sha:
         raise WorkerError("cannot determine remote default base branch and tip SHA")
+    if not _commit_exists(repo, remote_sha):
+        fetch_argv = [
+            "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+            "-C", repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+            push_url, f"refs/heads/{base_branch}",
+        ]
+        rc, stdout, stderr = _run_interruptible(
+            fetch_argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git fetch",
+        )
+        if rc != 0:
+            raise WorkerError(f"git fetch {base_branch} failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+        fetched = _git("-C", repo, "rev-parse", "--verify", "FETCH_HEAD")
+        if not SHA_RE.fullmatch(fetched):
+            raise WorkerError("fetched remote base did not resolve to a valid commit SHA")
+        remote_sha = fetched
     return base_branch, remote_sha
 
 
+def _scan_commit_blobs(repo: str, commits: list[str], gh_repo: str) -> None:
+    """Scan every path and raw blob introduced in ``commits``, independent of ``.gitattributes``."""
+    seen_blobs: set[str] = set()
+    git_prefix = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-C", repo]
+    for commit in commits:
+        raw = _git("-C", repo, "diff-tree", "--no-commit-id", "--root", "-r", "-m", "-z", "--no-renames", commit)
+        parts = [p for p in raw.split("\0") if p] if raw else []
+        if len(parts) % 2 != 0:
+            raise WorkerError("could not inspect commit tree entries for public boundary check")
+        for meta, rel_path in zip(parts[::2], parts[1::2]):
+            if PRIVATE_REPO_RE.search(rel_path):
+                raise WorkerError(
+                    f"refusing to publish private (-personal) reference in path to public repository {gh_repo}"
+                )
+            fields = meta.lstrip(":").split()
+            if len(fields) < 5:
+                raise WorkerError("could not inspect commit tree entries for public boundary check")
+            new_mode, new_sha = fields[1], fields[3]
+            if new_mode == "160000" or new_sha == "0" * 40 or new_sha in seen_blobs:
+                continue
+            seen_blobs.add(new_sha)
+            size_text = _git("-C", repo, "cat-file", "-s", new_sha)
+            if not size_text.isdigit() or int(size_text) > MAX_PUBLIC_BLOB_BYTES:
+                raise WorkerError("refusing to publish uninspectable large blob to public repository")
+            proc = subprocess.run([*git_prefix, "cat-file", "blob", new_sha], capture_output=True, timeout=60)
+            if proc.returncode != 0:
+                raise WorkerError(f"could not read blob {new_sha[:12]} for public boundary check")
+            if PRIVATE_REPO_RE.search(proc.stdout.decode("utf-8", errors="replace")):
+                raise WorkerError(
+                    f"refusing to publish private (-personal) reference in blob content to public repository {gh_repo}"
+                )
+
+
 def _check_public_boundary(
-    repo: str, gh_repo: str, base: str, head: str, branch: str, pr_title: str, pr_body: str,
+    repo: str,
+    gh_repo: str,
+    base: str,
+    head: str,
+    item_id: str,
+    branch_prefix: str,
+    branch: str,
+    pr_title: str,
+    pr_body: str,
 ) -> None:
     """Block ``-personal`` private-repo references from leaking to non-personal destinations."""
     repo_name = gh_repo.rsplit("/", 1)[-1].lower()
@@ -1150,18 +1220,19 @@ def _check_public_boundary(
     commits = [line.strip() for line in _git("-C", repo, "rev-list", f"{base}..{head}").splitlines() if line.strip()]
     if not commits:
         raise WorkerError("refusing to publish without verifiable commits in the reviewed range")
-    commit_history = _git(
-        "-C", repo, "log", "-m", "--patch", "--full-index", "--format=%H%n%an%n%ae%n%cn%n%ce%n%B", f"{base}..{head}",
-    )
+    commit_meta = _git("-C", repo, "log", "--format=%H%n%an%n%ae%n%cn%n%ce%n%B", f"{base}..{head}")
     surfaces = (
+        ("item id", item_id),
+        ("branch prefix", branch_prefix),
         ("branch name", branch),
         ("PR title", pr_title),
         ("PR body", pr_body),
-        ("commit history", commit_history),
+        ("commit metadata", commit_meta),
     )
     for label, content in surfaces:
         if PRIVATE_REPO_RE.search(content):
             raise WorkerError(f"refusing to publish private (-personal) reference in {label} to public repository {gh_repo}")
+    _scan_commit_blobs(repo, commits, gh_repo)
 
 
 def _gh(cfg: WorkerConfig, cwd: Path, custody: subprocess.Popen | None, *args: str) -> tuple[int, str, str]:
@@ -1281,11 +1352,14 @@ def open_pull_request(
     if approvals:
         body_lines.append(f"Independent review approvals: {', '.join(approvals)}")
     pr_body = "\n".join(body_lines)
-    _check_public_boundary(repo, gh_repo, base, head, branch, pr_title, pr_body)
+    _check_public_boundary(
+        repo, gh_repo, base, head, item["id"], route.branch_prefix, branch, pr_title, pr_body,
+    )
 
     push_argv = [
         "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
-        "-C", repo, "push", push_url, f"{head}:refs/heads/{branch}",
+        "-c", "push.followTags=false",
+        "-C", repo, "push", "--no-follow-tags", push_url, f"{head}:refs/heads/{branch}",
     ]
     rc, stdout, stderr = _run_interruptible(
         push_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git push",
