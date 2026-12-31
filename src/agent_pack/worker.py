@@ -1104,14 +1104,40 @@ def _resolve_push_target(cfg: WorkerConfig, route: Route) -> tuple[str, str]:
     return push_url, gh_repo
 
 
-def _intended_base_branch(repo: str) -> str:
-    ref = _git("-C", repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False)
-    if ref.startswith("origin/"):
-        return ref.removeprefix("origin/")
-    local = _git("-C", repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
-    if local:
-        return local
-    raise WorkerError("cannot determine target base branch for pull request")
+def _is_ancestor(repo: str, ancestor: str, descendant: str) -> bool:
+    if ancestor == descendant:
+        return True
+    command = [
+        "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+        "-C", repo, "merge-base", "--is-ancestor", ancestor, descendant,
+    ]
+    return subprocess.run(command, capture_output=True, text=True, timeout=60).returncode == 0
+
+
+def _resolve_remote_base(
+    repo: str, push_url: str, push_env: dict[str, str], custody: subprocess.Popen | None,
+) -> tuple[str, str]:
+    """Return ``(base_branch, remote_base_sha)`` for the remote's default branch."""
+    argv = [
+        "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+        "-C", repo, "ls-remote", "--symref", push_url, "HEAD",
+    ]
+    rc, stdout, stderr = _run_interruptible(
+        argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
+    )
+    if rc != 0:
+        raise WorkerError(f"git ls-remote HEAD failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+    base_branch = remote_sha = ""
+    for line in stdout.splitlines():
+        if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
+            base_branch = line.removeprefix("ref: refs/heads/").removesuffix("\tHEAD").strip()
+        elif line.endswith("\tHEAD"):
+            candidate = line.split("\t", 1)[0].strip()
+            if SHA_RE.fullmatch(candidate):
+                remote_sha = candidate
+    if not base_branch or not remote_sha:
+        raise WorkerError("cannot determine remote default base branch and tip SHA")
+    return base_branch, remote_sha
 
 
 def _check_public_boundary(
@@ -1119,16 +1145,19 @@ def _check_public_boundary(
 ) -> None:
     """Block ``-personal`` private-repo references from leaking to non-personal destinations."""
     repo_name = gh_repo.rsplit("/", 1)[-1].lower()
-    if repo_name.endswith("-personal") or repo_name.endswith("_personal"):
+    if repo_name.endswith("-personal"):
         return
-    commit_meta = _git("-C", repo, "log", "--format=%an%n%ae%n%cn%n%ce%n%B", f"{base}..{head}")
-    diff_text = _git("-C", repo, "diff", f"{base}..{head}")
+    commits = [line.strip() for line in _git("-C", repo, "rev-list", f"{base}..{head}").splitlines() if line.strip()]
+    if not commits:
+        raise WorkerError("refusing to publish without verifiable commits in the reviewed range")
+    commit_history = _git(
+        "-C", repo, "log", "-m", "--patch", "--full-index", "--format=%H%n%an%n%ae%n%cn%n%ce%n%B", f"{base}..{head}",
+    )
     surfaces = (
         ("branch name", branch),
         ("PR title", pr_title),
         ("PR body", pr_body),
-        ("commit metadata", commit_meta),
-        ("diff content", diff_text),
+        ("commit history", commit_history),
     )
     for label, content in surfaces:
         if PRIVATE_REPO_RE.search(content):
@@ -1230,9 +1259,17 @@ def open_pull_request(
         raise WorkerError("refusing to open a pull request without a passing review bound to a commit SHA")
     repo = str(route.repo_path)
     push_url, gh_repo = _resolve_push_target(cfg, route)
-    base_branch = _intended_base_branch(repo)
     if _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}") != head:
         raise WorkerError("branch moved before push")
+    if not _is_ancestor(repo, base, head):
+        raise WorkerError("reviewed head does not descend cleanly from the reviewed base commit")
+
+    push_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    base_branch, remote_base_sha = _resolve_remote_base(repo, push_url, push_env, custody)
+    if not _is_ancestor(repo, base, remote_base_sha):
+        raise WorkerError(
+            f"reviewed base {base[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})"
+        )
 
     pr_title = redact(item["title"]).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
     approvals = [redact(str(entry)).strip() for entry in gate.get("approvals", ()) if str(entry).strip()]
@@ -1246,7 +1283,6 @@ def open_pull_request(
     pr_body = "\n".join(body_lines)
     _check_public_boundary(repo, gh_repo, base, head, branch, pr_title, pr_body)
 
-    push_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     push_argv = [
         "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
         "-C", repo, "push", push_url, f"{head}:refs/heads/{branch}",

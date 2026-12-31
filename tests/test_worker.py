@@ -303,7 +303,7 @@ class WorkerTests(unittest.TestCase):
     def add_bare_origin(self) -> Path:
         origin = self.root / "origin.git"
         if not origin.exists():
-            subprocess.run(["git", "init", "--bare", "--quiet", str(origin)], check=True)
+            subprocess.run(["git", "init", "--bare", "--quiet", "--initial-branch=main", str(origin)], check=True)
             git(self.repo, "remote", "add", "origin", str(origin))
             git(self.repo, "push", "--quiet", "-u", "origin", "main")
         return origin
@@ -1280,6 +1280,10 @@ print(json.dumps({
              "", APPROVE_ALL),
             ("diff content", {"title": "Clean"}, "echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok",
              "", APPROVE_ALL),
+            ("intermediate commit removed later", {"title": "Clean"}, (
+                "echo 'org/ops-personal' > leak.txt && git add leak.txt && git commit -qm step1 "
+                "&& rm leak.txt && echo clean > clean.txt && git add -A && git commit -qm step2"
+            ), "", APPROVE_ALL),
         )
         for name, item, shell, extra_route, reviewer_body in cases:
             with self.subTest(name):
@@ -1296,6 +1300,21 @@ print(json.dumps({
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 self.assert_clean()
 
+        # A destination ending in _personal (not -personal) is NOT exempt from the public boundary.
+        self.queue({"title": "Clean"})
+        self.behave(shell="echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state()
+        with self.patch_origin_slug(origin, "example/ops_personal"):
+            record = self.run_once(
+                gh_bin=str(self.gh), route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL),
+            )
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("private (-personal) reference", record["pr_error"])
+        self.assertEqual(self.gh_calls(), [])
+        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+        self.assert_clean()
+
         # A destination ending in -personal is private and may publish cleanly.
         self.queue({"title": "Sync with acme/ops-personal"})
         self.behave(shell="echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
@@ -1306,6 +1325,44 @@ print(json.dumps({
             )
         self.assertEqual((record["outcome"], record["item_state"]), ("resolved", "resolved"))
         self.assertEqual(record["pr_url"], "https://github.com/example/ops-personal/pull/5")
+        self.assert_clean()
+
+    def test_auto_pr_refuses_unpushed_local_commits_and_non_default_local_branch(self) -> None:
+        origin = self.add_bare_origin()
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+
+        # 1. Local main has an unpushed commit ahead of origin/main -> refused before git push.
+        (self.repo / "local_only.txt").write_text("unreviewed local commit\n")
+        git(self.repo, "add", "local_only.txt")
+        git(self.repo, "commit", "--quiet", "-m", "unpushed local commit")
+        self.queue({"title": "Based on unpushed main"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state()
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("not reachable from remote main", record["pr_error"])
+        self.assertEqual(self.gh_calls(), [])
+        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+
+        # 2. Local repo checked out on a non-default branch with unmerged commits -> refused before git push.
+        git(self.repo, "reset", "--hard", "--quiet", self.head)
+        git(self.repo, "switch", "-qc", "side-work")
+        (self.repo / "side.txt").write_text("side branch commit\n")
+        git(self.repo, "add", "side.txt")
+        git(self.repo, "commit", "--quiet", "-m", "side branch work")
+        self.queue({"title": "Based on non-default branch"})
+        self.behave(shell="echo ok2 > ok2.txt && git add ok2.txt && git commit -qm ok2", reply="Done.")
+        self.gh_state()
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("not reachable from remote main", record["pr_error"])
+        self.assertEqual(self.gh_calls(), [])
+        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+        git(self.repo, "switch", "-q", "main")
         self.assert_clean()
 
     def test_auto_pr_pushes_immutable_reviewed_sha_even_if_local_branch_moves(self) -> None:
