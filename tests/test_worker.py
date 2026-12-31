@@ -1080,6 +1080,58 @@ else:
         self.assertIn("[redacted]", seen1_prompt)
         self.assert_clean()
 
+        # Uncommitted changes snapshotted on turn 1 are materialized in the retry checkout at the exact rejected SHA.
+        rejected_file = self.root / "rejected_snapshot_sha.txt"
+        inspected_file = self.root / "inspected_snapshot.txt"
+        self.queue({"title": "Uncommitted snapshot retry"})
+        self.behave(turns=[
+            {"shell": "echo v1 > snap.txt", "reply": "Left uncommitted changes."},
+            {
+                "shell": (
+                    f"{sys.executable} -c \""
+                    "import pathlib, subprocess; "
+                    f"rej = pathlib.Path({str(rejected_file)!r}).read_text().strip(); "
+                    "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); "
+                    "assert head == rej, f'{head} != {rej}'; "
+                    "show = subprocess.check_output(['git', 'show', '--stat', 'HEAD'], text=True); "
+                    "assert 'snap.txt' in show, show; "
+                    f"pathlib.Path({str(inspected_file)!r}).write_text(head + '\\n')\" "
+                    "&& echo v2 > snap.txt && git add snap.txt && git commit -qm 'fix snapshot'"
+                ),
+                "reply": "Inspected snapshot commit and committed fix.",
+            },
+        ])
+        snap_reviewer_body = f"""
+import json, os
+from pathlib import Path
+head = os.environ["REVIEW_HEAD_SHA"]
+marker = Path({str(rejected_file)!r})
+if not marker.exists():
+    marker.write_text(head)
+    print(json.dumps({{
+        "reviews": [
+            {{"reviewer": "rev-a", "family": "fam-a", "head_sha": head, "verdict": "request_changes",
+              "p1_findings": ["update snap.txt to v2"]}},
+            {{"reviewer": "rev-b", "family": "fam-b", "head_sha": head, "verdict": "approve"}},
+        ],
+    }}))
+else:
+    print(json.dumps({{
+        "reviews": [
+            {{"reviewer": "rev-a", "family": "fam-a", "head_sha": head, "verdict": "approve"}},
+            {{"reviewer": "rev-b", "family": "fam-b", "head_sha": head, "verdict": "approve"}},
+        ],
+    }}))
+"""
+        record = self.run_once(route="resolve_on_complete = true\nmax_review_retries = 1\n" + self.reviewer(snap_reviewer_body))
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+        self.assertEqual(record["review_retries"], 1)
+        rejected_sha = rejected_file.read_text().strip()
+        self.assertEqual(inspected_file.read_text().strip(), rejected_sha)
+        self.assertEqual(git(self.repo, "rev-parse", f"{record['branch']}^"), rejected_sha)
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:snap.txt"), "v2")
+        self.assert_clean()
+
     def test_review_retry_exhausts_cleanly_without_opening_pr(self) -> None:
         origin = self.add_bare_origin()
         self.queue({})
@@ -2009,6 +2061,26 @@ print(json.dumps({
         self.assertFalse(worker.succeeded(record))
         self.assertIn("not reachable from remote main", record["pr_error"])
         self.assertNotIn(record["branch"], git(origin, "branch", "--format=%(refname:short)").splitlines())
+        self.assert_clean()
+
+        # 5. Generated branch matching the remote default branch is rejected before git push (PR-only contract).
+        fixed_uuid = worker.uuid.UUID(int=0x5678)
+        colliding_branch = f"worker/demo-1-{fixed_uuid.hex[:8]}"
+        git(origin, "update-ref", f"refs/heads/{colliding_branch}", self.head)
+        git(origin, "symbolic-ref", "HEAD", f"refs/heads/{colliding_branch}")
+        self.queue({"title": "Branch matches remote default"})
+        self.behave(shell="echo ok5 > ok5.txt && git add ok5.txt && git commit -qm ok5", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/777\n")
+        with self.patch_origin_slug(origin), mock.patch.object(worker.uuid, "uuid4", return_value=fixed_uuid):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("remote default branch", record["pr_error"])
+        self.assertNotIn("pr_url", record)
+        self.assertEqual(git(origin, "rev-parse", f"refs/heads/{colliding_branch}"), self.head)
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+        self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
     def test_auto_pr_does_not_push_annotated_tags_or_recurse_submodules(self) -> None:

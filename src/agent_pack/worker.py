@@ -765,14 +765,14 @@ def _git(*args: str, env: dict | None = None, check: bool = True) -> str:
     return proc.stdout.strip()
 
 
-def prepare_checkout(cfg: WorkerConfig, route: Route, checkout: Path) -> str:
-    """Clone the route's repository at HEAD into ``checkout``; return the base commit."""
+def prepare_checkout(cfg: WorkerConfig, route: Route, checkout: Path, *, start_ref: str | None = None) -> str:
+    """Clone the route's repository at ``start_ref`` (default ``HEAD``) into ``checkout``; return the commit SHA."""
     repo = str(route.repo_path)
     remotes = [line.split()[1] for line in _git("-C", repo, "remote", "-v").splitlines()]
     forbidden = forbidden_match(remotes, cfg.forbidden_repos)
     if forbidden:
         raise Refused(f"route repository has a forbidden remote ({forbidden})")
-    base = _git("-C", repo, "rev-parse", "HEAD")
+    base = _git("-C", repo, "rev-parse", "--verify", f"{start_ref or 'HEAD'}^{{commit}}")
     _git("clone", "--quiet", "--no-hardlinks", "--no-checkout", repo, str(checkout))
     _git("-C", str(checkout), "checkout", "--quiet", "--detach", base)
     # Point origin at the real upstream (without credentials), never at the local main checkout.
@@ -784,6 +784,27 @@ def prepare_checkout(cfg: WorkerConfig, route: Route, checkout: Path) -> str:
     for key, fallback in (("user.name", "Autonomous Worker"), ("user.email", "worker@localhost")):
         _git("-C", str(checkout), "config", key, _git("-C", repo, "config", key, check=False) or fallback)
     return base
+
+
+def _sync_checkout_to_commit(cfg: WorkerConfig, route: Route, checkout: Path, commit_sha: str) -> None:
+    """Replace ``checkout`` with a clean clone positioned at ``commit_sha`` without executing checkout git config."""
+    token = uuid.uuid4().hex[:8]
+    staged = cfg.worktree_root / f".{checkout.name}-sync-{token}"
+    backup = cfg.worktree_root / f".{checkout.name}-prev-{token}"
+    staged.mkdir(mode=0o700, exist_ok=False)
+    try:
+        prepare_checkout(cfg, route, staged, start_ref=commit_sha)
+        checkout.rename(backup)
+        try:
+            staged.rename(checkout)
+        except Exception:
+            if backup.exists() and not checkout.exists():
+                backup.rename(checkout)
+            raise
+    except Exception:
+        remove_checkout(staged)
+        raise
+    remove_checkout(backup)
 
 
 def preserve_work(
@@ -1624,6 +1645,8 @@ def open_pull_request(
 
     push_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     base_branch, remote_base_sha = _resolve_remote_base(repo, push_url, push_env, custody)
+    if branch == base_branch:
+        raise WorkerError(f"refusing to push directly to remote default branch {base_branch}")
     if not _is_ancestor(repo, base, remote_base_sha):
         raise WorkerError(
             f"reviewed base {base[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})"
@@ -1939,6 +1962,8 @@ def _work_item(
                 while not gate["passed"] and gate.get("rejected") and retries_used < route.max_review_retries:
                     retries_used += 1
                     record["review_retries"] = retries_used
+                    if state[2]:
+                        _sync_checkout_to_commit(cfg, route, checkout, head)
                     retry_prompt = build_review_fix_prompt(
                         cfg, route, item, saved, head, gate, retries_used, route.max_review_retries
                     )
