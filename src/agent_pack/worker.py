@@ -76,7 +76,7 @@ BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*[/_
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REPO_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 PRIVATE_SUFFIX_RE = re.compile(r"[-_]personal(?![A-Za-z0-9])", re.IGNORECASE)
-PR_JSON_FIELDS = "url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"
+PR_JSON_FIELDS = "url,state,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,headRepositoryOwner"
 REJECTION_VERDICTS = frozenset({"request_changes", "reject", "rejected", "changes_requested"})
 LFS_VERSION_PREFIXES = (
     "https://git-lfs.github.com/spec/",
@@ -1566,7 +1566,43 @@ def _gh(cfg: WorkerConfig, cwd: Path, custody: subprocess.Popen | None, *args: s
     )
 
 
-def _pr_matches(entry: object, gh_repo: str, branch: str, head: str, base_branch: str) -> str | None:
+def _verify_pr_merge_base(
+    repo: str,
+    push_url: str,
+    push_env: dict[str, str],
+    base_branch: str,
+    base: str,
+    head: str,
+    target_base_sha: object,
+    custody: subprocess.Popen | None,
+) -> bool:
+    """Confirm ``target_base_sha`` descends from ``base`` and ``merge-base(head, target_base_sha) == [base]``."""
+    if not isinstance(target_base_sha, str) or not SHA_RE.fullmatch(target_base_sha):
+        return False
+    if not _commit_exists(repo, target_base_sha):
+        fetch_argv = _git_prefix(
+            "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+            push_url, f"refs/heads/{base_branch}",
+        )
+        rc, _, _ = _run_interruptible(
+            fetch_argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git fetch",
+        )
+        if rc != 0 or not _commit_exists(repo, target_base_sha):
+            return False
+    if not _is_ancestor(repo, base, target_base_sha):
+        return False
+    return _git("-C", repo, "merge-base", "--all", head, target_base_sha).splitlines() == [base]
+
+
+def _pr_matches(
+    entry: object,
+    gh_repo: str,
+    branch: str,
+    head: str,
+    base_branch: str,
+    *,
+    base_verifier=None,
+) -> str | None:
     if not isinstance(entry, dict):
         return None
     url = entry.get("url")
@@ -1586,6 +1622,11 @@ def _pr_matches(entry: object, gh_repo: str, branch: str, head: str, base_branch
         return None
     if entry.get("headRefName") != branch or entry.get("headRefOid") != head or entry.get("baseRefName") != base_branch:
         return None
+    base_oid = entry.get("baseRefOid")
+    if not isinstance(base_oid, str) or not SHA_RE.fullmatch(base_oid):
+        return None
+    if base_verifier is not None and not base_verifier(base_oid):
+        return None
     head_repo = entry.get("headRepository")
     if not isinstance(head_repo, dict):
         return None
@@ -1602,7 +1643,7 @@ def _pr_matches(entry: object, gh_repo: str, branch: str, head: str, base_branch
 
 def _existing_pr_url(
     cfg: WorkerConfig, repo: Path, gh_repo: str, branch: str, head: str, base_branch: str,
-    custody: subprocess.Popen | None,
+    custody: subprocess.Popen | None, *, base_verifier=None,
 ) -> str | None:
     rc, stdout, stderr = _gh(
         cfg, repo, custody,
@@ -1617,7 +1658,7 @@ def _existing_pr_url(
     if not isinstance(entries, list):
         raise WorkerError("gh pr list did not return a JSON list")
     for entry in entries:
-        matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
+        matched = _pr_matches(entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
         if matched:
             return matched
     return None
@@ -1625,7 +1666,7 @@ def _existing_pr_url(
 
 def _verify_pr_url(
     cfg: WorkerConfig, repo: Path, gh_repo: str, url: str, branch: str, head: str, base_branch: str,
-    custody: subprocess.Popen | None,
+    custody: subprocess.Popen | None, *, base_verifier=None,
 ) -> str:
     rc, stdout, stderr = _gh(cfg, repo, custody, "pr", "view", url, f"--repo={gh_repo}", "--json", PR_JSON_FIELDS)
     if rc != 0:
@@ -1634,7 +1675,7 @@ def _verify_pr_url(
         entry = json.loads(stdout)
     except ValueError as exc:
         raise WorkerError("gh pr view did not return valid JSON") from exc
-    matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
+    matched = _pr_matches(entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
     if not matched:
         raise WorkerError("created PR failed head/base/repository verification")
     return matched
@@ -1738,6 +1779,16 @@ def open_pull_request(
             f"remote branch {branch} already exists at {remote_branch_sha[:12]}; refusing to overwrite"
         )
 
+    base_verifier = lambda target_sha: _verify_pr_merge_base(
+        repo, push_url, push_env, base_branch, base, head, target_sha, custody
+    )
+
+    cur_base_branch, cur_remote_base_sha = _resolve_remote_base(repo, push_url, push_env, custody)
+    if cur_base_branch != base_branch or not base_verifier(cur_remote_base_sha):
+        raise WorkerError(
+            f"PR merge-base with remote {cur_base_branch} changed before push; refusing to publish unreviewed diff"
+        )
+
     repo_id, is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
     if is_private != scan_is_private:
         raise WorkerError("origin repository visibility changed before push")
@@ -1771,7 +1822,9 @@ def open_pull_request(
     if rc != 0 or f"{head}\trefs/heads/{branch}" not in stdout.splitlines():
         raise WorkerError("remote branch head does not match the reviewed commit after push")
 
-    existing = _existing_pr_url(cfg, route.repo_path, gh_repo, branch, head, base_branch, custody)
+    existing = _existing_pr_url(
+        cfg, route.repo_path, gh_repo, branch, head, base_branch, custody, base_verifier=base_verifier,
+    )
     if existing:
         return existing
 
@@ -1800,8 +1853,12 @@ def open_pull_request(
         raise WorkerError(f"gh pr create failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
     raw_url = _extract_pr_url(stdout)
     if raw_url:
-        return _verify_pr_url(cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, custody)
-    verified = _existing_pr_url(cfg, route.repo_path, gh_repo, branch, head, base_branch, custody)
+        return _verify_pr_url(
+            cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, custody, base_verifier=base_verifier,
+        )
+    verified = _existing_pr_url(
+        cfg, route.repo_path, gh_repo, branch, head, base_branch, custody, base_verifier=base_verifier,
+    )
     if not verified:
         raise WorkerError("gh pr create succeeded but no matching verified PR was found")
     return verified

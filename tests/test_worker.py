@@ -223,6 +223,8 @@ if args[:2] == ["pr", "list"]:
             row["headRefName"] = branch
         if row.get("headRefOid") == "$ORIGIN_HEAD":
             row["headRefOid"] = origin_head(branch)
+        if "baseRefOid" not in row or row.get("baseRefOid") == "$ORIGIN_BASE":
+            row["baseRefOid"] = origin_head(row.get("baseRefName") or "main")
         if row.get("headRepository") == "$REPO":
             row["headRepository"] = {"nameWithOwner": owner_repo(repo_slug)}
         entries.append(row)
@@ -242,6 +244,7 @@ if args[:2] == ["pr", "create"]:
         "headRefName": branch,
         "headRefOid": origin_head(branch),
         "baseRefName": base,
+        "baseRefOid": origin_head(base),
         "headRepository": {"nameWithOwner": owner_repo(repo_slug)},
     }
     state_path.write_text(json.dumps(state))
@@ -252,7 +255,11 @@ if args[:2] == ["pr", "view"]:
         sys.stderr.write(state["fail_view"])
         sys.exit(1)
     view_payload = dict(state.get("created") or {})
+    if "baseRefName" in view_payload:
+        view_payload["baseRefOid"] = origin_head(view_payload["baseRefName"])
     view_payload.update(state.get("view_override") or {})
+    if view_payload.get("baseRefOid") == "$ORIGIN_BASE":
+        view_payload["baseRefOid"] = origin_head(view_payload.get("baseRefName") or "main")
     print(json.dumps(view_payload))
     sys.exit(0)
 sys.stderr.write(f"unexpected gh args: {args}")
@@ -2464,6 +2471,87 @@ print(json.dumps({
         self.assertNotIn(record["branch"], git(origin, "branch", "--format=%(refname:short)").splitlines())
         self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
         self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
+
+        # 9. Remote default branch advances AFTER push to an intermediate commit shared with head:
+        #    both PR reuse and PR creation reject the stale merge-base and never resolve the item.
+        for mode in ("reuse", "create"):
+            with self.subTest(f"remote base moves to intermediate commit ({mode})"):
+                # Reset origin/main to self.head cleanly for deterministic test setup.
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.queue({"title": f"Base moves after push ({mode})"})
+                self.behave(
+                    shell=(
+                        "echo c1 > step1.txt && git add step1.txt && git commit -qm step1 "
+                        "&& echo c2 > step2.txt && git add step2.txt && git commit -qm step2"
+                    ),
+                    reply="Done.",
+                )
+                existing_entries = [{
+                    "url": "https://github.com/example/project/pull/781",
+                    "state": "OPEN",
+                    "headRefName": "$BRANCH",
+                    "headRefOid": "$ORIGIN_HEAD",
+                    "baseRefName": "main",
+                    "baseRefOid": "$ORIGIN_BASE",
+                    "headRepository": "$REPO",
+                }] if mode == "reuse" else []
+                self.gh_state(existing=existing_entries, create_output="https://github.com/example/project/pull/782\n")
+                real_gh = worker._gh
+                current_branch = ""
+
+                def advance_origin_main_to_parent(cfg_arg, cwd_arg, custody_arg, *gh_args):
+                    nonlocal current_branch
+                    head_opt = next((a.split("=", 1)[1] for a in gh_args if a.startswith("--head=")), "")
+                    if head_opt:
+                        current_branch = head_opt
+                    if list(gh_args[:2]) in (["pr", "list"], ["pr", "view"]) and current_branch:
+                        intermediate = git(origin, "rev-parse", f"refs/heads/{current_branch}^")
+                        git(origin, "update-ref", "refs/heads/main", intermediate)
+                    return real_gh(cfg_arg, cwd_arg, custody_arg, *gh_args)
+
+                with (
+                    self.patch_origin_slug(origin),
+                    mock.patch.object(worker, "_gh", side_effect=advance_origin_main_to_parent),
+                ):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+                self.assertFalse(worker.succeeded(record))
+                self.assertIn("failed head/base/repository verification", record["pr_error"])
+                self.assertNotIn("pr_url", record)
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
+        # 10. Positive case: remote default branch advances AFTER push to an UNRELATED upstream commit
+        #     (preserving merge-base == reviewed base) -> fetches missing base commit and resolves cleanly.
+        git(origin, "update-ref", "refs/heads/main", self.head)
+        self.queue({"title": "Unrelated upstream advance after push"})
+        self.behave(shell="echo ok10 > ok10.txt && git add ok10.txt && git commit -qm ok10", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/783\n")
+        real_gh_pos = worker._gh
+        advanced = False
+
+        def advance_origin_unrelated(cfg_arg, cwd_arg, custody_arg, *gh_args):
+            nonlocal advanced
+            if not advanced and list(gh_args[:2]) == ["pr", "view"]:
+                advanced = True
+                # Commit an unrelated change directly onto other-clone from self.head and push to origin/main.
+                git(other, "fetch", "--quiet", "origin", "main")
+                git(other, "reset", "--hard", "--quiet", self.head)
+                (other / "unrelated_upstream.txt").write_text("unrelated\n")
+                git(other, "add", "unrelated_upstream.txt")
+                git(other, "commit", "--quiet", "-m", "unrelated advance after push")
+                git(other, "push", "--quiet", "--force", "origin", "main")
+            return real_gh_pos(cfg_arg, cwd_arg, custody_arg, *gh_args)
+
+        with (
+            self.patch_origin_slug(origin),
+            mock.patch.object(worker, "_gh", side_effect=advance_origin_unrelated),
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+        self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/783")
         self.assert_clean()
 
     def test_auto_pr_does_not_push_annotated_tags_or_recurse_submodules(self) -> None:
