@@ -745,8 +745,12 @@ def run_acp_turn(
 # --- checkout ---------------------------------------------------------------
 
 
+def _git_prefix(*extra: str) -> list[str]:
+    return ["git", "--no-replace-objects", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", *extra]
+
+
 def _git(*args: str, env: dict | None = None, check: bool = True) -> str:
-    command = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", *args]
+    command = _git_prefix(*args)
     proc = subprocess.run(command, capture_output=True, text=True, errors="replace", env=env, timeout=600)
     if proc.returncode != 0:
         if not check:
@@ -936,6 +940,7 @@ def review_gate(
     env = dict(
         os.environ, REVIEW_REPO=str(route.repo_path), REVIEW_BRANCH=branch,
         REVIEW_BASE_SHA=base, REVIEW_HEAD_SHA=head, REVIEW_ITEM_ID=item_id,
+        GIT_NO_REPLACE_OBJECTS="1",
     )
     deadline = time.monotonic() + cfg.review_timeout_s
     with tempfile.TemporaryFile("w+", errors="replace") as out:
@@ -1069,6 +1074,8 @@ def _github_repo_slug(url: str) -> str | None:
         parsed = urlsplit(raw)
         if parsed.scheme not in ("https", "http", "ssh") or parsed.query or parsed.fragment:
             return None
+        if parsed.scheme in ("https", "http") and (parsed.username is not None or parsed.password is not None):
+            return None
         host = (parsed.hostname or "").lower()
         path = parsed.path
     elif "@" in raw and ":" in raw:
@@ -1092,6 +1099,13 @@ def _github_repo_slug(url: str) -> str | None:
     return f"{host}/{owner}/{repo}"
 
 
+def _has_http_userinfo(url: str) -> bool:
+    if "://" not in url:
+        return False
+    parsed = urlsplit(url.strip())
+    return parsed.scheme in ("https", "http") and (parsed.username is not None or parsed.password is not None)
+
+
 def _resolve_push_target(cfg: WorkerConfig, route: Route) -> tuple[str, str]:
     """Resolve and validate the exact push URL and GitHub repo slug for ``origin``."""
     repo = str(route.repo_path)
@@ -1101,6 +1115,8 @@ def _resolve_push_target(cfg: WorkerConfig, route: Route) -> tuple[str, str]:
         raise _InvalidPushTarget("repository has no origin push URL")
     if len(push_urls) != 1:
         raise _InvalidPushTarget("origin has multiple push URLs; refusing ambiguous push destination")
+    if any(_has_http_userinfo(url) for url in (*push_urls, *fetch_urls)):
+        raise _InvalidPushTarget("origin HTTP(S) URL must not embed credentials; use a credential helper")
     push_url = push_urls[0]
     gh_repo = _github_repo_slug(push_url)
     if not gh_repo:
@@ -1118,10 +1134,7 @@ def _resolve_push_target(cfg: WorkerConfig, route: Route) -> tuple[str, str]:
 def _is_ancestor(repo: str, ancestor: str, descendant: str) -> bool:
     if ancestor == descendant:
         return True
-    command = [
-        "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
-        "-C", repo, "merge-base", "--is-ancestor", ancestor, descendant,
-    ]
+    command = _git_prefix("-C", repo, "merge-base", "--is-ancestor", ancestor, descendant)
     try:
         proc = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1134,10 +1147,7 @@ def _is_ancestor(repo: str, ancestor: str, descendant: str) -> bool:
 
 
 def _commit_exists(repo: str, sha: str) -> bool:
-    command = [
-        "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
-        "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}",
-    ]
+    command = _git_prefix("-C", repo, "cat-file", "-e", f"{sha}^{{commit}}")
     try:
         return subprocess.run(command, capture_output=True, timeout=60).returncode == 0
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1147,10 +1157,7 @@ def _commit_exists(repo: str, sha: str) -> bool:
 def _advertise_remote_head(
     repo: str, push_url: str, push_env: dict[str, str], custody: subprocess.Popen | None,
 ) -> tuple[str, str]:
-    argv = [
-        "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
-        "-C", repo, "ls-remote", "--symref", push_url, "HEAD",
-    ]
+    argv = _git_prefix("-C", repo, "ls-remote", "--symref", push_url, "HEAD")
     rc, stdout, stderr = _run_interruptible(
         argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
     )
@@ -1175,11 +1182,10 @@ def _resolve_remote_base(
     """Return ``(base_branch, remote_base_sha)`` for the remote's default branch without trusting FETCH_HEAD."""
     base_branch, remote_sha = _advertise_remote_head(repo, push_url, push_env, custody)
     if not _commit_exists(repo, remote_sha):
-        fetch_argv = [
-            "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+        fetch_argv = _git_prefix(
             "-C", repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
             push_url, f"refs/heads/{base_branch}",
-        ]
+        )
         rc, stdout, stderr = _run_interruptible(
             fetch_argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git fetch",
         )
@@ -1265,7 +1271,7 @@ def _scan_commit_blobs(
 ) -> None:
     """Scan every path and raw blob introduced in ``commits`` for secrets and (if public) private names."""
     seen_blobs: set[str] = set()
-    git_prefix = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-C", repo]
+    git_prefix = _git_prefix("-C", repo)
     for commit in commits:
         _check_active(custody)
         raw = _git("-C", repo, "diff-tree", "--no-commit-id", "--root", "-r", "-m", "-z", "--no-renames", commit)
@@ -1313,7 +1319,7 @@ def _scan_commit_objects(
     custody: subprocess.Popen | None = None,
 ) -> None:
     """Inspect complete raw commit objects (all headers + message) for secrets and private names."""
-    git_prefix = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-C", repo]
+    git_prefix = _git_prefix("-C", repo)
     for commit in commits:
         _check_active(custody)
         size_text = _git("-C", repo, "cat-file", "-s", commit)
@@ -1537,22 +1543,18 @@ def open_pull_request(
         custody=custody,
     )
 
-    push_argv = [
-        "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+    push_argv = _git_prefix(
         "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
         "-C", repo, "push", "--no-follow-tags", "--recurse-submodules=no",
         push_url, f"{head}:refs/heads/{branch}",
-    ]
+    )
     rc, stdout, stderr = _run_interruptible(
         push_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git push",
     )
     if rc != 0:
         raise WorkerError(f"git push failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
 
-    verify_argv = [
-        "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
-        "-C", repo, "ls-remote", push_url, f"refs/heads/{branch}",
-    ]
+    verify_argv = _git_prefix("-C", repo, "ls-remote", push_url, f"refs/heads/{branch}")
     rc, stdout, stderr = _run_interruptible(
         verify_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
     )

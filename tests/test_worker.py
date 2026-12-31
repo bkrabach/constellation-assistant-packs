@@ -1304,12 +1304,23 @@ print(json.dumps({
         self.assertEqual(worker._github_repo_slug("git@github.com:org/repo.git"), "github.com/org/repo")
         self.assertEqual(worker._github_repo_slug("ssh://git@github.com/org/repo"), "github.com/org/repo")
         self.assertEqual(worker._github_repo_slug("https://ghe.example.com/org/repo.git"), "ghe.example.com/org/repo")
-        for bad_url in ("/tmp/origin.git", "file:///tmp/origin.git", "https://github.com/org/repo/extra", "https://github.com/org/.."):
+        for bad_url in (
+            "/tmp/origin.git",
+            "file:///tmp/origin.git",
+            "https://user:ghp_EmbeddedSecret123456@github.com/org/repo.git",
+            "https://user@github.com/org/repo.git",
+            "https://github.com/org/repo/extra",
+            "https://github.com/org/..",
+        ):
             self.assertIsNone(worker._github_repo_slug(bad_url), bad_url)
 
         route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        embedded_secret = "ghp_EmbeddedOriginSecret123456"
         cases = (
             ("local non-github origin fails closed", lambda: git(self.repo, "remote", "add", "origin", str(self.root / "bare.git")), "unambiguous GitHub"),
+            ("credential-bearing https origin rejected", lambda: git(
+                self.repo, "remote", "add", "origin", f"https://user:{embedded_secret}@github.com/example/project.git",
+            ), "must not embed credentials"),
             ("distinct fetch and push repositories", lambda: (
                 git(self.repo, "remote", "add", "origin", "https://github.com/example/project.git"),
                 git(self.repo, "remote", "set-url", "--push", "origin", "https://github.com/other/repo.git"),
@@ -1327,12 +1338,16 @@ print(json.dumps({
                 self.queue({"title": "Push target validation"})
                 self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
                 self.gh_state()
-                record = self.run_once(gh_bin=str(self.gh), route=route)
+                with mock.patch.object(worker, "_run_interruptible") as remote_call:
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                remote_call.assert_not_called()
                 self.assertEqual((record["outcome"], record["item_state"]), ("refused", "blocked"))
                 self.assertFalse(record["prompted"])
                 self.assertIn(expected_error, record["reason"])
                 self.assertEqual(self.gh_calls(), [])
                 self.assertEqual(git(self.repo, "branch", "--format=%(refname:short)"), "main")
+                written = self.feed.read_text() + (self.root / "tracker.json").read_text()
+                self.assertNotIn(embedded_secret, written)
                 self.assert_clean()
 
         # Forbidden pushurl despite safe fetch URL is blocked by both checkout and _resolve_push_target.
@@ -1618,6 +1633,35 @@ print(json.dumps({
                 written = self.feed.read_text() + (self.root / "tracker.json").read_text()
                 self.assertNotIn(secret, written)
                 self.assert_clean()
+
+        # 3. Active git replace refs masking a secret commit cannot fool publication checks (--no-replace-objects).
+        self.queue({"title": "Replace ref masking secret"})
+        self.behave(shell=f"echo '{secret}' > masked.txt && git add masked.txt && git commit -qm masked", reply="Done.")
+        self.gh_state()
+        real_review = worker.review_gate
+
+        def install_replace_ref(cfg, route_obj, item_id, base_sha, head_sha, branch_name, custody):
+            # Create a clean replacement commit in self.repo and bind refs/replace/<head_sha> -> clean_sha.
+            clean_blob = git(self.repo, "hash-object", "-w", "--stdin") if False else subprocess.check_output(
+                ["git", "-C", str(self.repo), "hash-object", "-w", "--stdin"], input="clean\n", text=True,
+            ).strip()
+            clean_tree = subprocess.check_output(
+                ["git", "-C", str(self.repo), "mktree"], input=f"100644 blob {clean_blob}\tmasked.txt\n", text=True,
+            ).strip()
+            clean_commit = git(self.repo, "commit-tree", clean_tree, "-p", base_sha, "-m", "clean replacement")
+            git(self.repo, "replace", head_sha, clean_commit)
+            return real_review(cfg, route_obj, item_id, base_sha, head_sha, branch_name, custody)
+
+        with (
+            self.patch_origin_slug(origin, "github.com/example/project"),
+            mock.patch.object(worker, "review_gate", side_effect=install_replace_ref),
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("secret material", record["pr_error"])
+        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+        self.assert_clean()
 
     def test_auto_pr_refuses_unpushed_local_commits_and_non_default_local_branch(self) -> None:
         origin = self.add_bare_origin()
