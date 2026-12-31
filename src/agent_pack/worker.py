@@ -1639,6 +1639,17 @@ def _verify_remote_state(
         )
 
 
+def _normalize_pr_url(url: str) -> str | None:
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or not parsed.hostname or parsed.query or parsed.fragment:
+        return None
+    path = parsed.path.rstrip("/")
+    return f"https://{parsed.hostname.lower()}{path.lower()}"
+
+
 def _pr_url_in_repo(url: str, gh_repo: str) -> bool:
     try:
         parsed = urlsplit(url.strip())
@@ -1795,9 +1806,10 @@ def _verify_pr_url(
     cfg: WorkerConfig, repo: Path, gh_repo: str, url: str, branch: str, head: str, base_branch: str,
     custody: subprocess.Popen | None, *, base_verifier=None,
 ) -> str:
+    req_norm = _normalize_pr_url(url)
     entry = _view_pr(cfg, repo, gh_repo, url, custody)
     matched = _pr_matches(entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
-    if not matched:
+    if not matched or req_norm is None or _normalize_pr_url(matched) != req_norm:
         raise WorkerError("created PR failed head/base/repository verification")
     return matched
 
@@ -1815,18 +1827,77 @@ def _verify_or_close_created_pr(
     *,
     base_verifier=None,
 ) -> str:
+    req_norm = _normalize_pr_url(url)
     try:
         entry = _view_pr(cfg, repo, gh_repo, url, custody)
     except WorkerError as exc:
         raise WorkerError(f"{exc} (could not verify attribution of created PR {url}; manual review required)") from exc
+    entry_url = entry.get("url") if isinstance(entry.get("url"), str) else ""
+    entry_norm = _normalize_pr_url(entry_url) if entry_url else None
+    if req_norm is None or entry_norm != req_norm:
+        raise WorkerError(
+            f"viewed PR URL disagreed with requested PR URL ({url}); "
+            "refusing to accept or close automatically (manual review required)"
+        )
     matched = _pr_matches(entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
     if matched:
         return matched
-    if _is_attributed_created_pr(entry, gh_repo, branch, base_branch, attempt_marker):
-        close_note = _close_mismatched_pr(cfg, repo, gh_repo, url, custody)
+    attributed_url = _is_attributed_created_pr(entry, gh_repo, branch, base_branch, attempt_marker)
+    if attributed_url and _normalize_pr_url(attributed_url) == req_norm:
+        close_note = _close_mismatched_pr(cfg, repo, gh_repo, attributed_url, custody)
     else:
         close_note = f"not closed (PR {url} could not be positively attributed to this attempt; manual review required)"
     raise WorkerError(f"created PR failed head/base/repository verification ({close_note})")
+
+
+def _reconcile_created_pr(
+    cfg: WorkerConfig,
+    repo: Path,
+    gh_repo: str,
+    branch: str,
+    head: str,
+    base_branch: str,
+    attempt_marker: str,
+    pre_existing_urls: set[str],
+    custody: subprocess.Popen | None,
+    *,
+    base_verifier=None,
+    create_error: str | None = None,
+) -> str:
+    """Reconcile a newly created PR via its per-attempt marker when ``gh pr create`` gave no URL or failed."""
+    if _custody_lost(custody):
+        raise CustodyLost("custody lost before PR reconciliation")
+    try:
+        post_entries = _list_open_prs(cfg, repo, gh_repo, branch, custody)
+    except WorkerError as list_exc:
+        if create_error:
+            raise WorkerError(
+                f"{create_error}; reconciliation failed ({list_exc}); manual reconciliation required"
+            ) from list_exc
+        raise
+    attributed = [
+        url
+        for entry in post_entries
+        if (url := _is_attributed_created_pr(entry, gh_repo, branch, base_branch, attempt_marker))
+        and url not in pre_existing_urls
+    ]
+    if len(attributed) == 1:
+        return _verify_or_close_created_pr(
+            cfg, repo, gh_repo, attributed[0], branch, head, base_branch, attempt_marker, custody,
+            base_verifier=base_verifier,
+        )
+    if len(attributed) > 1:
+        prefix = f"{create_error}; " if create_error else "gh pr create did not return a URL and "
+        raise WorkerError(
+            f"{prefix}multiple attributed PRs were found; "
+            "refusing to close any candidate automatically (manual reconciliation required)"
+        )
+    if create_error:
+        raise WorkerError(f"{create_error} (no attributed PR found during reconciliation; manual reconciliation may be required)")
+    raise WorkerError(
+        "gh pr create succeeded without returning a PR URL and no uniquely attributed PR could be identified; "
+        "refusing to close unattributed candidates (manual intervention required)"
+    )
 
 
 def _extract_pr_url(text: str) -> str | None:
@@ -2005,51 +2076,28 @@ def open_pull_request(
     ]
     if route.auto_pr_draft:
         argv.append("--draft")
-    rc, stdout, stderr = _gh(cfg, route.repo_path, custody, *argv)
+    try:
+        rc, stdout, stderr = _gh(cfg, route.repo_path, custody, *argv)
+    except WorkerError as exc:
+        return _reconcile_created_pr(
+            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker, pre_existing_urls, custody,
+            base_verifier=base_verifier, create_error=str(exc),
+        )
     if rc != 0:
-        raise WorkerError(f"gh pr create failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+        create_err = f"gh pr create failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}"
+        return _reconcile_created_pr(
+            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker, pre_existing_urls, custody,
+            base_verifier=base_verifier, create_error=create_err,
+        )
     raw_url = _extract_pr_url(stdout)
     if raw_url:
         return _verify_or_close_created_pr(
-            cfg,
-            route.repo_path,
-            gh_repo,
-            raw_url,
-            branch,
-            head,
-            base_branch,
-            attempt_marker,
-            custody,
+            cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, attempt_marker, custody,
             base_verifier=base_verifier,
         )
-    post_entries = _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody)
-    attributed = [
-        url
-        for entry in post_entries
-        if (url := _is_attributed_created_pr(entry, gh_repo, branch, base_branch, attempt_marker))
-        and url not in pre_existing_urls
-    ]
-    if len(attributed) == 1:
-        return _verify_or_close_created_pr(
-            cfg,
-            route.repo_path,
-            gh_repo,
-            attributed[0],
-            branch,
-            head,
-            base_branch,
-            attempt_marker,
-            custody,
-            base_verifier=base_verifier,
-        )
-    if len(attributed) > 1:
-        raise WorkerError(
-            "gh pr create did not return a URL and multiple attributed PRs were found; "
-            "refusing to close any candidate automatically (manual intervention required)"
-        )
-    raise WorkerError(
-        "gh pr create succeeded without returning a PR URL and no uniquely attributed PR could be identified; "
-        "refusing to close unattributed candidates (manual intervention required)"
+    return _reconcile_created_pr(
+        cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker, pre_existing_urls, custody,
+        base_verifier=base_verifier,
     )
 
 

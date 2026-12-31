@@ -257,25 +257,30 @@ if args[:2] == ["pr", "list"]:
     print(json.dumps(entries))
     sys.exit(0)
 if args[:2] == ["pr", "create"]:
-    if state.get("fail_create"):
-        sys.stderr.write(state["fail_create"])
-        sys.exit(1)
     branch = opt("--head=")
     base = opt("--base=") or "main"
     repo_slug = opt("--repo=")
     body = opt("--body=")
     url = (state.get("created_url") or state.get("create_output", "https://github.com/example/project/pull/42")).strip()
-    state["created"] = {
-        "url": url,
-        "state": "OPEN",
-        "headRefName": branch,
-        "headRefOid": origin_head(branch),
-        "baseRefName": base,
-        "baseRefOid": origin_head(base),
-        "headRepository": {"nameWithOwner": owner_repo(repo_slug)},
-        "body": body,
-    }
-    state_path.write_text(json.dumps(state))
+    if state.get("persist_on_fail_create") or not state.get("fail_create"):
+        state["created"] = {
+            "url": url,
+            "state": "OPEN",
+            "headRefName": branch,
+            "headRefOid": origin_head(branch),
+            "baseRefName": base,
+            "baseRefOid": origin_head(base),
+            "headRepository": {"nameWithOwner": owner_repo(repo_slug)},
+            "body": body,
+        }
+        state_path.write_text(json.dumps(state))
+    if state.get("touch_on_create"):
+        Path(state["touch_on_create"]).touch()
+    if state.get("sleep_on_create"):
+        time.sleep(float(state["sleep_on_create"]))
+    if state.get("fail_create"):
+        sys.stderr.write(state["fail_create"])
+        sys.exit(1)
     print(state.get("create_output", url))
     sys.exit(0)
 if args[:2] == ["pr", "view"]:
@@ -1746,7 +1751,10 @@ print(json.dumps({
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 self.assertNotIn("pr_url", record)
-                self.assertIn("failed head/base/repository verification", record["pr_error"])
+                if name in ("wrong host url", "wrong base repo url"):
+                    self.assertIn("viewed PR URL disagreed with requested PR URL", record["pr_error"])
+                else:
+                    self.assertIn("failed head/base/repository verification", record["pr_error"])
                 self.assert_clean()
 
     def test_auto_pr_validates_push_urls_multiple_destinations_and_repo_slug(self) -> None:
@@ -2922,6 +2930,133 @@ print(json.dumps({
         self.assertEqual(gh_snapshot["closed_urls"], ["https://github.com/example/project/pull/810"])
         self.assertEqual(gh_snapshot["created"]["state"], "CLOSED")
         self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
+
+        # 9g. URL identity disagreement between gh pr create and gh pr view:
+        #     create returns pull/820, view returns pull/821 carrying the current attempt marker
+        #     and a mismatched head. Assert NEITHER PR is closed and the item is blocked.
+        self.queue({"title": "PR view URL disagreement"})
+        self.behave(shell="echo u > u.txt && git add u.txt && git commit -qm u", reply="Done.")
+        self.gh_state(
+            create_output="https://github.com/example/project/pull/820\n",
+            view_override={
+                "url": "https://github.com/example/project/pull/821",
+                "headRefOid": "0" * 40,
+            },
+        )
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("viewed PR URL disagreed with requested PR URL", record["pr_error"])
+        self.assertNotIn("pr_url", record)
+        gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+        self.assertEqual(gh_snapshot.get("closed_urls") or [], [])
+        self.assertNotIn(["pr", "close"], [c[:2] for c in self.gh_calls()])
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
+
+        # 9h. Ambiguous gh pr create failure (nonzero exit or timeout) reconciliation:
+        #     - Persisted matching PR reconciles and resolves cleanly.
+        #     - Persisted mismatched PR (branch advanced) is closed automatically while unrelated PRs stay untouched.
+        #     - Timeout after PR persisted on mismatched revision closes our PR and blocks.
+        #     - Nonzero exit with no persisted PR stays failed with manual reconciliation note.
+        #     - Custody loss during gh pr create stops immediately without list/close mutations.
+        fork_pr_9h = {
+            "url": "https://github.com/example/project/pull/839",
+            "state": "OPEN",
+            "headRefName": "$BRANCH",
+            "headRefOid": "8" * 40,
+            "baseRefName": "main",
+            "headRepository": {"nameWithOwner": "contributor/project"},
+            "body": "Unrelated fork PR",
+        }
+        # 9h-i: nonzero exit after GitHub created a matching PR -> reconciles cleanly.
+        self.queue({"title": "Ambiguous create nonzero matching"})
+        self.behave(shell="echo m > m.txt && git add m.txt && git commit -qm m", reply="Done.")
+        self.gh_state(
+            existing=[pre_existing_pr],
+            created_url="https://github.com/example/project/pull/830",
+            fail_create="HTTP 502: bad gateway after create",
+            persist_on_fail_create=True,
+            post_create_entries=[fork_pr_9h],
+        )
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
+        self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/830")
+        self.assertEqual((json.loads((self.root / "gh_state.json").read_text())).get("closed_urls") or [], [])
+        self.assert_clean()
+
+        # 9h-ii & 9h-iii: nonzero exit AND timeout after GitHub created a mismatched PR -> closes ONLY ours.
+        for label, is_timeout in (
+            ("nonzero exit with mismatched persisted PR", False),
+            ("timeout with mismatched persisted PR", True),
+        ):
+            with self.subTest(label):
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.queue({"title": f"Ambiguous create ({label})"})
+                self.behave(shell="echo mm > mm.txt && git add mm.txt && git commit -qm mm", reply="Done.")
+                pr_url = "https://github.com/example/project/pull/831" if not is_timeout else "https://github.com/example/project/pull/832"
+                self.gh_state(
+                    existing=[pre_existing_pr],
+                    created_url=pr_url,
+                    fail_create="HTTP 500: lost response" if not is_timeout else "",
+                    persist_on_fail_create=True,
+                    sleep_on_create=0.5 if is_timeout else 0,
+                    post_create_entries=[fork_pr_9h],
+                )
+                real_gh_9h = worker._gh
+
+                def mutate_and_maybe_timeout(cfg_arg, cwd_arg, custody_arg, *gh_args):
+                    if list(gh_args[:2]) == ["pr", "create"]:
+                        head_opt = next((a.split("=", 1)[1] for a in gh_args if a.startswith("--head=")), "")
+                        tip = git(origin, "rev-parse", f"refs/heads/{head_opt}")
+                        extra = git(origin, "commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "late unreviewed push")
+                        git(origin, "update-ref", f"refs/heads/{head_opt}", extra)
+                        if is_timeout:
+                            with mock.patch.object(worker, "PR_TIMEOUT_S", 0.15):
+                                return real_gh_9h(cfg_arg, cwd_arg, custody_arg, *gh_args)
+                    return real_gh_9h(cfg_arg, cwd_arg, custody_arg, *gh_args)
+
+                with (
+                    self.patch_origin_slug(origin),
+                    mock.patch.object(worker, "_gh", side_effect=mutate_and_maybe_timeout),
+                ):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+                self.assertFalse(worker.succeeded(record))
+                self.assertNotIn("pr_url", record)
+                self.assertIn(f"closed mismatched PR {pr_url}", record["pr_error"])
+                gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+                self.assertEqual(gh_snapshot["closed_urls"], [pr_url])
+                self.assertEqual(gh_snapshot["created"]["state"], "CLOSED")
+                self.assertNotIn("https://github.com/example/project/pull/839", gh_snapshot["closed_urls"])
+                self.assertNotIn("https://github.com/example/project/pull/701", gh_snapshot["closed_urls"])
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
+        # 9h-iv: custody loss during gh pr create prevents ANY subsequent list/close mutations.
+        lose_flag = self.root / "lose_custody"
+        lose_flag.unlink(missing_ok=True)
+        self.queue({"title": "Custody loss during ambiguous create"})
+        self.behave(shell="echo c > c.txt && git add c.txt && git commit -qm c", reply="Done.")
+        self.gh_state(
+            existing=[pre_existing_pr],
+            created_url="https://github.com/example/project/pull/835",
+            persist_on_fail_create=True,
+            touch_on_create=str(lose_flag),
+            sleep_on_create=0.5,
+        )
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        lose_flag.unlink(missing_ok=True)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("custody_lost", False, "untouched"))
+        calls = [c[:2] for c in self.gh_calls()]
+        create_idx = calls.index(["pr", "create"])
+        self.assertEqual(calls[create_idx + 1 :], [])
+        gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+        self.assertEqual(gh_snapshot.get("closed_urls") or [], [])
         self.assert_clean()
 
         # 10. Positive case: remote default branch advances AFTER push to an UNRELATED upstream commit
