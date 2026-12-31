@@ -1610,7 +1610,12 @@ def _verify_remote_state(
     base_verifier,
     custody: subprocess.Popen | None,
 ) -> None:
-    """Verify remote default branch/merge-base AND remote feature branch SHA in a single lookup."""
+    """Revalidate remote default branch/merge-base and remote feature branch SHA in one ls-remote lookup.
+
+    Because GitHub's ``gh pr create`` selects refs by mutable branch name rather than
+    compare-and-swap, this check narrows the race window and is paired with post-creation
+    verification (and automatic closure of any newly created mismatched PR).
+    """
     argv = _git_prefix("-C", repo, "ls-remote", "--symref", push_url, "HEAD", f"refs/heads/{branch}")
     rc, stdout, stderr = _run_interruptible(
         argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
@@ -1704,6 +1709,41 @@ def _existing_pr_url(
         if matched:
             return matched
     return None
+
+
+def _pr_url_in_repo(url: str, gh_repo: str) -> bool:
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or not parsed.hostname or gh_repo.count("/") != 2:
+        return False
+    expected_host, expected_owner, expected_repo = gh_repo.split("/", 2)
+    return (
+        parsed.hostname.lower() == expected_host.lower()
+        and parsed.path.lower().startswith(f"/{expected_owner.lower()}/{expected_repo.lower()}/pull/")
+    )
+
+
+def _close_mismatched_pr(
+    cfg: WorkerConfig, repo: Path, gh_repo: str, url: str, custody: subprocess.Popen | None,
+) -> str:
+    """Best-effort close of a newly created PR whose post-creation verification failed."""
+    if not _pr_url_in_repo(url, gh_repo):
+        return "not closed (URL did not match target repository)"
+    rc, stdout, stderr = _gh(
+        cfg,
+        repo,
+        custody,
+        "pr",
+        "close",
+        url,
+        f"--repo={gh_repo}",
+        "--comment=Closed automatically: PR head/base no longer matches the independently reviewed commit.",
+    )
+    if rc == 0:
+        return f"closed mismatched PR {url}"
+    return f"failed to close mismatched PR {url} (exit {rc}): {redact((stderr or stdout).strip())[:200]}"
 
 
 def _verify_pr_url(
@@ -1898,9 +1938,13 @@ def open_pull_request(
         raise WorkerError(f"gh pr create failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
     raw_url = _extract_pr_url(stdout)
     if raw_url:
-        return _verify_pr_url(
-            cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, custody, base_verifier=base_verifier,
-        )
+        try:
+            return _verify_pr_url(
+                cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, custody, base_verifier=base_verifier,
+            )
+        except WorkerError as exc:
+            close_note = _close_mismatched_pr(cfg, route.repo_path, gh_repo, raw_url, custody)
+            raise WorkerError(f"{exc} ({close_note})") from exc
     verified = _existing_pr_url(
         cfg, route.repo_path, gh_repo, branch, head, base_branch, custody, base_verifier=base_verifier,
     )

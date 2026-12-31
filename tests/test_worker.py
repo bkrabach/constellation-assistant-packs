@@ -277,6 +277,18 @@ if args[:2] == ["pr", "view"]:
         view_payload["baseRefOid"] = origin_head(view_payload.get("baseRefName") or "main")
     print(json.dumps(view_payload))
     sys.exit(0)
+if args[:2] == ["pr", "close"]:
+    if state.get("fail_close"):
+        sys.stderr.write(state["fail_close"])
+        sys.exit(1)
+    close_url = args[2] if len(args) > 2 else ""
+    closed = list(state.get("closed_urls") or [])
+    closed.append(close_url)
+    state["closed_urls"] = closed
+    if isinstance(state.get("created"), dict) and state["created"].get("url") == close_url:
+        state["created"]["state"] = "CLOSED"
+    state_path.write_text(json.dumps(state))
+    sys.exit(0)
 sys.stderr.write(f"unexpected gh args: {args}")
 sys.exit(2)
 """
@@ -1698,10 +1710,13 @@ print(json.dumps({
                 )
                 with self.patch_origin_slug(origin):
                     record = self.run_once(gh_bin=str(self.gh), route=route)
-                # Mismatched existing PR was ignored -> fell through to create -> view failed verification.
+                # Mismatched existing PR was ignored -> fell through to create -> view failed verification -> closed.
                 self.assertEqual(
                     [c[:2] for c in self.gh_calls()],
-                    [["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "create"], ["pr", "view"]],
+                    [
+                        ["repo", "view"], ["repo", "view"], ["pr", "list"],
+                        ["repo", "view"], ["pr", "create"], ["pr", "view"], ["pr", "close"],
+                    ],
                 )
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
@@ -2599,6 +2614,63 @@ print(json.dumps({
         self.assertNotIn(["pr", "create"], [c[:2] for c in self.gh_calls()])
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
+
+        # 9c. Race AFTER _verify_remote_state returns and immediately before gh pr create runs:
+        #     both feature-branch advance and merge-base advance close the newly created mismatched PR
+        #     automatically so no open PR containing an unreviewed revision remains, and never resolve.
+        for race_kind, fail_close in (
+            ("feature branch advances before create", False),
+            ("merge-base advances before create", False),
+            ("feature branch advances before create with close error", True),
+        ):
+            with self.subTest(race_kind):
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.queue({"title": f"Post-revalidation race ({race_kind})"})
+                self.behave(
+                    shell=(
+                        "echo r1 > r1.txt && git add r1.txt && git commit -qm r1 "
+                        "&& echo r2 > r2.txt && git add r2.txt && git commit -qm r2"
+                    ),
+                    reply="Done.",
+                )
+                self.gh_state(
+                    create_output="https://github.com/example/project/pull/785\n",
+                    **({"fail_close": "HTTP 403: close denied"} if fail_close else {}),
+                )
+                real_gh_9c = worker._gh
+
+                def mutate_right_before_pr_create(cfg_arg, cwd_arg, custody_arg, *gh_args):
+                    if list(gh_args[:2]) == ["pr", "create"]:
+                        head_opt = next((a.split("=", 1)[1] for a in gh_args if a.startswith("--head=")), "")
+                        if "feature branch" in race_kind:
+                            tip = git(origin, "rev-parse", f"refs/heads/{head_opt}")
+                            extra = git(origin, "commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "late unreviewed push")
+                            git(origin, "update-ref", f"refs/heads/{head_opt}", extra)
+                        else:
+                            intermediate = git(origin, "rev-parse", f"refs/heads/{head_opt}^")
+                            git(origin, "update-ref", "refs/heads/main", intermediate)
+                    return real_gh_9c(cfg_arg, cwd_arg, custody_arg, *gh_args)
+
+                with (
+                    self.patch_origin_slug(origin),
+                    mock.patch.object(worker, "_gh", side_effect=mutate_right_before_pr_create),
+                ):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+                self.assertFalse(worker.succeeded(record))
+                self.assertIn("failed head/base/repository verification", record["pr_error"])
+                self.assertNotIn("pr_url", record)
+                self.assertIn(["pr", "close"], [c[:2] for c in self.gh_calls()])
+                gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+                if fail_close:
+                    self.assertIn("failed to close mismatched PR", record["pr_error"])
+                else:
+                    self.assertIn("closed mismatched PR", record["pr_error"])
+                    self.assertEqual(gh_snapshot["created"]["state"], "CLOSED")
+                    self.assertEqual(gh_snapshot["closed_urls"], ["https://github.com/example/project/pull/785"])
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
 
         # 10. Positive case: remote default branch advances AFTER push to an UNRELATED upstream commit
         #     (preserving merge-base == reviewed base) -> fetches missing base commit and resolves cleanly.
