@@ -118,7 +118,7 @@ mode = "workspace"                                # workspace (sandbox writes) |
 # review_cmd = ["/path/to/review-hook"]           # independent review, bound to the saved commit
 # review_families = 2                             # distinct model families that must approve (minimum 2)
 # max_review_retries = 2                          # optional per-route override (needs review_cmd)
-# auto_pr = true                                  # push passing branch to origin and open/reuse a GitHub PR
+# auto_pr = true                                  # push reviewed branch to origin and open/reuse a PR (needs review_cmd)
 # auto_pr_draft = false                           # open auto-created PRs as drafts (needs auto_pr)
 ```
 

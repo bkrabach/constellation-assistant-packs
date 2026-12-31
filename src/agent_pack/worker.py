@@ -52,6 +52,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     import fcntl
@@ -71,6 +72,13 @@ PR_TIMEOUT_S = 120
 PROJECT_RE = re.compile(r"[a-z][a-z0-9_]{1,30}")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
 BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*[/_-]?")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+REPO_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
+PRIVATE_REPO_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)?[A-Za-z0-9][A-Za-z0-9_.-]*[-_]personal(?:\.git)?(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+PR_JSON_FIELDS = "url,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"
 BACKENDS = ("amplifier", "agent-runtime")
 CANCEL_WAIT_S = 30.0
 BLOCKED_RE = re.compile(r"^[\s>#*_`-]*(BLOCKED|NEEDS_HUMAN)\b[*_`]*\s*:", re.MULTILINE)
@@ -292,6 +300,7 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
         need(type(route.auto_pr_draft) is bool, f"route {route.name!r}: auto_pr_draft must be true or false")
         need(not route.auto_pr_draft or route.auto_pr, f"route {route.name!r}: auto_pr_draft needs auto_pr")
         need(not route.auto_pr or route.mode != "read_only", f"route {route.name!r}: auto_pr cannot be used with read_only")
+        need(not route.auto_pr or route.review_cmd, f"route {route.name!r}: auto_pr needs review_cmd")
         need(route.mode in MODES, f"route {route.name!r}: mode must be one of {sorted(MODES)}")
         need(route.backend in BACKENDS, f"route {route.name!r}: backend must be one of {sorted(BACKENDS)}")
         if route.backend == "amplifier":
@@ -999,37 +1008,202 @@ def review_gate(
 # --- auto pull request ------------------------------------------------------
 
 
-def _gh(cfg: WorkerConfig, cwd: Path, *args: str) -> subprocess.CompletedProcess:
-    try:
-        return subprocess.run(
-            [cfg.gh_bin, *args],
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=PR_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        verb = args[0] if args else "gh"
-        raise WorkerError(f"gh {verb} did not run: {exc}") from exc
+def _check_active(custody: subprocess.Popen | None) -> None:
+    if _STOP.is_set():
+        raise Stopped
+    if _custody_lost(custody):
+        raise CustodyLost
 
 
-def _existing_pr_url(cfg: WorkerConfig, repo: Path, branch: str) -> str | None:
-    proc = _gh(cfg, repo, "pr", "list", f"--head={branch}", "--json", "url")
-    if proc.returncode != 0:
-        detail = redact((proc.stderr or proc.stdout).strip())[:400]
-        raise WorkerError(f"gh pr list failed (exit {proc.returncode}): {detail}")
+def _run_interruptible(
+    argv: list[str],
+    *,
+    cwd: Path | str,
+    env: dict[str, str] | None,
+    timeout_s: float,
+    custody: subprocess.Popen | None,
+    label: str,
+) -> tuple[int, str, str]:
+    """Run one subprocess while honoring stop requests and custody loss."""
+    _check_active(custody)
+    deadline = time.monotonic() + timeout_s
+    with tempfile.TemporaryFile("w+", errors="replace") as out, tempfile.TemporaryFile("w+", errors="replace") as err:
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=out, stderr=err, start_new_session=True,
+            )
+        except OSError as exc:
+            raise WorkerError(f"{label} did not run: {exc}") from exc
+        try:
+            while proc.poll() is None:
+                _check_active(custody)
+                if time.monotonic() >= deadline:
+                    raise WorkerError(f"{label} exceeded {timeout_s:g}s")
+                time.sleep(0.05)
+        finally:
+            _kill_tree(proc)
+        out.seek(0)
+        err.seek(0)
+        return proc.returncode, out.read(), err.read()
+
+
+def _github_repo_slug(url: str) -> str | None:
+    """Parse a GitHub/Git-host remote URL into ``owner/repo`` (or ``host/owner/repo``)."""
+    raw = url.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    host = path = ""
+    if "://" in raw:
+        parsed = urlsplit(raw)
+        if parsed.scheme not in ("https", "http", "ssh") or parsed.query or parsed.fragment:
+            return None
+        host = (parsed.hostname or "").lower()
+        path = parsed.path
+    elif "@" in raw and ":" in raw:
+        userinfo, rest = raw.split("@", 1)
+        if not userinfo or "/" in userinfo:
+            return None
+        host_part, path = rest.split(":", 1)
+        host = host_part.lower()
+    else:
+        return None
+    if not host or "." not in host:
+        return None
+    segments = [seg for seg in path.strip("/").split("/") if seg]
+    if len(segments) != 2:
+        return None
+    owner, repo = segments[0], segments[1].removesuffix(".git")
+    if owner in (".", "..") or repo in (".", ".."):
+        return None
+    if not REPO_SEGMENT_RE.fullmatch(owner) or not REPO_SEGMENT_RE.fullmatch(repo):
+        return None
+    return f"{owner}/{repo}" if host == "github.com" else f"{host}/{owner}/{repo}"
+
+
+def _resolve_push_target(cfg: WorkerConfig, route: Route) -> tuple[str, str]:
+    """Resolve and validate the exact push URL and GitHub repo slug for ``origin``."""
+    repo = str(route.repo_path)
+    push_urls = [u.strip() for u in _git("-C", repo, "remote", "get-url", "--push", "--all", "origin", check=False).splitlines() if u.strip()]
+    fetch_urls = [u.strip() for u in _git("-C", repo, "remote", "get-url", "--all", "origin", check=False).splitlines() if u.strip()]
+    if not push_urls:
+        raise WorkerError("repository has no origin push URL")
+    if len(push_urls) != 1:
+        raise WorkerError("origin has multiple push URLs; refusing ambiguous push destination")
+    push_url = push_urls[0]
+    gh_repo = _github_repo_slug(push_url)
+    if not gh_repo:
+        raise WorkerError("cannot derive an unambiguous GitHub repository from origin push URL")
+    forbidden = forbidden_match([*push_urls, *fetch_urls, gh_repo], cfg.forbidden_repos)
+    if forbidden:
+        raise WorkerError(f"origin remote targets a forbidden repository ({forbidden})")
+    for fetch_url in fetch_urls:
+        fetch_slug = _github_repo_slug(fetch_url)
+        if fetch_slug and fetch_slug.casefold() != gh_repo.casefold():
+            raise WorkerError("origin fetch and push URLs point to different repositories")
+    return push_url, gh_repo
+
+
+def _intended_base_branch(repo: str) -> str:
+    ref = _git("-C", repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False)
+    if ref.startswith("origin/"):
+        return ref.removeprefix("origin/")
+    local = _git("-C", repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+    if local:
+        return local
+    raise WorkerError("cannot determine target base branch for pull request")
+
+
+def _check_public_boundary(
+    repo: str, gh_repo: str, base: str, head: str, branch: str, pr_title: str, pr_body: str,
+) -> None:
+    """Block ``-personal`` private-repo references from leaking to non-personal destinations."""
+    repo_name = gh_repo.rsplit("/", 1)[-1].lower()
+    if repo_name.endswith("-personal") or repo_name.endswith("_personal"):
+        return
+    commit_meta = _git("-C", repo, "log", "--format=%an%n%ae%n%cn%n%ce%n%B", f"{base}..{head}")
+    diff_text = _git("-C", repo, "diff", f"{base}..{head}")
+    surfaces = (
+        ("branch name", branch),
+        ("PR title", pr_title),
+        ("PR body", pr_body),
+        ("commit metadata", commit_meta),
+        ("diff content", diff_text),
+    )
+    for label, content in surfaces:
+        if PRIVATE_REPO_RE.search(content):
+            raise WorkerError(f"refusing to publish private (-personal) reference in {label} to public repository {gh_repo}")
+
+
+def _gh(cfg: WorkerConfig, cwd: Path, custody: subprocess.Popen | None, *args: str) -> tuple[int, str, str]:
+    env = {k: v for k, v in os.environ.items() if k != "GH_REPO"}
+    verb = args[0] if args else "gh"
+    return _run_interruptible(
+        [cfg.gh_bin, *args], cwd=cwd, env=env, timeout_s=PR_TIMEOUT_S, custody=custody, label=f"gh {verb}",
+    )
+
+
+def _pr_matches(entry: object, gh_repo: str, branch: str, head: str, base_branch: str) -> str | None:
+    if not isinstance(entry, dict):
+        return None
+    url = entry.get("url")
+    if not isinstance(url, str) or not url.strip().startswith(("https://", "http://")):
+        return None
+    if entry.get("headRefName") != branch or entry.get("headRefOid") != head or entry.get("baseRefName") != base_branch:
+        return None
+    expected_slug = gh_repo.split("/", 1)[1] if gh_repo.count("/") == 2 else gh_repo
+    head_repo = entry.get("headRepository")
+    if not isinstance(head_repo, dict):
+        return None
+    actual = head_repo.get("nameWithOwner")
+    if not isinstance(actual, str) or not actual.strip():
+        head_owner = entry.get("headRepositoryOwner")
+        owner_login = head_owner.get("login") if isinstance(head_owner, dict) else None
+        repo_name = head_repo.get("name")
+        actual = f"{owner_login}/{repo_name}" if isinstance(owner_login, str) and isinstance(repo_name, str) and owner_login and repo_name else ""
+    if actual.strip().casefold() != expected_slug.casefold():
+        return None
+    return url.strip()
+
+
+def _existing_pr_url(
+    cfg: WorkerConfig, repo: Path, gh_repo: str, branch: str, head: str, base_branch: str,
+    custody: subprocess.Popen | None,
+) -> str | None:
+    rc, stdout, stderr = _gh(
+        cfg, repo, custody,
+        "pr", "list", f"--repo={gh_repo}", f"--head={branch}", "--state=open", "--json", PR_JSON_FIELDS,
+    )
+    if rc != 0:
+        raise WorkerError(f"gh pr list failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
     try:
-        entries = json.loads(proc.stdout)
+        entries = json.loads(stdout)
     except ValueError as exc:
         raise WorkerError("gh pr list did not return valid JSON") from exc
     if not isinstance(entries, list):
         raise WorkerError("gh pr list did not return a JSON list")
     for entry in entries:
-        if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].strip():
-            return entry["url"].strip()
+        matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
+        if matched:
+            return matched
     return None
+
+
+def _verify_pr_url(
+    cfg: WorkerConfig, repo: Path, gh_repo: str, url: str, branch: str, head: str, base_branch: str,
+    custody: subprocess.Popen | None,
+) -> str:
+    rc, stdout, stderr = _gh(cfg, repo, custody, "pr", "view", url, f"--repo={gh_repo}", "--json", PR_JSON_FIELDS)
+    if rc != 0:
+        raise WorkerError(f"gh pr view failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+    try:
+        entry = json.loads(stdout)
+    except ValueError as exc:
+        raise WorkerError("gh pr view did not return valid JSON") from exc
+    matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
+    if not matched:
+        raise WorkerError("created PR failed head/base/repository verification")
+    return matched
 
 
 def _extract_pr_url(text: str) -> str | None:
@@ -1046,48 +1220,77 @@ def open_pull_request(
     item: dict,
     branch: str,
     *,
-    head: str = "",
-    reply: str = "",
-    gate: dict | None = None,
+    base: str,
+    head: str,
+    gate: dict,
+    custody: subprocess.Popen | None = None,
 ) -> str:
-    """Push ``branch`` to origin and open (or reuse) a GitHub PR; return the PR URL."""
+    """Push the exact reviewed ``head`` SHA to ``origin`` and open (or reuse) a verified PR."""
+    if not gate.get("passed") or not SHA_RE.fullmatch(head) or not SHA_RE.fullmatch(base):
+        raise WorkerError("refusing to open a pull request without a passing review bound to a commit SHA")
     repo = str(route.repo_path)
-    origin = _git("-C", repo, "remote", "get-url", "origin", check=False)
-    if not origin:
-        raise WorkerError("repository has no origin remote")
-    forbidden = forbidden_match([origin], cfg.forbidden_repos)
-    if forbidden:
-        raise WorkerError(f"origin remote targets a forbidden repository ({forbidden})")
-    if head and _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}") != head:
+    push_url, gh_repo = _resolve_push_target(cfg, route)
+    base_branch = _intended_base_branch(repo)
+    if _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}") != head:
         raise WorkerError("branch moved before push")
+
+    pr_title = redact(item["title"]).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
+    approvals = [redact(str(entry)).strip() for entry in gate.get("approvals", ()) if str(entry).strip()]
+    body_lines = [
+        f"Work item: `{redact(item['id'])}`",
+        f"Branch: `{branch}`",
+        f"Reviewed commit: `{head}`",
+    ]
+    if approvals:
+        body_lines.append(f"Independent review approvals: {', '.join(approvals)}")
+    pr_body = "\n".join(body_lines)
+    _check_public_boundary(repo, gh_repo, base, head, branch, pr_title, pr_body)
+
     push_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    _git("-C", repo, "push", "-u", "origin", f"refs/heads/{branch}:refs/heads/{branch}", env=push_env)
-    if head and _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}") != head:
-        raise WorkerError("branch moved during push")
-    existing = _existing_pr_url(cfg, route.repo_path, branch)
+    push_argv = [
+        "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+        "-C", repo, "push", push_url, f"{head}:refs/heads/{branch}",
+    ]
+    rc, stdout, stderr = _run_interruptible(
+        push_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git push",
+    )
+    if rc != 0:
+        raise WorkerError(f"git push failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+
+    verify_argv = [
+        "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+        "-C", repo, "ls-remote", push_url, f"refs/heads/{branch}",
+    ]
+    rc, stdout, stderr = _run_interruptible(
+        verify_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
+    )
+    if rc != 0 or f"{head}\trefs/heads/{branch}" not in stdout.splitlines():
+        raise WorkerError("remote branch head does not match the reviewed commit after push")
+
+    existing = _existing_pr_url(cfg, route.repo_path, gh_repo, branch, head, base_branch, custody)
     if existing:
         return existing
-    pr_title = redact(item["title"]).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
-    body_lines = [f"Work item: `{item['id']}`", f"Branch: `{branch}`"]
-    if head:
-        body_lines.append(f"Reviewed commit: `{head}`")
-    if gate and gate.get("approvals"):
-        body_lines.append(f"Independent review approvals: {', '.join(gate['approvals'])}")
-    if reply:
-        body_lines.append("")
-        body_lines.append(redact(reply)[:2000])
-    pr_body = "\n".join(body_lines)
-    argv = ["pr", "create", f"--head={branch}", f"--title={pr_title}", f"--body={pr_body}"]
+
+    argv = [
+        "pr", "create",
+        f"--repo={gh_repo}",
+        f"--base={base_branch}",
+        f"--head={branch}",
+        f"--title={pr_title}",
+        f"--body={pr_body}",
+    ]
     if route.auto_pr_draft:
         argv.append("--draft")
-    proc = _gh(cfg, route.repo_path, *argv)
-    if proc.returncode != 0:
-        detail = redact((proc.stderr or proc.stdout).strip())[:400]
-        raise WorkerError(f"gh pr create failed (exit {proc.returncode}): {detail}")
-    url = _extract_pr_url(proc.stdout) or _existing_pr_url(cfg, route.repo_path, branch)
-    if not url:
-        raise WorkerError("gh pr create succeeded but returned no PR URL")
-    return url
+    rc, stdout, stderr = _gh(cfg, route.repo_path, custody, *argv)
+    if rc != 0:
+        raise WorkerError(f"gh pr create failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+    raw_url = _extract_pr_url(stdout)
+    if raw_url:
+        return _verify_pr_url(cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, custody)
+    verified = _existing_pr_url(cfg, route.repo_path, gh_repo, branch, head, base_branch, custody)
+    if not verified:
+        raise WorkerError("gh pr create succeeded but no matching verified PR was found")
+    return verified
 
 
 # --- settlement -------------------------------------------------------------
@@ -1170,22 +1373,20 @@ def _maybe_open_pr(
     saved: str,
     custody: subprocess.Popen,
     *,
-    head: str = "",
-    reply: str = "",
-    gate: dict | None = None,
+    base: str,
+    head: str,
+    gate: dict,
 ) -> tuple[str | None, tuple[str, str] | None]:
     if not route.auto_pr:
         return None, None
-    if _STOP.is_set():
-        raise Stopped
-    if _custody_lost(custody):
-        raise CustodyLost
+    _check_active(custody)
     try:
-        pr_url = open_pull_request(cfg, route, item, saved, head=head, reply=reply, gate=gate)
+        pr_url = open_pull_request(
+            cfg, route, item, saved, base=base, head=head, gate=gate, custody=custody,
+        )
     except WorkerError as exc:
         record["pr_error"] = str(exc)
-        at_head = f" at {head}" if head else ""
-        return None, ("pr_failed", f"AUTO_PR_FAILED: {saved}{at_head}: {exc}")
+        return None, ("pr_failed", f"AUTO_PR_FAILED: {saved} at {head}: {exc}")
     record["pr_url"] = pr_url
     return pr_url, None
 
@@ -1317,12 +1518,6 @@ def _work_item(
         # Only read_only routes can get here with resolve_on_complete; commits still need review.
         if route.resolve_on_complete and not saved:
             return "resolved", reply[:800]
-        if saved:
-            pr_url, pr_failure = _maybe_open_pr(cfg, route, item, record, saved, custody, reply=reply)
-            if pr_failure is not None:
-                return pr_failure
-            if pr_url:
-                return "needs_review", f"NEEDS_REVIEW: {saved} ({pr_url}) \u2014 {reply[:400]}"
         return "needs_review", f"NEEDS_REVIEW: {saved or 'no changes'} \u2014 {reply[:600]}"
     if not saved:
         return "needs_review", f"NEEDS_REVIEW: no changes to review \u2014 {reply[:600]}"
@@ -1330,7 +1525,7 @@ def _work_item(
     if not gate["passed"]:
         return "needs_review", f"REVIEW_FAILED: {saved} at {head}: {gate['detail']}"
     pr_url, pr_failure = _maybe_open_pr(
-        cfg, route, item, record, saved, custody, head=head, reply=reply, gate=gate
+        cfg, route, item, record, saved, custody, base=base, head=head, gate=gate,
     )
     if pr_failure is not None:
         return pr_failure
