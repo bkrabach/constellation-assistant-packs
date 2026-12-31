@@ -1180,7 +1180,10 @@ def _github_repo_slug(url: str) -> str | None:
         return None
     host = path = ""
     if "://" in raw:
-        parsed = urlsplit(raw)
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return None
         if parsed.scheme not in ("https", "ssh") or parsed.query or parsed.fragment:
             return None
         if parsed.scheme == "https" and (parsed.username is not None or parsed.password is not None):
@@ -1211,7 +1214,10 @@ def _github_repo_slug(url: str) -> str | None:
 def _has_http_userinfo(url: str) -> bool:
     if "://" not in url:
         return False
-    parsed = urlsplit(url.strip())
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return False
     return parsed.scheme in ("https", "http") and (parsed.username is not None or parsed.password is not None)
 
 
@@ -1594,6 +1600,39 @@ def _verify_pr_merge_base(
     return _git("-C", repo, "merge-base", "--all", head, target_base_sha).splitlines() == [base]
 
 
+def _verify_remote_state(
+    repo: str,
+    push_url: str,
+    push_env: dict[str, str],
+    base_branch: str,
+    branch: str,
+    head: str,
+    base_verifier,
+    custody: subprocess.Popen | None,
+) -> None:
+    """Verify remote default branch/merge-base AND remote feature branch SHA in a single lookup."""
+    argv = _git_prefix("-C", repo, "ls-remote", "--symref", push_url, "HEAD", f"refs/heads/{branch}")
+    rc, stdout, stderr = _run_interruptible(
+        argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
+    )
+    if rc != 0:
+        raise WorkerError(f"git ls-remote failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+    cur_base_branch = cur_base_sha = cur_branch_sha = ""
+    for line in stdout.splitlines():
+        if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
+            cur_base_branch = line.removeprefix("ref: refs/heads/").removesuffix("\tHEAD").strip()
+        elif line.endswith("\tHEAD"):
+            cur_base_sha = line.split("\t", 1)[0].strip()
+        elif line.endswith(f"\trefs/heads/{branch}"):
+            cur_branch_sha = line.split("\t", 1)[0].strip()
+    if cur_branch_sha != head:
+        raise WorkerError("remote branch head moved away from the reviewed commit")
+    if cur_base_branch != base_branch or not base_verifier(cur_base_sha):
+        raise WorkerError(
+            f"PR merge-base with remote {cur_base_branch or base_branch} changed before PR publication; refusing to publish unreviewed diff"
+        )
+
+
 def _pr_matches(
     entry: object,
     gh_repo: str,
@@ -1609,7 +1648,10 @@ def _pr_matches(
     if not isinstance(url, str):
         return None
     candidate = url.strip()
-    parsed = urlsplit(candidate)
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
     if parsed.scheme != "https" or not parsed.hostname or gh_repo.count("/") != 2:
         return None
     expected_host, expected_owner, expected_repo = gh_repo.split("/", 2)
@@ -1825,20 +1867,18 @@ def open_pull_request(
     existing = _existing_pr_url(
         cfg, route.repo_path, gh_repo, branch, head, base_branch, custody, base_verifier=base_verifier,
     )
-    # Revalidate canonical repository identity and visibility before accepting a reused PR or creating a new one.
+    # Revalidate canonical repository identity/visibility and live remote refs before reuse or creation.
     create_id, create_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
     if create_private != is_private:
         raise WorkerError("origin repository visibility changed before PR creation")
     if create_id != repo_id:
         raise WorkerError("origin repository identity changed before PR creation")
+    _verify_remote_state(repo, push_url, push_env, base_branch, branch, head, base_verifier, custody)
     if existing:
-        return existing
-
-    pre_create_branch, pre_create_base_sha = _resolve_remote_base(repo, push_url, push_env, custody)
-    if pre_create_branch != base_branch or not base_verifier(pre_create_base_sha):
-        raise WorkerError(
-            f"PR merge-base with remote {pre_create_branch} changed before PR creation; refusing to publish unreviewed diff"
+        return _verify_pr_url(
+            cfg, route.repo_path, gh_repo, existing, branch, head, base_branch, custody, base_verifier=base_verifier,
         )
+
     if not (create_private and gh_repo.rsplit("/", 1)[-1].casefold().endswith("-personal")):
         if any(_has_private_repo_ref(val) for val in (pr_title, pr_body)):
             raise WorkerError(f"refusing to publish private (-personal) reference in PR metadata to {gh_repo}")

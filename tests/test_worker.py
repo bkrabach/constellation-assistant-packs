@@ -216,6 +216,8 @@ if args[:2] == ["pr", "list"]:
         sys.exit(1)
     entries = []
     branch = opt("--head=")
+    state["last_list_branch"] = branch
+    state_path.write_text(json.dumps(state))
     repo_slug = opt("--repo=")
     for entry in state.get("existing", []):
         row = dict(entry)
@@ -254,7 +256,20 @@ if args[:2] == ["pr", "view"]:
     if state.get("fail_view"):
         sys.stderr.write(state["fail_view"])
         sys.exit(1)
+    view_url = args[2] if len(args) > 2 else ""
+    repo_slug = opt("--repo=")
     view_payload = dict(state.get("created") or {})
+    if not view_payload:
+        for entry in state.get("existing", []):
+            if entry.get("url") == view_url:
+                view_payload = dict(entry)
+                if view_payload.get("headRefName") == "$BRANCH":
+                    view_payload["headRefName"] = state.get("last_list_branch", "")
+                if view_payload.get("headRefOid") == "$ORIGIN_HEAD":
+                    view_payload["headRefOid"] = origin_head(view_payload.get("headRefName") or "")
+                if view_payload.get("headRepository") == "$REPO":
+                    view_payload["headRepository"] = {"nameWithOwner": owner_repo(repo_slug)}
+                break
     if "baseRefName" in view_payload:
         view_payload["baseRefOid"] = origin_head(view_payload["baseRefName"])
     view_payload.update(state.get("view_override") or {})
@@ -1648,7 +1663,10 @@ print(json.dumps({
             record = self.run_once(gh_bin=str(self.gh), route=route)
         self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
         self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/77")
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"]])
+        self.assertEqual(
+            [c[:2] for c in self.gh_calls()],
+            [["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "view"]],
+        )
         self.assert_clean()
 
         # 2. Mismatched existing PRs (fork repo, stale head, wrong base, wrong host, wrong base repo, closed/merged) fail closed.
@@ -2490,10 +2508,12 @@ print(json.dumps({
 
         # 9. Remote default branch advances AFTER push to an intermediate commit shared with head:
         #    - during gh pr list (reuse or create): blocks BEFORE gh pr create is ever invoked;
+        #    - during post-list gh repo view (reuse): blocks BEFORE accepting reused PR;
         #    - during gh pr view (after create): post-creation verification still blocks without resolving.
         for mode, move_on_cmd, expect_create, expected_err in (
-            ("reuse", ["pr", "list"], False, "changed before PR creation"),
-            ("create-pre-check", ["pr", "list"], False, "changed before PR creation"),
+            ("reuse", ["pr", "list"], False, "changed before PR publication"),
+            ("reuse-post-list-repo-view", ["repo", "view", 3], False, "changed before PR publication"),
+            ("create-pre-check", ["pr", "list"], False, "changed before PR publication"),
             ("create-post-check", ["pr", "view"], True, "failed head/base/repository verification"),
         ):
             with self.subTest(f"remote base moves to intermediate commit ({mode})"):
@@ -2515,17 +2535,24 @@ print(json.dumps({
                     "baseRefName": "main",
                     "baseRefOid": "$ORIGIN_BASE",
                     "headRepository": "$REPO",
-                }] if mode == "reuse" else []
+                }] if mode.startswith("reuse") else []
                 self.gh_state(existing=existing_entries, create_output="https://github.com/example/project/pull/782\n")
                 real_gh = worker._gh
                 current_branch = ""
+                repo_view_count = 0
 
                 def advance_origin_main_to_parent(cfg_arg, cwd_arg, custody_arg, *gh_args):
-                    nonlocal current_branch
+                    nonlocal current_branch, repo_view_count
                     head_opt = next((a.split("=", 1)[1] for a in gh_args if a.startswith("--head=")), "")
                     if head_opt:
                         current_branch = head_opt
-                    if list(gh_args[:2]) == move_on_cmd and current_branch:
+                    if list(gh_args[:2]) == ["repo", "view"]:
+                        repo_view_count += 1
+                    should_move = (
+                        (len(move_on_cmd) == 2 and list(gh_args[:2]) == move_on_cmd)
+                        or (len(move_on_cmd) == 3 and list(gh_args[:2]) == move_on_cmd[:2] and repo_view_count == move_on_cmd[2])
+                    )
+                    if should_move and current_branch:
                         intermediate = git(origin, "rev-parse", f"refs/heads/{current_branch}^")
                         git(origin, "update-ref", "refs/heads/main", intermediate)
                     return real_gh(cfg_arg, cwd_arg, custody_arg, *gh_args)
@@ -2543,6 +2570,35 @@ print(json.dumps({
                 self.assertEqual(["pr", "create"] in [c[:2] for c in self.gh_calls()], expect_create)
                 self.assertNotIn("resolve", self.tracker_state()[1])
                 self.assert_clean()
+
+        # 9b. Concurrent remote feature branch advance during gh pr list blocks BEFORE gh pr create is invoked.
+        git(origin, "update-ref", "refs/heads/main", self.head)
+        self.queue({"title": "Remote feature branch moves during pr list"})
+        self.behave(shell="echo ok9b > ok9b.txt && git add ok9b.txt && git commit -qm ok9b", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/784\n")
+        real_gh_9b = worker._gh
+
+        def advance_remote_feature_branch(cfg_arg, cwd_arg, custody_arg, *gh_args):
+            res = real_gh_9b(cfg_arg, cwd_arg, custody_arg, *gh_args)
+            if list(gh_args[:2]) == ["pr", "list"]:
+                head_opt = next((a.split("=", 1)[1] for a in gh_args if a.startswith("--head=")), "")
+                tip = git(origin, "rev-parse", f"refs/heads/{head_opt}")
+                extra = git(origin, "commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "unreviewed concurrent push")
+                git(origin, "update-ref", f"refs/heads/{head_opt}", extra)
+            return res
+
+        with (
+            self.patch_origin_slug(origin),
+            mock.patch.object(worker, "_gh", side_effect=advance_remote_feature_branch),
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("remote branch head moved away from the reviewed commit", record["pr_error"])
+        self.assertNotIn("pr_url", record)
+        self.assertNotIn(["pr", "create"], [c[:2] for c in self.gh_calls()])
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
 
         # 10. Positive case: remote default branch advances AFTER push to an UNRELATED upstream commit
         #     (preserving merge-base == reviewed base) -> fetches missing base commit and resolves cleanly.
