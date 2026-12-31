@@ -1151,6 +1151,37 @@ print(json.dumps({
                 self.assertEqual(record["head_sha"], git(self.repo, "rev-parse", record["branch"]))
                 self.assert_clean()
 
+        # Concurrent branch advance between _commit_state and rollback CAS preserves the newer branch tip.
+        counter = self.root / "review-count-cas"
+        self.queue({})
+        self.behave(turns=[
+            {"shell": "echo v1 > fix.txt", "reply": "v1"},
+            {"sleep": 1.1, "reply": "Changed nothing."},
+        ])
+        route = "resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(reject_body % str(counter))
+        real_commit_state = worker._commit_state
+        calls_seen = 0
+        concurrent_sha = ""
+
+        def advance_branch_on_second_state(repo_str: str, branch_name: str, item_id: str):
+            nonlocal calls_seen, concurrent_sha
+            res = real_commit_state(repo_str, branch_name, item_id)
+            calls_seen += 1
+            if calls_seen == 2:
+                # Simulate another writer advancing refs/heads/<branch> right before CAS rollback runs.
+                concurrent_sha = git(self.repo, "commit-tree", f"{res[0]}^{{tree}}", "-p", res[0], "-m", "concurrent work")
+                git(self.repo, "update-ref", f"refs/heads/{branch_name}", concurrent_sha)
+            return res
+
+        with mock.patch.object(worker, "_commit_state", side_effect=advance_branch_on_second_state):
+            record = self.run_once(route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("needs_review", "blocked"))
+        self.assertIn("moved during retry 1 rollback", record["reason"])
+        self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{record['branch']}"), concurrent_sha)
+        self.assertEqual(record["head_sha"], concurrent_sha)
+        self.assertNotIn("review", record)
+        self.assert_clean()
+
     def test_review_retry_skips_non_retryable_review_failures_and_respects_blocker(self) -> None:
         # Crash, missing family, or operational/unknown verdicts must not trigger coding retries.
         for name, body in (
@@ -1702,25 +1733,31 @@ print(json.dumps({
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         self.assert_clean()
 
-        # 4. Newly introduced Git LFS pointer blob fails closed before push (hooks are disabled so objects are not uploaded).
-        self.queue({"title": "Refuse unverified Git LFS pointer"})
-        self.behave(
-            shell=(
-                "printf 'version https://git-lfs.github.com/spec/v1\\n"
-                "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\\n"
-                "size 12345\\n' > model.bin && git add model.bin && git commit -qm lfs"
-            ),
-            reply="Done.",
-        )
-        self.gh_state()
-        with self.patch_origin_slug(origin, "github.com/example/project"):
-            record = self.run_once(gh_bin=str(self.gh), route=route)
-        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
-        self.assertFalse(worker.succeeded(record))
-        self.assertIn("Git LFS pointer", record["pr_error"])
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
-        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
-        self.assert_clean()
+        # 4. Newly introduced Git LFS pointer blobs (canonical, legacy Hawser, CRLF/BOM/reordered) fail closed before push.
+        oid = "sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393"
+        for name, payload in (
+            ("canonical v1", f"version https://git-lfs.github.com/spec/v1\noid {oid}\nsize 12345\n".encode()),
+            ("legacy hawser", f"version https://hawser.github.com/spec/v1\noid {oid}\nsize 12345\n".encode()),
+            ("crlf bom reordered", b"\xef\xbb\xbf" + f"oid {oid}\r\nversion https://git-lfs.github.com/spec/v1\r\nsize 12345\r\n".encode()),
+        ):
+            with self.subTest(f"lfs {name}"):
+                self.queue({"title": f"Refuse Git LFS pointer ({name})"})
+                self.behave(
+                    shell=(
+                        f"{sys.executable} -c \"open('model.bin', 'wb').write({payload!r})\" "
+                        "&& git add model.bin && git commit -qm lfs"
+                    ),
+                    reply="Done.",
+                )
+                self.gh_state()
+                with self.patch_origin_slug(origin, "github.com/example/project"):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+                self.assertFalse(worker.succeeded(record))
+                self.assertIn("Git LFS pointer", record["pr_error"])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+                self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+                self.assert_clean()
 
     def test_auto_pr_refuses_unpushed_local_commits_and_non_default_local_branch(self) -> None:
         origin = self.add_bare_origin()

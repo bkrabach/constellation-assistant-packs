@@ -78,7 +78,11 @@ REPO_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 PRIVATE_SUFFIX_RE = re.compile(r"[-_]personal(?![A-Za-z0-9])", re.IGNORECASE)
 PR_JSON_FIELDS = "url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"
 REJECTION_VERDICTS = frozenset({"request_changes", "reject", "rejected", "changes_requested"})
-LFS_POINTER_HEADER = b"version https://git-lfs.github.com/spec/v1\n"
+LFS_VERSION_PREFIXES = (
+    "https://git-lfs.github.com/spec/",
+    "https://hawser.github.com/spec/",
+    "https://git-media.io/v/",
+)
 BACKENDS = ("amplifier", "agent-runtime")
 CANCEL_WAIT_S = 30.0
 BLOCKED_RE = re.compile(r"^[\s>#*_`-]*(BLOCKED|NEEDS_HUMAN)\b[*_`]*\s*:", re.MULTILINE)
@@ -1242,7 +1246,15 @@ def _has_secret(text: str) -> bool:
 
 
 def _is_lfs_pointer(data: bytes) -> bool:
-    return len(data) <= 1024 and data.startswith(LFS_POINTER_HEADER) and b"\noid sha256:" in data
+    if len(data) > 4096 or b"\0" in data:
+        return False
+    text = data.removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="ignore").replace("\r\n", "\n")
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        if " " in line:
+            key, val = line.split(" ", 1)
+            fields.setdefault(key, val.strip())
+    return fields.get("version", "").startswith(LFS_VERSION_PREFIXES) and fields.get("oid", "").startswith("sha256:")
 
 
 def _verify_canonical_repo(
@@ -1827,9 +1839,23 @@ def _work_item(
                 )
                 if new_state[0] == state[0] or same_snapshot:
                     if same_snapshot and new_state[0] != state[0]:
-                        _git("-C", repo, "update-ref", f"refs/heads/{saved}", state[0])
-                        record["head_sha"] = state[0]
-                        record["review"] = gate
+                        cas = subprocess.run(
+                            _git_prefix("-C", repo, "update-ref", f"refs/heads/{saved}", state[0], new_state[0]),
+                            capture_output=True, text=True, errors="replace", timeout=60,
+                        )
+                        if cas.returncode == 0:
+                            record["head_sha"] = state[0]
+                            record["review"] = gate
+                        else:
+                            current_head = _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{saved}", check=False)
+                            if current_head:
+                                record["head_sha"] = current_head
+                            record.pop("review", None)
+                            early = (
+                                "needs_review",
+                                f"REVIEW_FAILED: {saved} moved during retry {retries_used} rollback; preserving current branch",
+                            )
+                            break
                     early = (
                         "needs_review",
                         f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} produced no new commit): {gate['detail']}",
