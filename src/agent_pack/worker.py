@@ -126,6 +126,10 @@ class Unconfirmed(Exception):
     """An Amplifier session may still be working in the checkout."""
 
 
+class _InvalidPushTarget(WorkerError):
+    """The configured auto-PR target is invalid, forbidden, or redirected."""
+
+
 # Set by SIGTERM/SIGINT. Only the model turn and the idle wait react to it, so cleanup is never cut off.
 _STOP = threading.Event()
 
@@ -1085,20 +1089,20 @@ def _resolve_push_target(cfg: WorkerConfig, route: Route) -> tuple[str, str]:
     push_urls = [u.strip() for u in _git("-C", repo, "remote", "get-url", "--push", "--all", "origin", check=False).splitlines() if u.strip()]
     fetch_urls = [u.strip() for u in _git("-C", repo, "remote", "get-url", "--all", "origin", check=False).splitlines() if u.strip()]
     if not push_urls:
-        raise WorkerError("repository has no origin push URL")
+        raise _InvalidPushTarget("repository has no origin push URL")
     if len(push_urls) != 1:
-        raise WorkerError("origin has multiple push URLs; refusing ambiguous push destination")
+        raise _InvalidPushTarget("origin has multiple push URLs; refusing ambiguous push destination")
     push_url = push_urls[0]
     gh_repo = _github_repo_slug(push_url)
     if not gh_repo:
-        raise WorkerError("cannot derive an unambiguous GitHub repository from origin push URL")
+        raise _InvalidPushTarget("cannot derive an unambiguous GitHub repository from origin push URL")
     forbidden = forbidden_match([*push_urls, *fetch_urls, gh_repo], cfg.forbidden_repos)
     if forbidden:
-        raise WorkerError(f"origin remote targets a forbidden repository ({forbidden})")
+        raise _InvalidPushTarget(f"origin remote targets a forbidden repository ({forbidden})")
     for fetch_url in fetch_urls:
         fetch_slug = _github_repo_slug(fetch_url)
         if fetch_slug and fetch_slug.casefold() != gh_repo.casefold():
-            raise WorkerError("origin fetch and push URLs point to different repositories")
+            raise _InvalidPushTarget("origin fetch and push URLs point to different repositories")
     return push_url, gh_repo
 
 
@@ -1131,10 +1135,9 @@ def _commit_exists(repo: str, sha: str) -> bool:
         raise WorkerError(f"git cat-file did not finish: {exc}") from exc
 
 
-def _resolve_remote_base(
+def _advertise_remote_head(
     repo: str, push_url: str, push_env: dict[str, str], custody: subprocess.Popen | None,
 ) -> tuple[str, str]:
-    """Return ``(base_branch, remote_base_sha)`` for the remote's default branch, fetching if needed."""
     argv = [
         "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
         "-C", repo, "ls-remote", "--symref", push_url, "HEAD",
@@ -1154,6 +1157,14 @@ def _resolve_remote_base(
                 remote_sha = candidate
     if not base_branch or not remote_sha:
         raise WorkerError("cannot determine remote default base branch and tip SHA")
+    return base_branch, remote_sha
+
+
+def _resolve_remote_base(
+    repo: str, push_url: str, push_env: dict[str, str], custody: subprocess.Popen | None,
+) -> tuple[str, str]:
+    """Return ``(base_branch, remote_base_sha)`` for the remote's default branch without trusting FETCH_HEAD."""
+    base_branch, remote_sha = _advertise_remote_head(repo, push_url, push_env, custody)
     if not _commit_exists(repo, remote_sha):
         fetch_argv = [
             "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
@@ -1165,10 +1176,11 @@ def _resolve_remote_base(
         )
         if rc != 0:
             raise WorkerError(f"git fetch {base_branch} failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
-        fetched = _git("-C", repo, "rev-parse", "--verify", "FETCH_HEAD")
-        if not SHA_RE.fullmatch(fetched):
-            raise WorkerError("fetched remote base did not resolve to a valid commit SHA")
-        remote_sha = fetched
+        if not _commit_exists(repo, remote_sha):
+            new_branch, new_sha = _advertise_remote_head(repo, push_url, push_env, custody)
+            if new_branch != base_branch or not _commit_exists(repo, new_sha):
+                raise WorkerError(f"remote base commit {remote_sha[:12]} is unavailable locally after fetch")
+            remote_sha = new_sha
     return base_branch, remote_sha
 
 
@@ -1181,7 +1193,7 @@ def _has_private_repo_ref(text: str) -> bool:
             idx -= 1
         if idx >= floor and text[idx].isascii() and text[idx].isalnum():
             return True
-        floor = match.end()
+        floor = match.start()
     return False
 
 
@@ -1208,9 +1220,9 @@ def _has_secret(text: str) -> bool:
 
 def _verify_canonical_repo(
     cfg: WorkerConfig, repo: Path, gh_repo: str, custody: subprocess.Popen | None,
-) -> bool:
-    """Verify canonical GitHub repo identity before pushing; return whether the repo is private."""
-    rc, stdout, stderr = _gh(cfg, repo, custody, "repo", "view", gh_repo, "--json", "nameWithOwner,url,isPrivate")
+) -> tuple[str, bool]:
+    """Verify canonical GitHub repo identity before pushing; return ``(repo_id, is_private)``."""
+    rc, stdout, stderr = _gh(cfg, repo, custody, "repo", "view", gh_repo, "--json", "id,nameWithOwner,url,isPrivate")
     if rc != 0:
         raise WorkerError(f"gh repo view failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
     try:
@@ -1219,19 +1231,27 @@ def _verify_canonical_repo(
         raise WorkerError("gh repo view did not return valid JSON") from exc
     if not isinstance(info, dict):
         raise WorkerError("gh repo view did not return a JSON object")
+    repo_id = info.get("id")
     name_with_owner, canonical_url, is_private = info.get("nameWithOwner"), info.get("url"), info.get("isPrivate")
-    if not isinstance(name_with_owner, str) or not isinstance(canonical_url, str) or type(is_private) is not bool:
+    if (
+        not isinstance(repo_id, (str, int))
+        or isinstance(repo_id, bool)
+        or not str(repo_id).strip()
+        or not isinstance(name_with_owner, str)
+        or not isinstance(canonical_url, str)
+        or type(is_private) is not bool
+    ):
         raise WorkerError("gh repo view returned incomplete repository identity metadata")
     canonical_slug = _github_repo_slug(canonical_url)
     expected_owner_repo = gh_repo.split("/", 1)[1] if gh_repo.count("/") == 2 else ""
     if not canonical_slug or canonical_slug.casefold() != gh_repo.casefold():
-        raise WorkerError("origin repository identity does not match canonical GitHub repository")
+        raise _InvalidPushTarget("origin repository identity does not match canonical GitHub repository")
     if name_with_owner.strip().casefold() != expected_owner_repo.casefold():
-        raise WorkerError("origin repository name does not match canonical GitHub repository")
+        raise _InvalidPushTarget("origin repository name does not match canonical GitHub repository")
     forbidden = forbidden_match([canonical_slug, name_with_owner], cfg.forbidden_repos)
     if forbidden:
-        raise WorkerError(f"canonical repository targets a forbidden repository ({forbidden})")
-    return is_private
+        raise _InvalidPushTarget(f"canonical repository targets a forbidden repository ({forbidden})")
+    return str(repo_id).strip(), is_private
 
 
 def _scan_commit_blobs(
@@ -1351,25 +1371,16 @@ def _check_publication_boundaries(
     _scan_commit_blobs(repo, commits, gh_repo, check_private_names=check_private_names, custody=custody)
 
 
-def _preflight_auto_pr(cfg: WorkerConfig, route: Route, custody: subprocess.Popen | None) -> None:
-    """Verify canonical auto-PR target before cloning or modifying the local repository."""
+def _preflight_auto_pr(
+    cfg: WorkerConfig, route: Route, custody: subprocess.Popen | None,
+) -> tuple[str, str, str, bool]:
+    """Verify and pin canonical auto-PR target ``(push_url, gh_repo, repo_id, is_private)`` before cloning."""
     try:
-        _, gh_repo = _resolve_push_target(cfg, route)
-        _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
-    except WorkerError as exc:
-        if any(
-            marker in str(exc)
-            for marker in (
-                "forbidden repository",
-                "canonical GitHub repository",
-                "multiple push URLs",
-                "different repositories",
-                "unambiguous GitHub",
-                "no origin push URL",
-            )
-        ):
-            raise Refused(str(exc)) from exc
-        raise
+        push_url, gh_repo = _resolve_push_target(cfg, route)
+        repo_id, is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
+    except _InvalidPushTarget as exc:
+        raise Refused(str(exc)) from exc
+    return push_url, gh_repo, repo_id, is_private
 
 
 def _gh(cfg: WorkerConfig, cwd: Path, custody: subprocess.Popen | None, *args: str) -> tuple[int, str, str]:
@@ -1471,6 +1482,7 @@ def open_pull_request(
     base: str,
     head: str,
     gate: dict,
+    expected_target: tuple[str, str, str, bool] | None = None,
     custody: subprocess.Popen | None = None,
 ) -> str:
     """Push the exact reviewed ``head`` SHA to ``origin`` and open (or reuse) a verified PR."""
@@ -1489,7 +1501,16 @@ def open_pull_request(
         raise WorkerError(
             f"reviewed base {base[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})"
         )
-    is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
+    repo_id, is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
+    if expected_target is not None:
+        exp_url, exp_repo, exp_id, exp_private = expected_target
+        if (
+            push_url != exp_url
+            or gh_repo.casefold() != exp_repo.casefold()
+            or repo_id != exp_id
+            or is_private != exp_private
+        ):
+            raise WorkerError("origin repository identity changed during worker execution")
 
     pr_title = redact(item["title"]).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
     approvals = [redact(str(entry)).strip() for entry in gate.get("approvals", ()) if str(entry).strip()]
@@ -1646,13 +1667,22 @@ def _maybe_open_pr(
     base: str,
     head: str,
     gate: dict,
+    expected_target: tuple[str, str, str, bool] | None = None,
 ) -> tuple[str | None, tuple[str, str] | None]:
     if not route.auto_pr:
         return None, None
     _check_active(custody)
     try:
         pr_url = open_pull_request(
-            cfg, route, item, saved, base=base, head=head, gate=gate, custody=custody,
+            cfg,
+            route,
+            item,
+            saved,
+            base=base,
+            head=head,
+            gate=gate,
+            expected_target=expected_target,
+            custody=custody,
         )
     except WorkerError as exc:
         record["pr_error"] = str(exc)
@@ -1725,10 +1755,11 @@ def _work_item(
     saved: str | None = None
     reply = ""
     early: tuple[str, str] | None = None
+    expected_target: tuple[str, str, str, bool] | None = None
 
     try:
         if route.auto_pr:
-            _preflight_auto_pr(cfg, route, custody)
+            expected_target = _preflight_auto_pr(cfg, route, custody)
         base = prepare_checkout(cfg, route, checkout)
         turn = run_turn(build_prompt(cfg, route, item))
         saved, _ = save_checkout()
@@ -1797,7 +1828,7 @@ def _work_item(
     if not gate["passed"]:
         return "needs_review", f"REVIEW_FAILED: {saved} at {head}: {gate['detail']}"
     pr_url, pr_failure = _maybe_open_pr(
-        cfg, route, item, record, saved, custody, base=base, head=head, gate=gate,
+        cfg, route, item, record, saved, custody, base=base, head=head, gate=gate, expected_target=expected_target,
     )
     if pr_failure is not None:
         return pr_failure

@@ -193,6 +193,7 @@ if args[:2] == ["repo", "view"]:
     nwo = owner_repo(slug)
     host = slug.split("/", 1)[0] if slug.count("/") == 2 else "github.com"
     default_repo = {
+        "id": f"R_{nwo}",
         "nameWithOwner": nwo,
         "url": f"https://{host}/{nwo}",
         "isPrivate": nwo.rsplit("/", 1)[-1].lower().endswith("-personal"),
@@ -1341,6 +1342,18 @@ print(json.dumps({
             ("dot-prefixed private PR title", {"title": "Update .ops-personal config"},
              "echo clean > ok.txt && git add ok.txt && git commit -qm ok",
              "", APPROVE_ALL),
+            ("repeated-suffix PR title", {"title": "Sync org/-personal-personal"},
+             "echo clean > ok.txt && git add ok.txt && git commit -qm ok",
+             "", APPROVE_ALL),
+            ("repeated-suffix filename", {"title": "Clean"},
+             "echo clean > -personal-personal.txt && git add -- -personal-personal.txt && git commit -qm ok",
+             "", APPROVE_ALL),
+            ("repeated-suffix commit message", {"title": "Clean"},
+             "echo clean > ok.txt && git add ok.txt && git commit -qm 'from org/-personal-personal'",
+             "", APPROVE_ALL),
+            ("repeated-suffix blob content", {"title": "Clean"},
+             "echo 'org/-personal-personal' > ok.txt && git add ok.txt && git commit -qm ok",
+             "", APPROVE_ALL),
             ("binary blob private name", {"title": "Clean"}, (
                 f"{sys.executable} -c \"open('blob.bin', 'wb').write(b'\\x00\\x01\\xfforg/ops-personal\\x00')\" "
                 "&& git add blob.bin && git commit -qm bin"
@@ -1482,6 +1495,40 @@ print(json.dumps({
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         self.assert_clean()
 
+        # 1c. Origin retargeted mid-run to another independently valid repo sharing base history -> neither receives push.
+        fork_origin = self.root / "fork-origin.git"
+        subprocess.run(["git", "init", "--bare", "--quiet", "--initial-branch=main", str(fork_origin)], check=True)
+        git(self.repo, "push", "--quiet", str(fork_origin), "main:refs/heads/main")
+        self.queue({"title": "Origin swapped mid-run to valid fork"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state()
+        real_slug = worker._github_repo_slug
+        real_review = worker.review_gate
+
+        def swap_origin_during_review(*args, **kwargs):
+            git(self.repo, "remote", "set-url", "origin", str(fork_origin))
+            return real_review(*args, **kwargs)
+
+        def dual_slug(url: str) -> str | None:
+            if url == str(origin):
+                return "github.com/example/project"
+            if url == str(fork_origin):
+                return "github.com/other/fork-project"
+            return real_slug(url)
+
+        with (
+            mock.patch.object(worker, "_github_repo_slug", side_effect=dual_slug),
+            mock.patch.object(worker, "review_gate", side_effect=swap_origin_during_review),
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        git(self.repo, "remote", "set-url", "origin", str(origin))
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("changed during worker execution", record["pr_error"])
+        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+        self.assertEqual(git(fork_origin, "branch", "--format=%(refname:short)"), "main")
+        self.assert_clean()
+
         # 2. Committed secrets (even removed in a later commit, in raw commit header, or on a private -personal repo) block pre-push.
         secret = "ghp_SecretTokenValue1234567890"
         for name, slug, shell in (
@@ -1574,6 +1621,36 @@ print(json.dumps({
         self.assertEqual((record["outcome"], record["item_state"]), ("resolved", "resolved"))
         self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/66")
         self.assertEqual(git(origin, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+        self.assert_clean()
+
+        # 4. Concurrent fetch overwriting FETCH_HEAD after missing remote base fetch cannot bypass ancestry check.
+        # Advance origin/main to a new commit missing locally AND add an unpushed local commit on self.repo main.
+        (other / "upstream2.txt").write_text("upstream2\n")
+        git(other, "add", "upstream2.txt")
+        git(other, "commit", "--quiet", "-m", "upstream2")
+        git(other, "push", "--quiet", "origin", "main")
+        (self.repo / "unpushed.txt").write_text("unpushed\n")
+        git(self.repo, "add", "unpushed.txt")
+        git(self.repo, "commit", "--quiet", "-m", "unpushed local")
+        unpushed_head = git(self.repo, "rev-parse", "HEAD")
+        self.queue({"title": "Concurrent FETCH_HEAD clobber"})
+        self.behave(shell="echo ok4 > ok4.txt && git add ok4.txt && git commit -qm ok4", reply="Done.")
+        self.gh_state()
+        real_run = worker._run_interruptible
+
+        def clobber_fetch_head(argv, **kwargs):
+            res = real_run(argv, **kwargs)
+            if argv[0] == "git" and "fetch" in argv:
+                (self.repo / ".git" / "FETCH_HEAD").write_text(f"{unpushed_head}\t\tbranch 'main' of origin\n")
+            return res
+
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=clobber_fetch_head):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        git(self.repo, "reset", "--hard", "--quiet", self.head)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("not reachable from remote main", record["pr_error"])
+        self.assertNotIn(record["branch"], git(origin, "branch", "--format=%(refname:short)").splitlines())
         self.assert_clean()
 
     def test_auto_pr_does_not_push_annotated_tags_or_recurse_submodules(self) -> None:
