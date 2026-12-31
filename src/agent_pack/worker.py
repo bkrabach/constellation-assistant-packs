@@ -76,7 +76,7 @@ BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*[/_
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REPO_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 PRIVATE_REPO_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)?[A-Za-z0-9][A-Za-z0-9_.-]*[-_]personal(?![A-Za-z0-9])",
+    r"[A-Za-z0-9][A-Za-z0-9._-]*[-_]personal(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 PR_JSON_FIELDS = "url,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"
@@ -1050,7 +1050,7 @@ def _run_interruptible(
 
 
 def _github_repo_slug(url: str) -> str | None:
-    """Parse a GitHub/Git-host remote URL into ``owner/repo`` (or ``host/owner/repo``)."""
+    """Parse a GitHub/Git-host remote URL into host-qualified ``host/owner/repo``."""
     raw = url.strip()
     if not raw or any(ch.isspace() for ch in raw):
         return None
@@ -1079,7 +1079,7 @@ def _github_repo_slug(url: str) -> str | None:
         return None
     if not REPO_SEGMENT_RE.fullmatch(owner) or not REPO_SEGMENT_RE.fullmatch(repo):
         return None
-    return f"{owner}/{repo}" if host == "github.com" else f"{host}/{owner}/{repo}"
+    return f"{host}/{owner}/{repo}"
 
 
 def _resolve_push_target(cfg: WorkerConfig, route: Route) -> tuple[str, str]:
@@ -1112,7 +1112,10 @@ def _is_ancestor(repo: str, ancestor: str, descendant: str) -> bool:
         "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
         "-C", repo, "merge-base", "--is-ancestor", ancestor, descendant,
     ]
-    proc = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=60)
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WorkerError(f"git merge-base did not finish: {exc}") from exc
     if proc.returncode == 0:
         return True
     if proc.returncode == 1:
@@ -1125,7 +1128,10 @@ def _commit_exists(repo: str, sha: str) -> bool:
         "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
         "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}",
     ]
-    return subprocess.run(command, capture_output=True, timeout=60).returncode == 0
+    try:
+        return subprocess.run(command, capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WorkerError(f"git cat-file did not finish: {exc}") from exc
 
 
 def _resolve_remote_base(
@@ -1193,7 +1199,10 @@ def _scan_commit_blobs(repo: str, commits: list[str], gh_repo: str) -> None:
             size_text = _git("-C", repo, "cat-file", "-s", new_sha)
             if not size_text.isdigit() or int(size_text) > MAX_PUBLIC_BLOB_BYTES:
                 raise WorkerError("refusing to publish uninspectable large blob to public repository")
-            proc = subprocess.run([*git_prefix, "cat-file", "blob", new_sha], capture_output=True, timeout=60)
+            try:
+                proc = subprocess.run([*git_prefix, "cat-file", "blob", new_sha], capture_output=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise WorkerError(f"could not read blob {new_sha[:12]}: {exc}") from exc
             if proc.returncode != 0:
                 raise WorkerError(f"could not read blob {new_sha[:12]} for public boundary check")
             if PRIVATE_REPO_RE.search(proc.stdout.decode("utf-8", errors="replace")):
@@ -1236,7 +1245,7 @@ def _check_public_boundary(
 
 
 def _gh(cfg: WorkerConfig, cwd: Path, custody: subprocess.Popen | None, *args: str) -> tuple[int, str, str]:
-    env = {k: v for k, v in os.environ.items() if k != "GH_REPO"}
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GH_HOST")}
     verb = args[0] if args else "gh"
     return _run_interruptible(
         [cfg.gh_bin, *args], cwd=cwd, env=env, timeout_s=PR_TIMEOUT_S, custody=custody, label=f"gh {verb}",
@@ -1247,11 +1256,20 @@ def _pr_matches(entry: object, gh_repo: str, branch: str, head: str, base_branch
     if not isinstance(entry, dict):
         return None
     url = entry.get("url")
-    if not isinstance(url, str) or not url.strip().startswith(("https://", "http://")):
+    if not isinstance(url, str):
+        return None
+    candidate = url.strip()
+    parsed = urlsplit(candidate)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname or gh_repo.count("/") != 2:
+        return None
+    expected_host, expected_owner, expected_repo = gh_repo.split("/", 2)
+    expected_slug = f"{expected_owner}/{expected_repo}"
+    if parsed.hostname.lower() != expected_host.lower():
+        return None
+    if not parsed.path.lower().startswith(f"/{expected_slug.lower()}/pull/"):
         return None
     if entry.get("headRefName") != branch or entry.get("headRefOid") != head or entry.get("baseRefName") != base_branch:
         return None
-    expected_slug = gh_repo.split("/", 1)[1] if gh_repo.count("/") == 2 else gh_repo
     head_repo = entry.get("headRepository")
     if not isinstance(head_repo, dict):
         return None
@@ -1263,7 +1281,7 @@ def _pr_matches(entry: object, gh_repo: str, branch: str, head: str, base_branch
         actual = f"{owner_login}/{repo_name}" if isinstance(owner_login, str) and isinstance(repo_name, str) and owner_login and repo_name else ""
     if actual.strip().casefold() != expected_slug.casefold():
         return None
-    return url.strip()
+    return candidate
 
 
 def _existing_pr_url(
@@ -1358,8 +1376,9 @@ def open_pull_request(
 
     push_argv = [
         "git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
-        "-c", "push.followTags=false",
-        "-C", repo, "push", "--no-follow-tags", push_url, f"{head}:refs/heads/{branch}",
+        "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
+        "-C", repo, "push", "--no-follow-tags", "--recurse-submodules=no",
+        push_url, f"{head}:refs/heads/{branch}",
     ]
     rc, stdout, stderr = _run_interruptible(
         push_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git push",

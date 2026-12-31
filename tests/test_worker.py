@@ -169,7 +169,7 @@ from pathlib import Path
 state_path = Path(__file__).with_name("gh_state.json")
 state = json.loads(state_path.read_text())
 args = sys.argv[1:]
-state["calls"].append({"args": args, "gh_repo_env": os.environ.get("GH_REPO")})
+state["calls"].append({"args": args, "gh_repo_env": os.environ.get("GH_REPO"), "gh_host_env": os.environ.get("GH_HOST")})
 state_path.write_text(json.dumps(state))
 def opt(prefix):
     for a in args:
@@ -183,6 +183,8 @@ def origin_head(branch):
         if proc.returncode == 0:
             return proc.stdout.strip()
     return ""
+def owner_repo(slug):
+    return slug.split("/", 1)[1] if slug.count("/") == 2 else slug
 if args[:2] == ["pr", "list"]:
     if state.get("touch_on_list"):
         Path(state["touch_on_list"]).touch()
@@ -200,7 +202,7 @@ if args[:2] == ["pr", "list"]:
         if row.get("headRefOid") == "$ORIGIN_HEAD":
             row["headRefOid"] = origin_head(branch)
         if row.get("headRepository") == "$REPO":
-            row["headRepository"] = {"nameWithOwner": repo_slug}
+            row["headRepository"] = {"nameWithOwner": owner_repo(repo_slug)}
         entries.append(row)
     print(json.dumps(entries))
     sys.exit(0)
@@ -217,7 +219,7 @@ if args[:2] == ["pr", "create"]:
         "headRefName": branch,
         "headRefOid": origin_head(branch),
         "baseRefName": base,
-        "headRepository": {"nameWithOwner": repo_slug},
+        "headRepository": {"nameWithOwner": owner_repo(repo_slug)},
     }
     state_path.write_text(json.dumps(state))
     print(state.get("create_output", url))
@@ -308,7 +310,7 @@ class WorkerTests(unittest.TestCase):
             git(self.repo, "push", "--quiet", "-u", "origin", "main")
         return origin
 
-    def patch_origin_slug(self, origin: Path, slug: str = "example/project"):
+    def patch_origin_slug(self, origin: Path, slug: str = "github.com/example/project"):
         real_slug = worker._github_repo_slug
         return mock.patch.object(
             worker, "_github_repo_slug",
@@ -1127,7 +1129,10 @@ print(json.dumps({
             "resolve_on_complete = true\nauto_pr = true\nauto_pr_draft = true\n"
             + self.reviewer(APPROVE_ALL)
         )
-        with self.patch_origin_slug(origin), mock.patch.dict(os.environ, {"GH_REPO": "wrong/ambient-repo"}):
+        with (
+            self.patch_origin_slug(origin),
+            mock.patch.dict(os.environ, {"GH_REPO": "wrong/ambient-repo", "GH_HOST": "ghe.wrong.example"}),
+        ):
             record = self.run_once(gh_bin=str(self.gh), route=route)
 
         self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("resolved", True, "resolved"))
@@ -1137,7 +1142,8 @@ print(json.dumps({
         self.assertEqual([c["args"][:2] for c in raw_calls], [["pr", "list"], ["pr", "create"], ["pr", "view"]])
         for call in raw_calls:
             self.assertIsNone(call["gh_repo_env"])
-            self.assertIn("--repo=example/project", call["args"])
+            self.assertIsNone(call["gh_host_env"])
+            self.assertIn("--repo=github.com/example/project", call["args"])
         create_args = raw_calls[1]["args"]
         self.assertIn("--base=main", create_args)
         self.assertIn(f"--head={record['branch']}", create_args)
@@ -1184,11 +1190,13 @@ print(json.dumps({
         self.assertEqual([c[:2] for c in self.gh_calls()], [["pr", "list"]])
         self.assert_clean()
 
-        # 2. Mismatched existing PRs (fork repo, stale head, wrong base) are NOT reused; mismatched created PR fails closed.
+        # 2. Mismatched existing PRs (fork repo, stale head, wrong base, wrong host, wrong base repo) fail closed.
         for name, bad_fields in (
             ("fork head repo", {"headRepository": {"nameWithOwner": "forker/project"}}),
             ("stale head sha", {"headRefOid": "0" * 40}),
             ("wrong base branch", {"baseRefName": "develop"}),
+            ("wrong host url", {"url": "https://ghe.other.example/example/project/pull/89"}),
+            ("wrong base repo url", {"url": "https://github.com/other/project/pull/89"}),
         ):
             with self.subTest(name):
                 self.queue({"title": f"Mismatch {name}"})
@@ -1217,9 +1225,9 @@ print(json.dumps({
                 self.assert_clean()
 
     def test_auto_pr_validates_push_urls_multiple_destinations_and_repo_slug(self) -> None:
-        self.assertEqual(worker._github_repo_slug("https://github.com/org/repo.git"), "org/repo")
-        self.assertEqual(worker._github_repo_slug("git@github.com:org/repo.git"), "org/repo")
-        self.assertEqual(worker._github_repo_slug("ssh://git@github.com/org/repo"), "org/repo")
+        self.assertEqual(worker._github_repo_slug("https://github.com/org/repo.git"), "github.com/org/repo")
+        self.assertEqual(worker._github_repo_slug("git@github.com:org/repo.git"), "github.com/org/repo")
+        self.assertEqual(worker._github_repo_slug("ssh://git@github.com/org/repo"), "github.com/org/repo")
         self.assertEqual(worker._github_repo_slug("https://ghe.example.com/org/repo.git"), "ghe.example.com/org/repo")
         for bad_url in ("/tmp/origin.git", "file:///tmp/origin.git", "https://github.com/org/repo/extra", "https://github.com/org/.."):
             self.assertIsNone(worker._github_repo_slug(bad_url), bad_url)
@@ -1287,6 +1295,15 @@ print(json.dumps({
             ("filename embedded private name", {"title": "Clean"},
              "echo clean > ops-personal-migration.txt && git add ops-personal-migration.txt && git commit -qm ok",
              "", APPROVE_ALL),
+            ("dot-prefixed private filename", {"title": "Clean"},
+             "echo clean > .ops-personal && git add .ops-personal && git commit -qm ok",
+             "", APPROVE_ALL),
+            ("underscore-prefixed private content", {"title": "Clean"},
+             "echo '_ops-personal' > note.txt && git add note.txt && git commit -qm ok",
+             "", APPROVE_ALL),
+            ("dot-prefixed private PR title", {"title": "Update .ops-personal config"},
+             "echo clean > ok.txt && git add ok.txt && git commit -qm ok",
+             "", APPROVE_ALL),
             ("binary blob private name", {"title": "Clean"}, (
                 f"{sys.executable} -c \"open('blob.bin', 'wb').write(b'\\x00\\x01\\xfforg/ops-personal\\x00')\" "
                 "&& git add blob.bin && git commit -qm bin"
@@ -1306,7 +1323,7 @@ print(json.dumps({
                 self.behave(shell=shell, reply="Done.")
                 self.gh_state()
                 route = "resolve_on_complete = true\nauto_pr = true\n" + extra_route + self.reviewer(reviewer_body)
-                with self.patch_origin_slug(origin, "example/public-repo"):
+                with self.patch_origin_slug(origin, "github.com/example/public-repo"):
                     record = self.run_once(gh_bin=str(self.gh), route=route)
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
@@ -1319,7 +1336,7 @@ print(json.dumps({
         self.queue({"title": "Clean"})
         self.behave(shell="echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
         self.gh_state()
-        with self.patch_origin_slug(origin, "example/ops_personal"):
+        with self.patch_origin_slug(origin, "github.com/example/ops_personal"):
             record = self.run_once(
                 gh_bin=str(self.gh), route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL),
             )
@@ -1334,7 +1351,7 @@ print(json.dumps({
         self.queue({"title": "Sync with acme/ops-personal"})
         self.behave(shell="echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
         self.gh_state(create_output="https://github.com/example/ops-personal/pull/5\n")
-        with self.patch_origin_slug(origin, "example/ops-personal"):
+        with self.patch_origin_slug(origin, "github.com/example/ops-personal"):
             record = self.run_once(
                 gh_bin=str(self.gh), route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL),
             )
@@ -1396,20 +1413,52 @@ print(json.dumps({
         self.assertEqual(git(origin, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
         self.assert_clean()
 
-    def test_auto_pr_does_not_push_annotated_tags_even_when_follow_tags_enabled(self) -> None:
+    def test_auto_pr_does_not_push_annotated_tags_or_recurse_submodules(self) -> None:
         origin = self.add_bare_origin()
+        # Add a submodule with its own bare origin and an unpushed local submodule commit.
+        sub_origin = self.root / "sub-origin.git"
+        sub_src = self.root / "sub-src"
+        subprocess.run(["git", "init", "--bare", "--quiet", "--initial-branch=main", str(sub_origin)], check=True)
+        subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(sub_src)], check=True)
+        (sub_src / "s.txt").write_text("sub1\n")
+        git(sub_src, "add", "s.txt")
+        git(sub_src, "commit", "--quiet", "-m", "sub init")
+        git(sub_src, "remote", "add", "origin", str(sub_origin))
+        git(sub_src, "push", "--quiet", "-u", "origin", "main")
+        sub_remote_head_before = git(sub_origin, "rev-parse", "refs/heads/main")
+        git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", str(sub_origin), "vendor")
+        git(self.repo, "commit", "--quiet", "-m", "add submodule")
+        git(self.repo, "push", "--quiet", "origin", "main")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        # Create an unpushed commit inside the submodule and enable both followTags and recurseSubmodules.
+        (self.repo / "vendor" / "s.txt").write_text("sub2-unpushed\n")
+        git(self.repo / "vendor", "add", "s.txt")
+        git(self.repo / "vendor", "commit", "--quiet", "-m", "unpushed sub commit")
         git(self.repo, "config", "push.followTags", "true")
+        git(self.repo, "config", "push.recurseSubmodules", "on-demand")
         git(self.repo, "tag", "-a", "v-unreviewed-local", "-m", "should never be pushed")
-        self.queue({"title": "Follow tags disabled on push"})
+
+        self.queue({"title": "Follow tags and submodule recursion disabled on push"})
         self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
         self.gh_state(create_output="https://github.com/example/project/pull/67\n")
         route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
-        with self.patch_origin_slug(origin):
+        real_run = worker._run_interruptible
+        push_argvs: list[list[str]] = []
+
+        def record_push(argv, **kwargs):
+            if argv[0] == "git" and "push" in argv:
+                push_argvs.append(list(argv))
+            return real_run(argv, **kwargs)
+
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=record_push):
             record = self.run_once(gh_bin=str(self.gh), route=route)
         self.assertEqual((record["outcome"], record["item_state"]), ("resolved", "resolved"))
+        self.assertEqual(len(push_argvs), 1)
+        self.assertIn("--no-follow-tags", push_argvs[0])
+        self.assertIn("--recurse-submodules=no", push_argvs[0])
         remote_refs = git(origin, "for-each-ref", "--format=%(refname)").splitlines()
         self.assertEqual(sorted(remote_refs), sorted(["refs/heads/main", f"refs/heads/{record['branch']}"]))
-        self.assert_clean()
+        self.assertEqual(git(sub_origin, "rev-parse", "refs/heads/main"), sub_remote_head_before)
 
     def test_auto_pr_pushes_immutable_reviewed_sha_even_if_local_branch_moves(self) -> None:
         origin = self.add_bare_origin()
