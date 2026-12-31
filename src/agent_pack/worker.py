@@ -585,7 +585,10 @@ def run_acp_turn(
         reader.start()
         try:
             call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-            session = call(2, "session/new", {"cwd": str(cwd), "mcpServers": []})
+            session_params: dict[str, Any] = {"cwd": str(cwd), "mcpServers": []}
+            if amplifier:
+                session_params["_meta"] = {"com.microsoft.amplifier.session": {"agentCreated": True}}
+            session = call(2, "session/new", session_params)
             session_id, modes = session["sessionId"], session.get("modes") or {}
             progress["session_id"] = session_id
             if modes and modes.get("currentModeId") != route.mode:

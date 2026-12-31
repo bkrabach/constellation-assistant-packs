@@ -102,7 +102,7 @@ def stream(steps):
         kind = "tool_call_update" if step[0] in seen_calls else "tool_call"
         seen_calls.add(step[0])
         update(sessionUpdate=kind, toolCallId=step[0], title="delegate", status=step[1])
-mode, cwd = "ask", None
+mode, cwd, new_meta = "ask", None, None
 for line in sys.stdin:
     message = json.loads(line)
     method, params = message.get("method"), message.get("params", {})
@@ -114,6 +114,7 @@ for line in sys.stdin:
         result = {"protocolVersion": 1}
     elif method == "session/new":
         cwd = params["cwd"]
+        new_meta = params.get("_meta")
         result = {"sessionId": "s1", "modes": {"currentModeId": mode, "availableModes": []}}
         if behavior.get("no_modes"):
             del result["modes"]
@@ -127,7 +128,7 @@ for line in sys.stdin:
         mode = params["modeId"]
     elif method == "session/prompt":
         (home / "seen.json").write_text(json.dumps({
-            "cwd": cwd, "mode": mode, "prompt": params["prompt"][0]["text"],
+            "cwd": cwd, "mode": mode, "meta": new_meta, "prompt": params["prompt"][0]["text"],
             "key": os.environ.get("AGENT_MODEL_API_KEY", ""),
         }))
         if behavior.get("shell"):
@@ -616,8 +617,17 @@ class WorkerTests(unittest.TestCase):
         argv = json.loads((self.home / "argv.json").read_text())
         self.assertEqual(argv, ["--workspace", seen["cwd"], "acp"])
         self.assertEqual(seen["key"], "")
+        self.assertEqual(seen["meta"], {"com.microsoft.amplifier.session": {"agentCreated": True}})
         self.assertEqual(git(self.repo, "show", f"{record['branch']}:fix.txt"), "fix")
         self.assert_clean()
+
+    def test_agent_runtime_backend_does_not_send_amplifier_session_meta(self) -> None:
+        self.queue({})
+        self.behave(shell="echo fix > fix.txt")
+        record = run_worker(load_worker_config(self.config(backend="agent-runtime")), once=True)[0]
+        self.assertEqual((record["outcome"], record["backend"]), ("needs_review", "agent-runtime"))
+        seen = json.loads((self.home / "seen.json").read_text())
+        self.assertIsNone(seen["meta"])
 
     def test_amplifier_is_the_default_only_for_write_routes_and_cannot_be_read_only(self) -> None:
         cfg = load_worker_config(self.amplifier_config())
