@@ -2004,10 +2004,18 @@ def open_pull_request(
         raise WorkerError("refusing to open a pull request without a passing review bound to a commit SHA")
     repo = str(route.repo_path)
     push_url, gh_repo = _resolve_push_target(cfg, route)
+    if expected_target is not None:
+        exp_url, exp_repo, exp_id, exp_private = expected_target
+        if push_url != exp_url or gh_repo.casefold() != exp_repo.casefold():
+            raise WorkerError("origin repository identity changed during worker execution")
     if _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}") != head:
         raise WorkerError("branch moved before push")
     if not _is_ancestor(repo, base, head):
         raise WorkerError("reviewed head does not descend cleanly from the reviewed base commit")
+
+    scan_id, scan_is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
+    if expected_target is not None and (scan_id != exp_id or scan_is_private != exp_private):
+        raise WorkerError("origin repository identity changed during worker execution")
 
     push_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     base_branch, remote_base_sha = _resolve_remote_base(repo, push_url, push_env, custody)
@@ -2043,10 +2051,6 @@ def open_pull_request(
     if "\0" in pr_title or "\0" in pr_body or len(pr_body) > 4000:
         raise WorkerError("refusing to open PR with invalid or oversized PR body")
 
-    if expected_target is not None:
-        scan_is_private = expected_target[3]
-    else:
-        _, scan_is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
     _check_publication_boundaries(
         repo,
         gh_repo,
@@ -2092,8 +2096,9 @@ def open_pull_request(
     repo_id, is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
     if is_private != scan_is_private:
         raise WorkerError("origin repository visibility changed before push")
+    if repo_id != scan_id:
+        raise WorkerError("origin repository identity changed before push")
     if expected_target is not None:
-        exp_url, exp_repo, exp_id, exp_private = expected_target
         if (
             push_url != exp_url
             or gh_repo.casefold() != exp_repo.casefold()
@@ -2129,13 +2134,14 @@ def open_pull_request(
         for entry in pre_entries
         if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].strip()
     }
-    # Revalidate canonical repository identity/visibility and live remote refs before reuse or creation.
+    # Revalidate live remote refs first, then revalidate canonical repository identity/visibility
+    # immediately before PR reuse or metadata submission to narrow the non-atomic visibility window.
+    _verify_remote_state(repo, push_url, push_env, base_branch, branch, head, base_verifier, custody)
     create_id, create_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
     if create_private != is_private:
         raise WorkerError("origin repository visibility changed before PR creation")
     if create_id != repo_id:
         raise WorkerError("origin repository identity changed before PR creation")
-    _verify_remote_state(repo, push_url, push_env, base_branch, branch, head, base_verifier, custody)
     if existing:
         return _verify_pr_url(
             cfg, route.repo_path, gh_repo, existing, branch, head, base_branch, custody, base_verifier=base_verifier,

@@ -1682,16 +1682,16 @@ print(json.dumps({
         raw_calls = self.gh_raw_calls()
         self.assertEqual(
             [c["args"][:2] for c in raw_calls],
-            [["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "create"], ["pr", "view"]],
+            [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "create"], ["pr", "view"]],
         )
         for call in raw_calls:
             self.assertIsNone(call["gh_repo_env"])
             self.assertIsNone(call["gh_host_env"])
-        for idx in (0, 1, 3):
+        for idx in (0, 1, 2, 4):
             self.assertEqual(raw_calls[idx]["args"][2], "github.com/example/project")
-        for idx in (2, 4, 5):
+        for idx in (3, 5, 6):
             self.assertIn("--repo=github.com/example/project", raw_calls[idx]["args"])
-        create_args = raw_calls[4]["args"]
+        create_args = raw_calls[5]["args"]
         self.assertIn("--base=main", create_args)
         self.assertIn(f"--head={record['branch']}", create_args)
         self.assertIn("--draft", create_args)
@@ -1712,7 +1712,7 @@ print(json.dumps({
             record = self.run_once(gh_bin=str(self.gh), route="auto_pr = true\n" + self.reviewer(APPROVE_ALL))
         self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("needs_review", True, "blocked"))
         self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/102")
-        self.assertNotIn("--draft", self.gh_calls()[4])
+        self.assertNotIn("--draft", self.gh_calls()[5])
         self.assertIn("https://github.com/example/project/pull/102", self.tracker_state()[0][0]["block_reason"])
         self.assert_clean()
 
@@ -1737,7 +1737,7 @@ print(json.dumps({
         self.assertEqual(record["pr_url"], "https://github.com/example/project/pull/77")
         self.assertEqual(
             [c[:2] for c in self.gh_calls()],
-            [["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "view"]],
+            [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "view"]],
         )
         self.assert_clean()
 
@@ -1773,7 +1773,10 @@ print(json.dumps({
                 # Mismatched existing PR was ignored -> fell through to create -> view failed verification.
                 # Only a positively attributed OPEN same-repo/same-base PR (stale head sha) is auto-closed;
                 # fork/wrong-base/wrong-repo/closed/merged PRs are never closed automatically.
-                expected_gh = [["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "create"], ["pr", "view"]]
+                expected_gh = [
+                    ["repo", "view"], ["repo", "view"], ["repo", "view"],
+                    ["pr", "list"], ["repo", "view"], ["pr", "create"], ["pr", "view"],
+                ]
                 if name == "stale head sha":
                     expected_gh.append(["pr", "close"])
                 self.assertEqual([c[:2] for c in self.gh_calls()], expected_gh)
@@ -1986,7 +1989,7 @@ print(json.dumps({
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 self.assertIn("private (-personal) reference", record["pr_error"])
-                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 self.assert_clean()
 
@@ -2022,7 +2025,7 @@ print(json.dumps({
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 self.assertIn("opaque or unsupported-encoding blob", record["pr_error"])
-                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 self.assertTrue(git(self.repo, "rev-parse", "--verify", f"refs/heads/{record['branch']}"))
                 self.assert_clean()
@@ -2038,7 +2041,7 @@ print(json.dumps({
         self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
         self.assertFalse(worker.succeeded(record))
         self.assertIn("private (-personal) reference", record["pr_error"])
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         self.assert_clean()
 
@@ -2081,7 +2084,7 @@ print(json.dumps({
         self.assertFalse(worker.succeeded(record))
         self.assertIn("visibility changed before push", record["pr_error"])
         self.assertNotIn("pr_url", record)
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["repo", "view"]])
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
@@ -2112,7 +2115,7 @@ print(json.dumps({
         self.assertFalse(worker.succeeded(record))
         self.assertIn("visibility changed before push", record["pr_error"])
         self.assertNotIn("pr_url", record)
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["repo", "view"]])
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
@@ -2165,10 +2168,90 @@ print(json.dumps({
                 self.assertNotIn("pr_url", record)
                 self.assertEqual(
                     [c[:2] for c in self.gh_calls()],
-                    [["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"]],
+                    [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"]],
                 )
                 self.assertNotIn("resolve", self.tracker_state()[1])
                 self.assert_clean()
+
+        # Retargeting origin during review from a private -personal repo to a different destination
+        # is caught immediately before ANY remote Git command (ls-remote/fetch/push) contacts the new destination.
+        other_dest = self.root / "replacement-origin.git"
+        git(self.root, "init", "--bare", "--quiet", str(other_dest))
+        git(self.repo, "push", "--quiet", str(other_dest), "main")
+        self.queue({"title": "Sync with acme/ops-personal"})
+        self.behave(shell="echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state(repo_view={"isPrivate": True}, create_output="https://github.com/example/ops-personal/pull/8\n")
+        real_run_retarget = worker._run_interruptible
+        remote_git_targets: list[str] = []
+
+        def spy_remote_git(argv, **kwargs):
+            if argv[0] == "git" and any(cmd in argv for cmd in ("ls-remote", "fetch", "push")):
+                remote_git_targets.append(" ".join(argv))
+            return real_run_retarget(argv, **kwargs)
+
+        real_review_retarget = worker.review_gate
+
+        def retarget_origin_on_review(cfg_arg, route_arg, *args, **kwargs):
+            res = real_review_retarget(cfg_arg, route_arg, *args, **kwargs)
+            git(self.repo, "remote", "set-url", "origin", str(other_dest))
+            return res
+
+        real_slug_retarget = worker._github_repo_slug
+
+        def fake_slug_retarget(url: str) -> str:
+            if url == str(origin):
+                return "github.com/example/ops-personal"
+            if url == str(other_dest):
+                return "github.com/example/replacement"
+            return real_slug_retarget(url)
+
+        with (
+            mock.patch.object(worker, "_github_repo_slug", side_effect=fake_slug_retarget),
+            mock.patch.object(worker, "review_gate", side_effect=retarget_origin_on_review),
+            mock.patch.object(worker, "_run_interruptible", side_effect=spy_remote_git),
+        ):
+            record = self.run_once(
+                gh_bin=str(self.gh), route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL),
+            )
+        git(self.repo, "remote", "set-url", "origin", str(origin))
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("origin repository identity changed during worker execution", record["pr_error"])
+        self.assertNotIn("pr_url", record)
+        self.assertEqual(remote_git_targets, [])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
+
+        # Visibility flip from private to public DURING the final _verify_remote_state lookup (with
+        # private -personal references in PR title/body) aborts immediately before gh pr create.
+        self.queue({"title": "Sync with acme/ops-personal"})
+        self.behave(shell="echo 'org/ops-personal' > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state(repo_view={"isPrivate": True}, create_output="https://github.com/example/ops-personal/pull/9\n")
+        real_verify_remote = worker._verify_remote_state
+
+        def flip_visibility_during_final_remote_state(*args, **kwargs):
+            res = real_verify_remote(*args, **kwargs)
+            state_path = self.root / "gh_state.json"
+            payload = json.loads(state_path.read_text())
+            payload["repo_view"] = {"isPrivate": False}
+            state_path.write_text(json.dumps(payload))
+            return res
+
+        with (
+            self.patch_origin_slug(origin, "github.com/example/ops-personal"),
+            mock.patch.object(worker, "_verify_remote_state", side_effect=flip_visibility_during_final_remote_state),
+        ):
+            record = self.run_once(
+                gh_bin=str(self.gh), route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL),
+            )
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("visibility changed before PR creation", record["pr_error"])
+        self.assertNotIn("pr_url", record)
+        self.assertNotIn(["pr", "create"], [c[:2] for c in self.gh_calls()])
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
 
         # A destination ending in -personal with isPrivate=true may publish cleanly.
         self.queue({"title": "Sync with acme/ops-personal"})
@@ -2303,7 +2386,7 @@ print(json.dumps({
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 self.assertIn("secret material", record["pr_error"])
-                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 # Local recovery branch survives, and diagnostics never echo the secret.
                 self.assertTrue(git(self.repo, "rev-parse", "--verify", f"refs/heads/{record['branch']}"))
@@ -2319,7 +2402,7 @@ print(json.dumps({
 
         def install_replace_ref(cfg, route_obj, item_id, base_sha, head_sha, branch_name, custody):
             # Create a clean replacement commit in self.repo and bind refs/replace/<head_sha> -> clean_sha.
-            clean_blob = git(self.repo, "hash-object", "-w", "--stdin") if False else subprocess.check_output(
+            clean_blob = subprocess.check_output(
                 ["git", "-C", str(self.repo), "hash-object", "-w", "--stdin"], input="clean\n", text=True,
             ).strip()
             clean_tree = subprocess.check_output(
@@ -2362,7 +2445,7 @@ print(json.dumps({
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertFalse(worker.succeeded(record))
                 self.assertIn("Git LFS pointer", record["pr_error"])
-                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 self.assert_clean()
 
@@ -2390,7 +2473,7 @@ print(json.dumps({
                 self.assertFalse(worker.succeeded(record))
                 self.assertIn(expected_err, record["pr_error"])
                 self.assertNotIn("pr_url", record)
-                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 self.assertNotIn("resolve", self.tracker_state()[1])
                 self.assert_clean()
@@ -2416,7 +2499,7 @@ print(json.dumps({
         self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
         self.assertFalse(worker.succeeded(record))
         self.assertIn("not reachable from remote main", record["pr_error"])
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
 
         # 2. Local repo checked out on a non-default branch with unmerged commits -> refused before git push.
@@ -2433,7 +2516,7 @@ print(json.dumps({
         self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
         self.assertFalse(worker.succeeded(record))
         self.assertIn("not reachable from remote main", record["pr_error"])
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         git(self.repo, "switch", "-q", "main")
 
@@ -2505,7 +2588,7 @@ print(json.dumps({
         self.assertIn("remote default branch", record["pr_error"])
         self.assertNotIn("pr_url", record)
         self.assertEqual(git(origin, "rev-parse", f"refs/heads/{colliding_branch}"), self.head)
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
@@ -2523,7 +2606,7 @@ print(json.dumps({
         self.assertIn("already exists", record["pr_error"])
         self.assertNotIn("pr_url", record)
         self.assertEqual(git(origin, "rev-parse", f"refs/heads/{existing_branch}"), self.head)
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
@@ -2550,7 +2633,7 @@ print(json.dumps({
         self.assertIn("git push failed", record["pr_error"])
         self.assertNotIn("pr_url", record)
         self.assertEqual(git(origin, "rev-parse", f"refs/heads/{race_branch}"), self.head)
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["repo", "view"]])
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
@@ -2579,7 +2662,7 @@ print(json.dumps({
         self.assertNotIn("pr_url", record)
         self.assertEqual(git(origin, "rev-parse", "refs/heads/main"), remote_r)
         self.assertNotIn(record["branch"], git(origin, "branch", "--format=%(refname:short)").splitlines())
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
@@ -2589,7 +2672,7 @@ print(json.dumps({
         #    - during gh pr view (after create): post-creation verification still blocks without resolving.
         for mode, move_on_cmd, expect_create, expected_err in (
             ("reuse", ["pr", "list"], False, "changed before PR publication"),
-            ("reuse-post-list-repo-view", ["repo", "view", 3], False, "changed before PR publication"),
+            ("reuse-post-list-repo-view", ["repo", "view", 4], False, "failed head/base/repository verification"),
             ("create-pre-check", ["pr", "list"], False, "changed before PR publication"),
             ("create-post-check", ["pr", "view"], True, "failed head/base/repository verification"),
         ):
@@ -3508,7 +3591,7 @@ print(json.dumps({
         with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=lose_during_push):
             record = self.run_once(gh_bin=str(self.gh), route=route)
         self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("custody_lost", False, "untouched"))
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["repo", "view"]])
 
         # 2. Custody lost during gh pr list -> gh pr create is never invoked, item left untouched.
         lose_flag.unlink(missing_ok=True)
@@ -3518,7 +3601,7 @@ print(json.dumps({
         with self.patch_origin_slug(origin):
             record = self.run_once(gh_bin=str(self.gh), route=route)
         self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("custody_lost", False, "untouched"))
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["pr", "list"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"]])
         lose_flag.unlink(missing_ok=True)
 
     def test_auto_pr_failure_leaves_branch_intact_and_blocks_without_claiming_success(self) -> None:
@@ -3569,7 +3652,7 @@ print(json.dumps({
         self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
         self.assertFalse(worker.succeeded(record))
         self.assertIn("branch protection rejected", record["pr_error"])
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["repo", "view"]])
         self.assertEqual(git(self.repo, "show", f"{record['branch']}:rej.txt"), "rej")
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
