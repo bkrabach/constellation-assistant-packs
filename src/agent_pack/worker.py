@@ -77,6 +77,8 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 REPO_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 PRIVATE_SUFFIX_RE = re.compile(r"[-_]personal(?![A-Za-z0-9])", re.IGNORECASE)
 PR_JSON_FIELDS = "url,state,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"
+REJECTION_VERDICTS = frozenset({"request_changes", "reject", "rejected", "changes_requested"})
+LFS_POINTER_HEADER = b"version https://git-lfs.github.com/spec/v1\n"
 BACKENDS = ("amplifier", "agent-runtime")
 CANCEL_WAIT_S = 30.0
 BLOCKED_RE = re.compile(r"^[\s>#*_`-]*(BLOCKED|NEEDS_HUMAN)\b[*_`]*\s*:", re.MULTILINE)
@@ -994,7 +996,12 @@ def review_gate(
     current_pairs = [(raw, review) for raw, review in zip(raw_reviews, reviews) if review["head_sha"] == head]
     current = [review for _, review in current_pairs]
     current_raw = [raw for raw, _ in current_pairs]
-    rejected = [review["reviewer"] for review in current if review["verdict"] != "approve"]
+    non_approved = [review for review in current if review["verdict"] != "approve"]
+    rejected = [review["reviewer"] for review in non_approved]
+    normalized_verdicts = [
+        review["verdict"].strip().lower().replace("-", "_").replace(" ", "_") for review in non_approved
+    ]
+    retryable_rejection = bool(non_approved) and all(verdict in REJECTION_VERDICTS for verdict in normalized_verdicts)
     approved = [review for review in current if review["verdict"] == "approve"]
     claims: dict[str, set[str]] = {}  # normalized reviewer -> normalized families it claims
     for review in approved:
@@ -1008,7 +1015,8 @@ def review_gate(
         gate["detail"] = "the branch moved during review"
     elif rejected:
         gate["detail"] = f"not approved by {', '.join(rejected)}"
-        gate["rejected"] = rejected
+        if retryable_rejection:
+            gate["rejected"] = rejected
         feedback = _extract_review_feedback(raw_payload, current_raw)
         if feedback:
             gate["feedback"] = feedback
@@ -1233,6 +1241,10 @@ def _has_secret(text: str) -> bool:
     return bool(SECRET_RE.search(text))
 
 
+def _is_lfs_pointer(data: bytes) -> bool:
+    return len(data) <= 1024 and data.startswith(LFS_POINTER_HEADER) and b"\noid sha256:" in data
+
+
 def _verify_canonical_repo(
     cfg: WorkerConfig, repo: Path, gh_repo: str, custody: subprocess.Popen | None,
 ) -> tuple[str, bool]:
@@ -1310,6 +1322,8 @@ def _scan_commit_blobs(
                 raise WorkerError(f"could not read blob {new_sha[:12]}: {exc}") from exc
             if proc.returncode != 0:
                 raise WorkerError(f"could not read blob {new_sha[:12]} for publication boundary check")
+            if _is_lfs_pointer(proc.stdout):
+                raise WorkerError("refusing to publish Git LFS pointer without verified LFS object upload")
             if _blob_has_match(proc.stdout, _has_secret):
                 raise WorkerError("refusing to publish secret material in blob content")
             if check_private_names and _blob_has_private_repo_ref(proc.stdout):

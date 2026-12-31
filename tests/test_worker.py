@@ -1152,10 +1152,14 @@ print(json.dumps({
                 self.assert_clean()
 
     def test_review_retry_skips_non_retryable_review_failures_and_respects_blocker(self) -> None:
-        # Crash or missing family without a rejection should not trigger coding retries.
+        # Crash, missing family, or operational/unknown verdicts must not trigger coding retries.
         for name, body in (
             ("reviewer crash", "raise SystemExit(2)"),
             ("insufficient families", REVIEWS % '[("a", "x", head, "approve")]'),
+            ("mixed approve and error verdict", REVIEWS % '[("a", "x", head, "approve"), ("b", "y", head, "error")]'),
+            ("unavailable verdict", REVIEWS % '[("a", "x", head, "unavailable"), ("b", "y", head, "approve")]'),
+            ("unknown verdict", REVIEWS % '[("a", "x", head, "bogus_verdict"), ("b", "y", head, "approve")]'),
+            ("mixed request_changes and error", REVIEWS % '[("a", "x", head, "request_changes"), ("b", "y", head, "error")]'),
         ):
             with self.subTest(name):
                 self.queue({})
@@ -1695,6 +1699,26 @@ print(json.dumps({
         self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
         self.assertFalse(worker.succeeded(record))
         self.assertIn("secret material", record["pr_error"])
+        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+        self.assert_clean()
+
+        # 4. Newly introduced Git LFS pointer blob fails closed before push (hooks are disabled so objects are not uploaded).
+        self.queue({"title": "Refuse unverified Git LFS pointer"})
+        self.behave(
+            shell=(
+                "printf 'version https://git-lfs.github.com/spec/v1\\n"
+                "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\\n"
+                "size 12345\\n' > model.bin && git add model.bin && git commit -qm lfs"
+            ),
+            reply="Done.",
+        )
+        self.gh_state()
+        with self.patch_origin_slug(origin, "github.com/example/project"):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("Git LFS pointer", record["pr_error"])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
         self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         self.assert_clean()
 
