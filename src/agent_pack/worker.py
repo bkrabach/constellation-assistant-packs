@@ -1638,6 +1638,20 @@ def _verify_remote_state(
         )
 
 
+def _pr_url_in_repo(url: str, gh_repo: str) -> bool:
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or not parsed.hostname or gh_repo.count("/") != 2:
+        return False
+    expected_host, expected_owner, expected_repo = gh_repo.split("/", 2)
+    return (
+        parsed.hostname.lower() == expected_host.lower()
+        and parsed.path.lower().startswith(f"/{expected_owner.lower()}/{expected_repo.lower()}/pull/")
+    )
+
+
 def _pr_matches(
     entry: object,
     gh_repo: str,
@@ -1653,18 +1667,10 @@ def _pr_matches(
     if not isinstance(url, str):
         return None
     candidate = url.strip()
-    try:
-        parsed = urlsplit(candidate)
-    except ValueError:
+    if not _pr_url_in_repo(candidate, gh_repo):
         return None
-    if parsed.scheme != "https" or not parsed.hostname or gh_repo.count("/") != 2:
-        return None
-    expected_host, expected_owner, expected_repo = gh_repo.split("/", 2)
+    _, expected_owner, expected_repo = gh_repo.split("/", 2)
     expected_slug = f"{expected_owner}/{expected_repo}"
-    if parsed.hostname.lower() != expected_host.lower():
-        return None
-    if not parsed.path.lower().startswith(f"/{expected_slug.lower()}/pull/"):
-        return None
     if str(entry.get("state") or "").upper() != "OPEN":
         return None
     if entry.get("headRefName") != branch or entry.get("headRefOid") != head or entry.get("baseRefName") != base_branch:
@@ -1688,10 +1694,9 @@ def _pr_matches(
     return candidate
 
 
-def _existing_pr_url(
-    cfg: WorkerConfig, repo: Path, gh_repo: str, branch: str, head: str, base_branch: str,
-    custody: subprocess.Popen | None, *, base_verifier=None,
-) -> str | None:
+def _list_open_prs(
+    cfg: WorkerConfig, repo: Path, gh_repo: str, branch: str, custody: subprocess.Popen | None,
+) -> list[object]:
     rc, stdout, stderr = _gh(
         cfg, repo, custody,
         "pr", "list", f"--repo={gh_repo}", f"--head={branch}", "--state=open", "--json", PR_JSON_FIELDS,
@@ -1704,25 +1709,17 @@ def _existing_pr_url(
         raise WorkerError("gh pr list did not return valid JSON") from exc
     if not isinstance(entries, list):
         raise WorkerError("gh pr list did not return a JSON list")
+    return entries
+
+
+def _find_matching_pr(
+    entries: list[object], gh_repo: str, branch: str, head: str, base_branch: str, *, base_verifier=None,
+) -> str | None:
     for entry in entries:
         matched = _pr_matches(entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
         if matched:
             return matched
     return None
-
-
-def _pr_url_in_repo(url: str, gh_repo: str) -> bool:
-    try:
-        parsed = urlsplit(url.strip())
-    except ValueError:
-        return False
-    if parsed.scheme != "https" or not parsed.hostname or gh_repo.count("/") != 2:
-        return False
-    expected_host, expected_owner, expected_repo = gh_repo.split("/", 2)
-    return (
-        parsed.hostname.lower() == expected_host.lower()
-        and parsed.path.lower().startswith(f"/{expected_owner.lower()}/{expected_repo.lower()}/pull/")
-    )
 
 
 def _close_mismatched_pr(
@@ -1904,9 +1901,13 @@ def open_pull_request(
     if rc != 0 or f"{head}\trefs/heads/{branch}" not in stdout.splitlines():
         raise WorkerError("remote branch head does not match the reviewed commit after push")
 
-    existing = _existing_pr_url(
-        cfg, route.repo_path, gh_repo, branch, head, base_branch, custody, base_verifier=base_verifier,
-    )
+    pre_entries = _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody)
+    existing = _find_matching_pr(pre_entries, gh_repo, branch, head, base_branch, base_verifier=base_verifier)
+    pre_existing_urls = {
+        entry["url"].strip()
+        for entry in pre_entries
+        if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].strip()
+    }
     # Revalidate canonical repository identity/visibility and live remote refs before reuse or creation.
     create_id, create_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody)
     if create_private != is_private:
@@ -1945,12 +1946,34 @@ def open_pull_request(
         except WorkerError as exc:
             close_note = _close_mismatched_pr(cfg, route.repo_path, gh_repo, raw_url, custody)
             raise WorkerError(f"{exc} ({close_note})") from exc
-    verified = _existing_pr_url(
-        cfg, route.repo_path, gh_repo, branch, head, base_branch, custody, base_verifier=base_verifier,
+    post_entries = _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody)
+    new_urls = [
+        entry["url"].strip()
+        for entry in post_entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("url"), str)
+        and entry["url"].strip()
+        and entry["url"].strip() not in pre_existing_urls
+    ]
+    if len(new_urls) == 1:
+        try:
+            return _verify_pr_url(
+                cfg, route.repo_path, gh_repo, new_urls[0], branch, head, base_branch, custody, base_verifier=base_verifier,
+            )
+        except WorkerError as exc:
+            close_note = _close_mismatched_pr(cfg, route.repo_path, gh_repo, new_urls[0], custody)
+            raise WorkerError(f"{exc} ({close_note})") from exc
+    if len(new_urls) > 1:
+        close_notes = [
+            _close_mismatched_pr(cfg, route.repo_path, gh_repo, url, custody)
+            for url in new_urls
+        ]
+        raise WorkerError(
+            f"gh pr create did not return a URL and multiple newly created PRs were found ({'; '.join(close_notes)})"
+        )
+    raise WorkerError(
+        "gh pr create succeeded without returning a PR URL and no newly created PR could be identified for verification or closure"
     )
-    if not verified:
-        raise WorkerError("gh pr create succeeded but no matching verified PR was found")
-    return verified
 
 
 # --- settlement -------------------------------------------------------------

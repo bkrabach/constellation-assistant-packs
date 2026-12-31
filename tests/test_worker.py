@@ -230,6 +230,16 @@ if args[:2] == ["pr", "list"]:
         if row.get("headRepository") == "$REPO":
             row["headRepository"] = {"nameWithOwner": owner_repo(repo_slug)}
         entries.append(row)
+    created = state.get("created")
+    if (
+        isinstance(created, dict)
+        and not state.get("hide_created_in_list")
+        and str(created.get("state") or "").upper() == "OPEN"
+        and created.get("url")
+        and created.get("headRefName") == branch
+    ):
+        if not any(e.get("url") == created.get("url") for e in entries):
+            entries.append(dict(created))
     print(json.dumps(entries))
     sys.exit(0)
 if args[:2] == ["pr", "create"]:
@@ -239,7 +249,7 @@ if args[:2] == ["pr", "create"]:
     branch = opt("--head=")
     base = opt("--base=") or "main"
     repo_slug = opt("--repo=")
-    url = state.get("create_output", "https://github.com/example/project/pull/42").strip()
+    url = (state.get("created_url") or state.get("create_output", "https://github.com/example/project/pull/42")).strip()
     state["created"] = {
         "url": url,
         "state": "OPEN",
@@ -2079,10 +2089,10 @@ print(json.dumps({
                     repo_view={"isPrivate": True},
                     create_output="https://github.com/example/ops-personal/pull/7\n",
                 )
-                real_existing = worker._existing_pr_url
+                real_list = worker._list_open_prs
 
                 def mutate_after_push(*args, **kwargs):
-                    res = real_existing(*args, **kwargs)
+                    res = real_list(*args, **kwargs)
                     state_path = self.root / "gh_state.json"
                     payload = json.loads(state_path.read_text())
                     payload["repo_view"] = {**payload.get("repo_view", {}), **mutate_view}
@@ -2091,7 +2101,7 @@ print(json.dumps({
 
                 with (
                     self.patch_origin_slug(origin, "github.com/example/ops-personal"),
-                    mock.patch.object(worker, "_existing_pr_url", side_effect=mutate_after_push),
+                    mock.patch.object(worker, "_list_open_prs", side_effect=mutate_after_push),
                 ):
                     record = self.run_once(
                         gh_bin=str(self.gh),
@@ -2669,6 +2679,74 @@ print(json.dumps({
                     self.assertIn("closed mismatched PR", record["pr_error"])
                     self.assertEqual(gh_snapshot["created"]["state"], "CLOSED")
                     self.assertEqual(gh_snapshot["closed_urls"], ["https://github.com/example/project/pull/785"])
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
+        # 9d. gh pr create succeeds with empty or non-URL stdout while the remote feature branch
+        #     or merge-base changes during creation: fallback identifies the newly created PR
+        #     without pre-filtering by reviewed SHA/base, closes it automatically, leaves pre-existing
+        #     PRs untouched, and settles as pr_failed (blocked) without resolving.
+        pre_existing_pr = {
+            "url": "https://github.com/example/project/pull/701",
+            "state": "OPEN",
+            "headRefName": "$BRANCH",
+            "headRefOid": "0" * 40,
+            "baseRefName": "main",
+            "headRepository": "$REPO",
+        }
+        for label, create_stdout, race_kind, hide_created in (
+            ("empty stdout + feature branch race", "", "feature", False),
+            ("non-URL stdout + merge-base race", "Pull request created.\n", "base", False),
+            ("empty stdout + unidentifiable created PR", "", "feature", True),
+        ):
+            with self.subTest(label):
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.queue({"title": f"No-URL create fallback ({label})"})
+                self.behave(
+                    shell=(
+                        "echo n1 > n1.txt && git add n1.txt && git commit -qm n1 "
+                        "&& echo n2 > n2.txt && git add n2.txt && git commit -qm n2"
+                    ),
+                    reply="Done.",
+                )
+                self.gh_state(
+                    existing=[pre_existing_pr],
+                    create_output=create_stdout,
+                    created_url="https://github.com/example/project/pull/786",
+                    hide_created_in_list=hide_created,
+                )
+                real_gh_9d = worker._gh
+
+                def mutate_before_no_url_create(cfg_arg, cwd_arg, custody_arg, *gh_args):
+                    if list(gh_args[:2]) == ["pr", "create"]:
+                        head_opt = next((a.split("=", 1)[1] for a in gh_args if a.startswith("--head=")), "")
+                        if race_kind == "feature":
+                            tip = git(origin, "rev-parse", f"refs/heads/{head_opt}")
+                            extra = git(origin, "commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "late unreviewed push")
+                            git(origin, "update-ref", f"refs/heads/{head_opt}", extra)
+                        else:
+                            intermediate = git(origin, "rev-parse", f"refs/heads/{head_opt}^")
+                            git(origin, "update-ref", "refs/heads/main", intermediate)
+                    return real_gh_9d(cfg_arg, cwd_arg, custody_arg, *gh_args)
+
+                with (
+                    self.patch_origin_slug(origin),
+                    mock.patch.object(worker, "_gh", side_effect=mutate_before_no_url_create),
+                ):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+                self.assertFalse(worker.succeeded(record))
+                self.assertNotIn("pr_url", record)
+                gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+                if hide_created:
+                    self.assertIn("no newly created PR could be identified", record["pr_error"])
+                    self.assertEqual(gh_snapshot.get("closed_urls") or [], [])
+                else:
+                    self.assertIn("closed mismatched PR https://github.com/example/project/pull/786", record["pr_error"])
+                    self.assertEqual(gh_snapshot["created"]["state"], "CLOSED")
+                    self.assertEqual(gh_snapshot["closed_urls"], ["https://github.com/example/project/pull/786"])
+                self.assertNotIn("https://github.com/example/project/pull/701", gh_snapshot.get("closed_urls") or [])
                 self.assertNotIn("resolve", self.tracker_state()[1])
                 self.assert_clean()
 
