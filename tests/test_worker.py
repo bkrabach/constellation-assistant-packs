@@ -1679,6 +1679,18 @@ print(json.dumps({
                 f"{sys.executable} -c \"open('u32be.txt', 'wb').write('org/ops-personal'.encode('utf-32-be'))\" "
                 "&& git add u32be.txt && git commit -qm u32be"
             ), "", APPROVE_ALL),
+            ("empty subtree private directory name", {"title": "Clean"}, (
+                f"{sys.executable} -c \""
+                "import subprocess; "
+                "empty = subprocess.check_output(['git', 'mktree'], input=b'').decode().strip(); "
+                "base_entries = subprocess.check_output(['git', 'ls-tree', 'HEAD']).decode(); "
+                "tree = subprocess.check_output(['git', 'mktree'], "
+                "input=(base_entries + f'040000 tree {empty}\\tops-personal\\n').encode()).decode().strip(); "
+                "parent = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); "
+                "c1 = subprocess.check_output(['git', 'commit-tree', tree, '-p', parent, '-m', 'empty dir'], text=True).strip(); "
+                "subprocess.check_call(['git', 'reset', '--hard', '-q', c1])\" "
+                "&& echo clean > clean.txt && git add clean.txt && git commit -qm clean"
+            ), "", APPROVE_ALL),
             ("gitattributes -diff suppressed file", {"title": "Clean"}, (
                 "printf '*.dat -diff\\n' > .gitattributes && echo 'org/ops-personal' > secret.dat "
                 "&& git add .gitattributes secret.dat && git commit -qm attrs"

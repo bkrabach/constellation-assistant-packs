@@ -1405,7 +1405,7 @@ def _scan_commit_blobs(
     git_prefix = _git_prefix("-C", repo)
     for commit in commits:
         _check_active(custody)
-        raw = _git("-C", repo, "diff-tree", "--no-commit-id", "--root", "-r", "-m", "-z", "--no-renames", commit)
+        raw = _git("-C", repo, "diff-tree", "--no-commit-id", "--root", "-r", "-t", "-m", "-z", "--no-renames", commit)
         parts = [p for p in raw.split("\0") if p] if raw else []
         if len(parts) % 2 != 0:
             raise WorkerError("could not inspect commit tree entries for publication boundary check")
@@ -1420,7 +1420,7 @@ def _scan_commit_blobs(
             if len(fields) < 5:
                 raise WorkerError("could not inspect commit tree entries for publication boundary check")
             new_mode, new_sha = fields[1], fields[3]
-            if new_mode == "160000" or new_sha == "0" * 40 or new_sha in seen_blobs:
+            if new_mode in ("040000", "160000") or new_sha == "0" * 40 or new_sha in seen_blobs:
                 continue
             seen_blobs.add(new_sha)
             _check_active(custody)
