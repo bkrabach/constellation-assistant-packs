@@ -1393,6 +1393,68 @@ print(json.dumps({
                 self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 self.assertNotIn("resolve", self.tracker_state()[1])
+                if name == "committed rejected change reverted":
+                    self.assertNotIn("retry_recovery_branch", record)
+                self.assert_clean()
+
+        # Retry committing a revert or multiple commits ending at the base tree (including blocked retries)
+        # retains the rejected branch AND preserves the retry commits under a persistent recovery branch.
+        for name, retry_turn, expected_outcome, check_parent_file in (
+            (
+                "committed revert on retry",
+                {"shell": "git revert --no-edit HEAD", "reply": "Committed revert."},
+                "needs_review",
+                None,
+            ),
+            (
+                "multi-commit retry ending at base tree",
+                {
+                    "shell": (
+                        "echo interim > extra.txt && git add extra.txt && git commit -qm 'interim work' "
+                        "&& git rm -q fix.txt extra.txt && git commit -qm 'back to base tree'"
+                    ),
+                    "reply": "Tried approach and backed out.",
+                },
+                "needs_review",
+                "extra.txt",
+            ),
+            (
+                "blocked retry after committed revert",
+                {"shell": "git revert --no-edit HEAD", "reply": "NEEDS_HUMAN: cannot safely proceed after revert"},
+                "blocked",
+                None,
+            ),
+        ):
+            with self.subTest(name):
+                counter = self.root / f"review-count-rec-{name.replace(' ', '_')}"
+                self.queue({"title": f"Retry recovery check {name}"})
+                self.behave(turns=[
+                    {"shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1", "reply": "v1"},
+                    retry_turn,
+                ])
+                self.gh_state(create_output="https://github.com/example/project/pull/996\n")
+                route = (
+                    "resolve_on_complete = true\nauto_pr = true\nmax_review_retries = 2\n"
+                    + self.reviewer(reject_body % str(counter))
+                )
+                with self.patch_origin_slug(origin):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), (expected_outcome, True, "blocked"))
+                self.assertEqual(record["review_retries"], 1)
+                self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+                self.assertEqual(git(self.repo, "show", f"{record['branch']}:fix.txt"), "v1")
+                rec_branch = record["retry_recovery_branch"]
+                self.assertTrue(rec_branch.startswith(f"{record['branch']}-retry-"))
+                self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{rec_branch}"), record["retry_recovery_sha"])
+                self.assertNotEqual(record["retry_recovery_sha"], record["head_sha"])
+                if check_parent_file:
+                    self.assertEqual(git(self.repo, "show", f"{rec_branch}^:{check_parent_file}"), "interim")
+                if expected_outcome == "needs_review":
+                    self.assertIn(f"retry commits saved to {rec_branch}", record["reason"])
+                self.assertNotIn("pr_url", record)
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+                self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+                self.assertNotIn("resolve", self.tracker_state()[1])
                 self.assert_clean()
 
     def test_review_retry_skips_non_retryable_review_failures_and_respects_blocker(self) -> None:

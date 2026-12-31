@@ -818,6 +818,7 @@ def preserve_work(
     item_id: str,
     *,
     expected_old: str | None = None,
+    recovery: dict | None = None,
 ) -> tuple[str | None, list[str], str | None]:
     """Save the checkout's commits and uncommitted files to ``branch`` in the source repository.
 
@@ -902,6 +903,18 @@ def preserve_work(
         if not has_changes:
             if expected_old is not None:
                 cas_ref(expected_old, expected_old)
+                if head != base and head != expected_old:
+                    recovery_branch = f"{branch}-retry-{uuid.uuid4().hex[:6]}"
+                    proc = subprocess.run(
+                        _git_prefix("-C", repo, "update-ref", f"refs/heads/{recovery_branch}", head, ""),
+                        capture_output=True, text=True, errors="replace", timeout=60,
+                    )
+                    if proc.returncode != 0:
+                        raise WorkerError(
+                            f"could not preserve retry commits on {recovery_branch}: {redact(proc.stderr).strip()[:300]}"
+                        )
+                    if recovery is not None:
+                        recovery.update(branch=recovery_branch, head_sha=head)
             return None, [], None
 
         if expected_old is not None:
@@ -1943,9 +1956,10 @@ def _work_item(
     def save_checkout() -> tuple[str | None, list[str], str | None]:
         nonlocal keep, saved_for_turn, saved_head
         expected_old = saved_head
+        retry_recovery: dict = {}
         try:
             saved_branch, files, target_head = preserve_work(
-                route, checkout, base, branch, item_id, expected_old=expected_old
+                route, checkout, base, branch, item_id, expected_old=expected_old, recovery=retry_recovery,
             )
             if saved_branch:
                 assert target_head is not None
@@ -1958,6 +1972,9 @@ def _work_item(
                 record.update(branch=None, changed_files=[])
                 record.pop("head_sha", None)
                 record.pop("review", None)
+            elif retry_recovery:
+                record["retry_recovery_branch"] = retry_recovery["branch"]
+                record["retry_recovery_sha"] = retry_recovery["head_sha"]
             saved_for_turn = True
             return saved_branch, files, target_head
         except Exception as exc:
@@ -2033,9 +2050,14 @@ def _work_item(
                     if early is not None:
                         break
                     if not retry_saved:
+                        rec_note = (
+                            f"; retry commits saved to {record['retry_recovery_branch']}"
+                            if record.get("retry_recovery_branch")
+                            else ""
+                        )
                         early = (
                             "needs_review",
-                            f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} reverted all changes; retained previous revision): {gate['detail']}",
+                            f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} reverted all changes; retained previous revision{rec_note}): {gate['detail']}",
                         )
                         break
                     assert retry_head is not None
