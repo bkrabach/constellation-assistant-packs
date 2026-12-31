@@ -1199,6 +1199,66 @@ print(json.dumps({
         worker.remove_checkout(self.workspace / "checkouts" / "recovery")
         self.assert_clean()
 
+        # Concurrent branch advance immediately AFTER preserve_work CAS (between save_checkout and review)
+        # refuses to adopt, review, or publish the concurrent writer's commit.
+        for name, move_on_call, turns in (
+            (
+                "moved after initial save before review",
+                1,
+                [{"shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1", "reply": "v1"}],
+            ),
+            (
+                "moved after retry save before re-review",
+                2,
+                [
+                    {"shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1", "reply": "v1"},
+                    {"shell": "echo v2 > fix.txt && git add fix.txt && git commit -qm v2", "reply": "v2"},
+                ],
+            ),
+        ):
+            with self.subTest(name):
+                counter = self.root / f"review-count-post-cas-{move_on_call}"
+                self.queue({"title": f"Post-CAS move {name}"})
+                self.behave(turns=turns)
+                self.gh_state(create_output="https://github.com/example/project/pull/997\n")
+                route = (
+                    "resolve_on_complete = true\nauto_pr = true\nmax_review_retries = 2\n"
+                    + self.reviewer(reject_body % str(counter))
+                )
+                post_calls = 0
+                moved_sha = ""
+                worker_sha = ""
+
+                def move_after_preserve(route_arg, checkout_arg, base_arg, branch_arg, item_id_arg, **kwargs):
+                    nonlocal post_calls, moved_sha, worker_sha
+                    res = real_preserve(route_arg, checkout_arg, base_arg, branch_arg, item_id_arg, **kwargs)
+                    post_calls += 1
+                    if post_calls == move_on_call:
+                        worker_sha = res[2]
+                        moved_sha = git(
+                            self.repo, "commit-tree", f"{worker_sha}^{{tree}}", "-p", worker_sha, "-m", "post-cas writer"
+                        )
+                        git(self.repo, "update-ref", f"refs/heads/{branch_arg}", moved_sha)
+                    return res
+
+                with self.patch_origin_slug(origin), mock.patch.object(
+                    worker, "preserve_work", side_effect=move_after_preserve
+                ):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("needs_review", True, "blocked"))
+                self.assertIn("CONCURRENT_UPDATE", record["reason"])
+                self.assertEqual(record["head_sha"], worker_sha)
+                self.assertEqual(record["branch_head_sha"], moved_sha)
+                self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{record['branch']}"), moved_sha)
+                self.assertNotIn("review", record)
+                self.assertNotIn("pr_url", record)
+                expected_reviews = 0 if move_on_call == 1 else 1
+                self.assertEqual(int(counter.read_text()) if counter.exists() else 0, expected_reviews)
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
+                self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
         # Retry reverting all changes back to base retains the previously saved rejected revision
         # (both for a committed change and for an uncommitted snapshot) and neither opens a PR nor resolves.
         for name, first_shell, revert_shell in (
@@ -2066,16 +2126,35 @@ print(json.dumps({
     def test_auto_pr_failure_leaves_branch_intact_and_blocks_without_claiming_success(self) -> None:
         route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
 
-        # 1. No origin remote: refused at preflight before prompting or touching the repo.
+        # 1. No origin remote: refused at preflight before prompting or touching the repo,
+        #    and a pre-existing checkout at the deterministic nonce path is never deleted.
+        fixed_uuid = worker.uuid.UUID(int=0x1234)
+        preexisting = self.workspace / "checkouts" / f"demo-1-{fixed_uuid.hex[:8]}"
+        preexisting.mkdir(parents=True, exist_ok=True)
+        sentinel = preexisting / "sentinel.txt"
+        sentinel.write_text("retain-existing-work\n")
         self.queue({"title": "No origin push failure"})
         self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
         self.gh_state()
-        record = self.run_once(gh_bin=str(self.gh), route=route)
+        with mock.patch.object(worker.uuid, "uuid4", return_value=fixed_uuid):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
         self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("refused", True, "blocked"))
         self.assertFalse(record["prompted"])
         self.assertIn("no origin push URL", record["reason"])
         self.assertEqual(self.gh_calls(), [])
         self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assertEqual(sentinel.read_text(), "retain-existing-work\n")
+
+        # Even without preflight refusal, colliding with an existing checkout path refuses without deleting it.
+        self.queue({"title": "Colliding checkout directory"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        with mock.patch.object(worker.uuid, "uuid4", return_value=fixed_uuid):
+            record = self.run_once(route="")
+        self.assertEqual((record["outcome"], record["item_state"]), ("failed", "open"))
+        self.assertFalse(record["prompted"])
+        self.assertIn("already exists", record["reason"])
+        self.assertEqual(sentinel.read_text(), "retain-existing-work\n")
+        worker.remove_checkout(preexisting)
         self.assert_clean()
 
         # 2. Real git push rejection by remote hook: gh pr is never called, branch survives locally, item settles as blocked.

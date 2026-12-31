@@ -794,18 +794,19 @@ def preserve_work(
     item_id: str,
     *,
     expected_old: str | None = None,
-) -> tuple[str | None, list[str]]:
+) -> tuple[str | None, list[str], str | None]:
     """Save the checkout's commits and uncommitted files to ``branch`` in the source repository.
 
     The agent controls the checkout's ``.git``, so no Git command here runs with
     its configuration or hooks: commits are fetched into a temporary staging ref,
     uncommitted files are snapshotted with the source repository's Git directory
     and a temporary index, and ``refs/heads/{branch}`` is updated atomically with
-    compare-and-swap only after all validations pass. When ``expected_old`` is
-    given (a retry save), a concurrent branch update fails closed without
-    overwriting ``refs/heads/{branch}``, an identical snapshot leaves the prior
-    commit untouched, and a retry that reverts all changes leaves the previously
-    saved revision intact and returns ``(None, [])``.
+    compare-and-swap only after all validations pass. Returns ``(branch, files, sha)``
+    with the exact immutable commit SHA that was written (or retained). When
+    ``expected_old`` is given (a retry save), a concurrent branch update fails
+    closed without overwriting ``refs/heads/{branch}``, an identical snapshot
+    leaves the prior commit untouched, and a retry that reverts all changes
+    leaves the previously saved revision intact and returns ``(None, [], None)``.
     """
     if checkout.is_symlink() or not checkout.is_dir():
         raise WorkerError("checkout was replaced; its work cannot be saved")
@@ -867,7 +868,7 @@ def preserve_work(
         if not files:
             if expected_old is not None:
                 cas_ref(expected_old, expected_old)
-            return None, []
+            return None, [], None
 
         if expected_old is not None:
             old_state = _commit_state(repo, expected_old, item_id)
@@ -878,8 +879,9 @@ def preserve_work(
             target_head = expected_old if (head == expected_old or same_snapshot) else head
             cas_ref(target_head, expected_old)
         else:
-            cas_ref(head, "")
-        return branch, files
+            target_head = head
+            cas_ref(target_head, "")
+        return branch, files, target_head
     finally:
         subprocess.run(_git_prefix("-C", repo, "update-ref", "-d", staging), capture_output=True, timeout=60)
 
@@ -1817,14 +1819,23 @@ def _work_item(
     cfg: WorkerConfig, route: Route, item: dict, record: dict, custody: subprocess.Popen
 ) -> tuple[str, str]:
     """Run the turn in a fresh clone, optionally retry review findings, save and open a PR."""
+    record["backend"] = route.backend
+    expected_target: tuple[str, str, str, bool] | None = None
+    if route.auto_pr:
+        expected_target = _preflight_auto_pr(cfg, route, custody)
+
     item_id, nonce = item["id"], uuid.uuid4().hex[:8]
     branch = f"{route.branch_prefix}{item_id}-{nonce}"
     cfg.worktree_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     checkout = cfg.worktree_root / f"{item_id}-{nonce}"
+    try:
+        checkout.mkdir(mode=0o700, exist_ok=False)
+    except FileExistsError as exc:
+        raise WorkerError(f"checkout path {checkout} already exists; refusing to overwrite existing work") from exc
+
     base, keep, live = "", False, False
     turn_prompted, saved_for_turn = False, False
     total_denied = 0
-    record["backend"] = route.backend
 
     def run_turn(prompt_text: str) -> dict:
         nonlocal live, turn_prompted, saved_for_turn, total_denied
@@ -1847,24 +1858,26 @@ def _work_item(
 
     saved_head: str | None = None
 
-    def save_checkout() -> tuple[str | None, list[str]]:
+    def save_checkout() -> tuple[str | None, list[str], str | None]:
         nonlocal keep, saved_for_turn, saved_head
         expected_old = saved_head
         try:
-            saved_branch, files = preserve_work(route, checkout, base, branch, item_id, expected_old=expected_old)
+            saved_branch, files, target_head = preserve_work(
+                route, checkout, base, branch, item_id, expected_old=expected_old
+            )
             if saved_branch:
-                new_head = _git("-C", str(route.repo_path), "rev-parse", "--verify", f"refs/heads/{saved_branch}")
+                assert target_head is not None
                 record.update(branch=saved_branch, changed_files=files[:50])
-                if record.get("head_sha") and record["head_sha"] != new_head:
+                if record.get("head_sha") and record["head_sha"] != target_head:
                     record.pop("review", None)
-                record["head_sha"] = new_head
-                saved_head = new_head
+                record["head_sha"] = target_head
+                saved_head = target_head
             elif expected_old is None:
                 record.update(branch=None, changed_files=[])
                 record.pop("head_sha", None)
                 record.pop("review", None)
             saved_for_turn = True
-            return saved_branch, files
+            return saved_branch, files, target_head
         except Exception as exc:
             keep = True
             saved_for_turn = True
@@ -1877,6 +1890,17 @@ def _work_item(
                     record.pop("review", None)
             log.error("could not save the work of %s; kept %s: %s", item_id, kept, exc)
             raise SaveFailed(f"NEEDS_HUMAN: checkout kept at {kept}; work was not saved ({exc})") from exc
+
+    def branch_moved(repo_str: str, branch_name: str, expected_sha: str) -> tuple[str, str] | None:
+        current = _git("-C", repo_str, "rev-parse", "--verify", f"refs/heads/{branch_name}", check=False)
+        if current == expected_sha:
+            return None
+        record["branch_head_sha"] = current or "missing"
+        record.pop("review", None)
+        return (
+            "needs_review",
+            f"CONCURRENT_UPDATE: {branch_name} moved from {expected_sha[:12]} to {(current or 'missing')[:12]}; refusing to review or publish",
+        )
 
     def turn_stop_outcome(turn: dict, saved_branch: str | None) -> tuple[str, str] | None:
         reply_text = turn["reply"]
@@ -1895,53 +1919,57 @@ def _work_item(
     saved: str | None = None
     reply = ""
     early: tuple[str, str] | None = None
-    expected_target: tuple[str, str, str, bool] | None = None
 
     try:
-        if route.auto_pr:
-            expected_target = _preflight_auto_pr(cfg, route, custody)
         base = prepare_checkout(cfg, route, checkout)
         turn = run_turn(build_prompt(cfg, route, item))
-        saved, _ = save_checkout()
+        saved, _, initial_head = save_checkout()
         reply = turn["reply"]
         early = turn_stop_outcome(turn, saved)
         if early is None and route.review_cmd and saved:
+            assert initial_head is not None
             repo = str(route.repo_path)
-            state = _commit_state(repo, saved, item_id)
-            head = state[0]
-            gate = review_gate(cfg, route, item_id, base, head, saved, custody)
-            record.update(head_sha=head, review=gate)
-            retries_used = 0
-            while not gate["passed"] and gate.get("rejected") and retries_used < route.max_review_retries:
-                retries_used += 1
-                record["review_retries"] = retries_used
-                retry_prompt = build_review_fix_prompt(
-                    cfg, route, item, saved, head, gate, retries_used, route.max_review_retries
-                )
-                turn = run_turn(retry_prompt)
-                retry_saved, _ = save_checkout()
-                reply = turn["reply"]
-                early = turn_stop_outcome(turn, retry_saved or saved)
-                if early is not None:
-                    break
-                if not retry_saved:
-                    early = (
-                        "needs_review",
-                        f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} reverted all changes; retained previous revision): {gate['detail']}",
-                    )
-                    break
-                saved = retry_saved
-                new_state = _commit_state(repo, saved, item_id)
-                if new_state[0] == state[0]:
-                    early = (
-                        "needs_review",
-                        f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} produced no new commit): {gate['detail']}",
-                    )
-                    break
-                state = new_state
-                head = state[0]
+            head = initial_head
+            early = branch_moved(repo, saved, head)
+            if early is None:
+                state = _commit_state(repo, head, item_id)
                 gate = review_gate(cfg, route, item_id, base, head, saved, custody)
                 record.update(head_sha=head, review=gate)
+                retries_used = 0
+                while not gate["passed"] and gate.get("rejected") and retries_used < route.max_review_retries:
+                    retries_used += 1
+                    record["review_retries"] = retries_used
+                    retry_prompt = build_review_fix_prompt(
+                        cfg, route, item, saved, head, gate, retries_used, route.max_review_retries
+                    )
+                    turn = run_turn(retry_prompt)
+                    retry_saved, _, retry_head = save_checkout()
+                    reply = turn["reply"]
+                    early = turn_stop_outcome(turn, retry_saved or saved)
+                    if early is not None:
+                        break
+                    if not retry_saved:
+                        early = (
+                            "needs_review",
+                            f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} reverted all changes; retained previous revision): {gate['detail']}",
+                        )
+                        break
+                    assert retry_head is not None
+                    saved = retry_saved
+                    early = branch_moved(repo, saved, retry_head)
+                    if early is not None:
+                        break
+                    new_state = _commit_state(repo, retry_head, item_id)
+                    if new_state[0] == state[0]:
+                        early = (
+                            "needs_review",
+                            f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} produced no new commit): {gate['detail']}",
+                        )
+                        break
+                    state = new_state
+                    head = retry_head
+                    gate = review_gate(cfg, route, item_id, base, head, saved, custody)
+                    record.update(head_sha=head, review=gate)
     finally:
         try:
             # Also on failure, stop or lost custody: partial work is kept for review.
@@ -1965,6 +1993,9 @@ def _work_item(
     assert gate is not None
     if not gate["passed"]:
         return "needs_review", f"REVIEW_FAILED: {saved} at {head}: {gate['detail']}"
+    moved = branch_moved(str(route.repo_path), saved, head)
+    if moved is not None:
+        return moved
     pr_url, pr_failure = _maybe_open_pr(
         cfg, route, item, record, saved, custody, base=base, head=head, gate=gate, expected_target=expected_target,
     )
