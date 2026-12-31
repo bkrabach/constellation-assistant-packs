@@ -1225,16 +1225,55 @@ def _has_private_repo_ref(text: str) -> bool:
 
 
 def _blob_has_match(data: bytes, predicate) -> bool:
-    """Inspect raw blob bytes as UTF-8, UTF-16LE, and UTF-16BE (both byte alignments)."""
+    """Inspect raw blob bytes as UTF-8, UTF-16LE/BE, and UTF-32LE/BE (all byte alignments)."""
     if predicate(data.decode("utf-8", errors="replace")):
         return True
-    for encoding in ("utf-16-le", "utf-16-be"):
-        for offset in (0, 1):
+    for width, encoding in ((2, "utf-16-le"), (2, "utf-16-be"), (4, "utf-32-le"), (4, "utf-32-be")):
+        for offset in range(width):
             chunk = data[offset:]
-            usable = len(chunk) - (len(chunk) % 2)
-            if usable >= 2 and predicate(chunk[:usable].decode(encoding, errors="replace")):
+            usable = len(chunk) - (len(chunk) % width)
+            if usable >= width and predicate(chunk[:usable].decode(encoding, errors="replace")):
                 return True
     return False
+
+
+def _is_text_chars(text: str) -> bool:
+    return "\0" not in text and all(ch in "\t\n\r" or (ord(ch) >= 0x20 and not 0x7F <= ord(ch) <= 0x9F) for ch in text)
+
+
+def _decode_inspectable_texts(data: bytes) -> list[str] | None:
+    """Strictly decode recognized UTF-8/UTF-16/UTF-32 text; return None for opaque/binary/compressed blobs."""
+    if not data:
+        return [""]
+    if b"\0" not in data:
+        try:
+            text = data.decode("utf-8")
+            return [text] if _is_text_chars(text) else None
+        except UnicodeDecodeError:
+            return None
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        try:
+            text = data.decode("utf-32")
+            return [text] if _is_text_chars(text) else None
+        except UnicodeDecodeError:
+            return None
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            text = data.decode("utf-16")
+            return [text] if _is_text_chars(text) else None
+        except UnicodeDecodeError:
+            return None
+    candidates: list[str] = []
+    for width, encoding in ((4, "utf-32-le"), (4, "utf-32-be"), (2, "utf-16-le"), (2, "utf-16-be")):
+        if len(data) % width != 0:
+            continue
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if _is_text_chars(text):
+            candidates.append(text)
+    return candidates or None
 
 
 def _blob_has_private_repo_ref(data: bytes) -> bool:
@@ -1338,10 +1377,18 @@ def _scan_commit_blobs(
                 raise WorkerError("refusing to publish Git LFS pointer without verified LFS object upload")
             if _blob_has_match(proc.stdout, _has_secret):
                 raise WorkerError("refusing to publish secret material in blob content")
-            if check_private_names and _blob_has_private_repo_ref(proc.stdout):
-                raise WorkerError(
-                    f"refusing to publish private (-personal) reference in blob content to public repository {gh_repo}"
-                )
+            if check_private_names:
+                texts = _decode_inspectable_texts(proc.stdout)
+                if _blob_has_private_repo_ref(proc.stdout) or (
+                    texts is not None and any(_has_private_repo_ref(text) for text in texts)
+                ):
+                    raise WorkerError(
+                        f"refusing to publish private (-personal) reference in blob content to public repository {gh_repo}"
+                    )
+                if texts is None:
+                    raise WorkerError(
+                        f"refusing to auto-publish opaque or unsupported-encoding blob ({rel_path}) to public repository {gh_repo}"
+                    )
 
 
 def _scan_commit_objects(

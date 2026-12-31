@@ -1501,6 +1501,14 @@ print(json.dumps({
                 f"{sys.executable} -c \"open('u16be.txt', 'wb').write('org/ops-personal'.encode('utf-16-be'))\" "
                 "&& git add u16be.txt && git commit -qm u16be"
             ), "", APPROVE_ALL),
+            ("utf-32le blob private name", {"title": "Clean"}, (
+                f"{sys.executable} -c \"open('u32le.txt', 'wb').write('org/ops-personal'.encode('utf-32-le'))\" "
+                "&& git add u32le.txt && git commit -qm u32le"
+            ), "", APPROVE_ALL),
+            ("utf-32be blob private name", {"title": "Clean"}, (
+                f"{sys.executable} -c \"open('u32be.txt', 'wb').write('org/ops-personal'.encode('utf-32-be'))\" "
+                "&& git add u32be.txt && git commit -qm u32be"
+            ), "", APPROVE_ALL),
             ("gitattributes -diff suppressed file", {"title": "Clean"}, (
                 "printf '*.dat -diff\\n' > .gitattributes && echo 'org/ops-personal' > secret.dat "
                 "&& git add .gitattributes secret.dat && git commit -qm attrs"
@@ -1532,6 +1540,35 @@ print(json.dumps({
                 self.assertIn("private (-personal) reference", record["pr_error"])
                 self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+                self.assert_clean()
+
+        # Compressed or opaque binary blobs on public auto-PR routes fail closed while retaining the local branch.
+        for name, shell in (
+            ("gzip compressed private name", (
+                f"{sys.executable} -c \"import gzip; open('doc.gz', 'wb').write(gzip.compress(b'org/ops-personal'))\" "
+                "&& git add doc.gz && git commit -qm gz"
+            )),
+            ("zip compressed private name", (
+                f"{sys.executable} -c \"import zipfile; "
+                "z = zipfile.ZipFile('doc.zip', 'w', zipfile.ZIP_DEFLATED); z.writestr('a.txt', 'org/ops-personal'); z.close()\" "
+                "&& git add doc.zip && git commit -qm zip"
+            )),
+        ):
+            with self.subTest(name):
+                self.queue({"title": f"Opaque check {name}"})
+                self.behave(shell=shell, reply="Done.")
+                self.gh_state()
+                with self.patch_origin_slug(origin, "github.com/example/public-repo"):
+                    record = self.run_once(
+                        gh_bin=str(self.gh),
+                        route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL),
+                    )
+                self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+                self.assertFalse(worker.succeeded(record))
+                self.assertIn("opaque or unsupported-encoding blob", record["pr_error"])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+                self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+                self.assertTrue(git(self.repo, "rev-parse", "--verify", f"refs/heads/{record['branch']}"))
                 self.assert_clean()
 
         # A destination ending in _personal (not -personal) is NOT exempt from the public boundary.
