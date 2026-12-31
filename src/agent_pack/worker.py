@@ -1814,11 +1814,12 @@ def _verify_pr_url(
     return matched
 
 
-def _verify_or_close_created_pr(
+def _verify_or_close_pr_entry(
     cfg: WorkerConfig,
     repo: Path,
     gh_repo: str,
     url: str,
+    entry: dict,
     branch: str,
     head: str,
     base_branch: str,
@@ -1828,10 +1829,6 @@ def _verify_or_close_created_pr(
     base_verifier=None,
 ) -> str:
     req_norm = _normalize_pr_url(url)
-    try:
-        entry = _view_pr(cfg, repo, gh_repo, url, custody)
-    except WorkerError as exc:
-        raise WorkerError(f"{exc} (could not verify attribution of created PR {url}; manual review required)") from exc
     entry_url = entry.get("url") if isinstance(entry.get("url"), str) else ""
     entry_norm = _normalize_pr_url(entry_url) if entry_url else None
     if req_norm is None or entry_norm != req_norm:
@@ -1862,9 +1859,10 @@ def _reconcile_created_pr(
     custody: subprocess.Popen | None,
     *,
     base_verifier=None,
+    expected_url: str | None = None,
     create_error: str | None = None,
 ) -> str:
-    """Reconcile a newly created PR via its per-attempt marker when ``gh pr create`` gave no URL or failed."""
+    """Bounded, non-recursive reconciliation of a newly created PR via its per-attempt marker."""
     if _custody_lost(custody):
         raise CustodyLost("custody lost before PR reconciliation")
     try:
@@ -1876,14 +1874,38 @@ def _reconcile_created_pr(
             ) from list_exc
         raise
     attributed = [
-        url
+        (url, entry)
         for entry in post_entries
-        if (url := _is_attributed_created_pr(entry, gh_repo, branch, base_branch, attempt_marker))
+        if isinstance(entry, dict)
+        and (url := _is_attributed_created_pr(entry, gh_repo, branch, base_branch, attempt_marker))
         and url not in pre_existing_urls
     ]
     if len(attributed) == 1:
-        return _verify_or_close_created_pr(
-            cfg, repo, gh_repo, attributed[0], branch, head, base_branch, attempt_marker, custody,
+        target_url, list_entry = attributed[0]
+        if expected_url is not None:
+            exp_norm = _normalize_pr_url(expected_url)
+            if exp_norm is None or _normalize_pr_url(target_url) != exp_norm:
+                raise WorkerError(
+                    f"reconciled PR URL ({target_url}) disagreed with requested PR URL ({expected_url}); "
+                    "refusing to accept or close automatically (manual reconciliation required)"
+                )
+        if _custody_lost(custody):
+            raise CustodyLost("custody lost during PR reconciliation")
+        try:
+            view_entry = _view_pr(cfg, repo, gh_repo, target_url, custody)
+        except WorkerError as view_exc:
+            # If the listing entry already proves a head/base mismatch on our attributed PR, close it.
+            if not _pr_matches(list_entry, gh_repo, branch, head, base_branch, base_verifier=base_verifier):
+                close_note = _close_mismatched_pr(cfg, repo, gh_repo, target_url, custody)
+                raise WorkerError(
+                    f"created PR failed head/base/repository verification after persistent view failure "
+                    f"({view_exc}; {close_note})"
+                ) from view_exc
+            raise WorkerError(
+                f"{view_exc} (could not verify state of created PR {target_url}; manual reconciliation required)"
+            ) from view_exc
+        return _verify_or_close_pr_entry(
+            cfg, repo, gh_repo, target_url, view_entry, branch, head, base_branch, attempt_marker, custody,
             base_verifier=base_verifier,
         )
     if len(attributed) > 1:
@@ -2091,8 +2113,15 @@ def open_pull_request(
         )
     raw_url = _extract_pr_url(stdout)
     if raw_url:
-        return _verify_or_close_created_pr(
-            cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, attempt_marker, custody,
+        try:
+            entry = _view_pr(cfg, route.repo_path, gh_repo, raw_url, custody)
+        except WorkerError as view_exc:
+            return _reconcile_created_pr(
+                cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker, pre_existing_urls, custody,
+                base_verifier=base_verifier, expected_url=raw_url, create_error=str(view_exc),
+            )
+        return _verify_or_close_pr_entry(
+            cfg, route.repo_path, gh_repo, raw_url, entry, branch, head, base_branch, attempt_marker, custody,
             base_verifier=base_verifier,
         )
     return _reconcile_created_pr(

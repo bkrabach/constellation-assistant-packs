@@ -211,6 +211,12 @@ if args[:2] == ["pr", "list"]:
     if state.get("touch_on_list"):
         Path(state["touch_on_list"]).touch()
         time.sleep(0.2)
+    if state.get("created") and state.get("touch_on_reconcile_list"):
+        Path(state["touch_on_reconcile_list"]).touch()
+        time.sleep(0.2)
+    if state.get("created") and state.get("fail_list_after_create"):
+        sys.stderr.write(state["fail_list_after_create"])
+        sys.exit(1)
     if state.get("fail_list"):
         sys.stderr.write(state["fail_list"])
         sys.exit(1)
@@ -284,6 +290,13 @@ if args[:2] == ["pr", "create"]:
     print(state.get("create_output", url))
     sys.exit(0)
 if args[:2] == ["pr", "view"]:
+    seq = state.get("fail_view_seq")
+    if isinstance(seq, list) and seq:
+        err = seq.pop(0)
+        state_path.write_text(json.dumps(state))
+        if err:
+            sys.stderr.write(err)
+            sys.exit(1)
     if state.get("fail_view"):
         sys.stderr.write(state["fail_view"])
         sys.exit(1)
@@ -3057,6 +3070,118 @@ print(json.dumps({
         self.assertEqual(calls[create_idx + 1 :], [])
         gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
         self.assertEqual(gh_snapshot.get("closed_urls") or [], [])
+        self.assert_clean()
+
+        # 9i. Post-creation gh pr view failure triggers bounded non-recursive reconciliation:
+        #     - 9i-i: transient first view error after branch advance -> list + second view finds our
+        #       attributed mismatched PR, closes ONLY ours, blocks as AUTO_PR_FAILED, never resolves.
+        self.queue({"title": "Transient view error after mismatched create"})
+        self.behave(shell="echo tv > tv.txt && git add tv.txt && git commit -qm tv", reply="Done.")
+        self.gh_state(
+            existing=[pre_existing_pr],
+            create_output="https://github.com/example/project/pull/840\n",
+            fail_view_seq=["HTTP 502: transient view error", ""],
+            post_create_entries=[fork_pr_9h],
+        )
+        real_gh_9i = worker._gh
+
+        def advance_branch_for_9i(cfg_arg, cwd_arg, custody_arg, *gh_args):
+            if list(gh_args[:2]) == ["pr", "create"]:
+                head_opt = next((a.split("=", 1)[1] for a in gh_args if a.startswith("--head=")), "")
+                tip = git(origin, "rev-parse", f"refs/heads/{head_opt}")
+                extra = git(origin, "commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "late unreviewed push")
+                git(origin, "update-ref", f"refs/heads/{head_opt}", extra)
+            return real_gh_9i(cfg_arg, cwd_arg, custody_arg, *gh_args)
+
+        with (
+            self.patch_origin_slug(origin),
+            mock.patch.object(worker, "_gh", side_effect=advance_branch_for_9i),
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertNotIn("pr_url", record)
+        self.assertIn("closed mismatched PR https://github.com/example/project/pull/840", record["pr_error"])
+        gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+        self.assertEqual(gh_snapshot["closed_urls"], ["https://github.com/example/project/pull/840"])
+        self.assertEqual(gh_snapshot["created"]["state"], "CLOSED")
+        self.assertNotIn("https://github.com/example/project/pull/839", gh_snapshot["closed_urls"])
+        self.assertNotIn("resolve", self.tracker_state()[1])
+        self.assert_clean()
+
+        #     - 9i-ii: persistent view + list failure -> bounded (no recursion), closes nothing, reports manual reconciliation.
+        self.queue({"title": "Persistent view and list failure"})
+        self.behave(shell="echo pv > pv.txt && git add pv.txt && git commit -qm pv", reply="Done.")
+        self.gh_state(
+            existing=[pre_existing_pr],
+            create_output="https://github.com/example/project/pull/841\n",
+            fail_view="HTTP 503: view unavailable",
+            fail_list_after_create="HTTP 503: list unavailable",
+        )
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("reconciliation failed", record["pr_error"])
+        self.assertIn("manual reconciliation required", record["pr_error"])
+        calls_9i2 = [c[:2] for c in self.gh_calls()]
+        self.assertEqual(calls_9i2.count(["pr", "view"]), 1)
+        self.assertEqual(calls_9i2.count(["pr", "list"]), 2)
+        self.assertNotIn(["pr", "close"], calls_9i2)
+        self.assert_clean()
+
+        #     - 9i-iii: persistent view failure when list DOES prove mismatch on matching PR -> closes ONLY ours;
+        #       when list shows matching PR (unverifiable via view) -> does NOT close and reports manual reconciliation.
+        for label, advance_branch in (
+            ("persistent view failure with list-proven mismatch", True),
+            ("persistent view failure with matching list entry", False),
+        ):
+            with self.subTest(label):
+                self.queue({"title": label})
+                self.behave(shell="echo pv2 > pv2.txt && git add pv2.txt && git commit -qm pv2", reply="Done.")
+                url = "https://github.com/example/project/pull/842" if advance_branch else "https://github.com/example/project/pull/843"
+                self.gh_state(
+                    existing=[pre_existing_pr],
+                    create_output=f"{url}\n",
+                    fail_view="HTTP 503: view unavailable",
+                    post_create_entries=[fork_pr_9h],
+                )
+                with (
+                    self.patch_origin_slug(origin),
+                    mock.patch.object(
+                        worker, "_gh",
+                        side_effect=advance_branch_for_9i if advance_branch else real_gh_9i,
+                    ),
+                ):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("pr_failed", True, "blocked"))
+                gh_snapshot = json.loads((self.root / "gh_state.json").read_text())
+                if advance_branch:
+                    self.assertEqual(gh_snapshot["closed_urls"], [url])
+                    self.assertEqual(gh_snapshot["created"]["state"], "CLOSED")
+                else:
+                    self.assertEqual(gh_snapshot.get("closed_urls") or [], [])
+                    self.assertIn("manual reconciliation required", record["pr_error"])
+                self.assertNotIn("resolve", self.tracker_state()[1])
+                self.assert_clean()
+
+        #     - 9i-iv: custody loss during post-view reconciliation stops before second view or close.
+        lose_flag.unlink(missing_ok=True)
+        self.queue({"title": "Custody loss during post-view reconciliation"})
+        self.behave(shell="echo cl > cl.txt && git add cl.txt && git commit -qm cl", reply="Done.")
+        self.gh_state(
+            existing=[pre_existing_pr],
+            create_output="https://github.com/example/project/pull/844\n",
+            fail_view_seq=["HTTP 502: transient view error", ""],
+            touch_on_reconcile_list=str(lose_flag),
+        )
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        lose_flag.unlink(missing_ok=True)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("custody_lost", False, "untouched"))
+        calls_9i4 = [c[:2] for c in self.gh_calls()]
+        self.assertEqual(calls_9i4.count(["pr", "view"]), 1)
+        self.assertNotIn(["pr", "close"], calls_9i4)
         self.assert_clean()
 
         # 10. Positive case: remote default branch advances AFTER push to an UNRELATED upstream commit
