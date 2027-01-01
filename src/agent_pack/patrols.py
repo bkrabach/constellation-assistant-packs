@@ -670,7 +670,11 @@ def _relativize_watched_paths(text: str, repo_map: dict[str, str]) -> str:
     return out
 
 
-def _private_leak_kind(text: str, private_markers: tuple[str, ...]) -> str | None:
+def _private_leak_kind(
+    text: str,
+    private_markers: tuple[str, ...],
+    compiled_leak_patterns: tuple[re.Pattern[str], ...] = (),
+) -> str | None:
     if PRIVATE_SUFFIX_RE.search(text):
         return "private_repo_ref"
     if HOME_PATH_RE.search(text):
@@ -678,6 +682,19 @@ def _private_leak_kind(text: str, private_markers: tuple[str, ...]) -> str | Non
     for marker in private_markers:
         if len(marker) >= 3 and re.search(re.escape(marker), text, re.IGNORECASE):
             return "private_marker"
+    if compiled_leak_patterns:
+        lines = text.splitlines() or [text]
+        for pat_re in compiled_leak_patterns:
+            if pat_re.search(text):
+                return "leak_pattern"
+            for line in lines:
+                stripped = line.strip()
+                if pat_re.search(line) or (stripped and pat_re.search(stripped)):
+                    return "leak_pattern"
+                if "/" in line and any(seg and pat_re.search(seg) for seg in line.split("/")):
+                    return "leak_pattern"
+                if any(pat_re.search(tok) for tok in stripped.split()):
+                    return "leak_pattern"
     return None
 
 
@@ -716,6 +733,7 @@ _TRUSTED_LEAK_KINDS = frozenset({
     "private_repo_ref",
     "local_home_path",
     "private_marker",
+    "leak_pattern",
 })
 _PRESERVED_SCHEMA_KEYS = frozenset({
     "precheck", "recent_commits", "public_repo_private_leaks",
@@ -1236,6 +1254,7 @@ def _filter_and_file_findings(
     new_fps: list[str] = []
     add_failures = 0
     repo_map = _public_watched_repo_map(patrol)
+    compiled_leak_pats = _compile_leak_patterns(patrol)
 
     for raw_f in findings:
         if not isinstance(raw_f, dict):
@@ -1273,7 +1292,12 @@ def _filter_and_file_findings(
             rejected.append({"title": title, "reason": "forbidden_repo"})
             continue
         if not is_private:
-            if leak_kind := _private_leak_kind(outbound_blob, patrol.private_markers):
+            leak_kind = _private_leak_kind(outbound_blob, patrol.private_markers, compiled_leak_pats)
+            if not leak_kind and compiled_leak_pats:
+                for field_val in (repo, title, desc, acc):
+                    if field_val and (leak_kind := _private_leak_kind(field_val, patrol.private_markers, compiled_leak_pats)):
+                        break
+            if leak_kind:
                 rejected.append({"reason": "private_leak", "kind": leak_kind})
                 continue
 

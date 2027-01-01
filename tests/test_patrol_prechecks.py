@@ -1564,6 +1564,221 @@ include_github_prs = false
             self.assertFalse(scan_sub["complete"])
             self.assertTrue(any("unscannable_entry:submod" in d for d in scan_sub["diagnostics"]))
 
+    def test_drift_and_craft_sanitize_anchored_leak_patterns_in_public_cli_and_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = root / "backend"
+            web = root / "web"
+            _init_repo(backend, origin="https://github.com/example/backend.git")
+            rev1 = _init_repo(web, origin="https://github.com/example/web.git")
+            _commit_file(web, "src/app.py", "SECRET_TAG=847291\n", "SECRET_TAG=847291")
+            _commit_file(
+                backend,
+                "components/web.source.json",
+                json.dumps({"source": {"revision": rev1}}),
+                "chore: pin web",
+            )
+            fake_gh = _make_fake_gh(
+                root / "fake-gh.py",
+                {
+                    "example/web": [
+                        {
+                            "number": 31,
+                            "title": "SECRET_TAG=847291",
+                            "author": {"login": "app/dependabot"},
+                            "createdAt": "2027-01-01T00:00:00Z",
+                            "headRefName": "worker/SECRET_TAG=847291",
+                        }
+                    ],
+                },
+            )
+            db_path = root / "beads.json"
+            fake_tracker = _make_fake_tracker(root / "fake-tracker.py", db_path)
+            prompt_dir = root / "prompts"
+            prompt_dir.mkdir()
+            capturing_runner = _write_script(
+                root / "capture-runner.py",
+                f"""
+import json, os, sys
+from pathlib import Path
+pid = os.environ.get("PATROL_ID", "unknown")
+Path({str(prompt_dir)!r}).joinpath(f"{{pid}}.txt").write_text(sys.stdin.read(), encoding="utf-8")
+print(json.dumps({{"summary": "clean", "findings": []}}))
+""",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+work_tracker_bin = {json.dumps(str(fake_tracker))}
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+runner_cmd = [{json.dumps(str(capturing_runner))}]
+
+[[patrols]]
+id = "intent-steward"
+repos = [{json.dumps(str(backend))}, {json.dumps(str(web))}]
+[patrols.precheck_config]
+gh_bin = {json.dumps(str(fake_gh))}
+leak_patterns = ["^SECRET_TAG=\\\\d{{6}}$"]
+pin_checks = [
+  {{ source_repo = "example/backend", pin_file = "components/web.source.json", target_repo = "example/web", name = "web-pin" }},
+]
+
+[[patrols]]
+id = "simplifier-craft"
+repos = [{json.dumps(str(web))}]
+[patrols.precheck_config]
+gh_bin = {json.dumps(str(fake_gh))}
+leak_patterns = ["^SECRET_TAG=\\\\d{{6}}$"]
+symbol_checks = [
+  {{ repo = "example/web", pattern = "SECRET_TAG", name = "tag-check" }},
+]
+""",
+                encoding="utf-8",
+            )
+            runner = CliRunner()
+            for pid in ("intent-steward", "simplifier-craft"):
+                cli_pre = runner.invoke(
+                    cli_main,
+                    ["patrol", "precheck", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", pid],
+                )
+                self.assertEqual(cli_pre.exit_code, 0, cli_pre.output)
+                self.assertIn("[redacted-private]", cli_pre.output)
+                self.assertNotIn("SECRET_TAG=847291", cli_pre.output)
+                self.assertNotIn("847291", cli_pre.output)
+
+                cli_run = runner.invoke(
+                    cli_main,
+                    ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", pid, "--force", "--json"],
+                )
+                self.assertEqual(cli_run.exit_code, 0, cli_run.output)
+                prompt_text = (prompt_dir / f"{pid}.txt").read_text(encoding="utf-8")
+                self.assertIn("[redacted-private]", prompt_text)
+                self.assertNotIn("SECRET_TAG=847291", prompt_text)
+                self.assertNotIn("847291", prompt_text)
+
+    def test_public_finding_matching_only_leak_patterns_is_rejected_before_tracker_add(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub_repo = root / "public-app"
+            _init_repo(pub_repo, origin="https://github.com/example/public-app.git")
+            db_path = root / "beads.json"
+            fake_tracker = _make_fake_tracker(root / "fake-tracker.py", db_path)
+            fake_runner = _write_script(
+                root / "runner.py",
+                """
+import json
+print(json.dumps({
+    "summary": "Found issue referencing SECRET_TAG=847291",
+    "findings": [
+        {
+            "title": "Fix routing for internal_host_42",
+            "repo": "example/public-app",
+            "severity": "high",
+            "description": "Seen on internal_host_42.",
+            "acceptance": "Fixed.",
+        },
+        {
+            "title": "Audit tag handling",
+            "repo": "example/public-app",
+            "severity": "medium",
+            "description": "Observed token SECRET_TAG=847291 in log.",
+            "acceptance": "Removed.",
+        },
+        {
+            "title": "Clean public craft fix",
+            "repo": "example/public-app",
+            "severity": "low",
+            "description": "Remove dead helper.",
+            "acceptance": "Tests pass.",
+        },
+    ],
+}))
+""",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+work_tracker_bin = {json.dumps(str(fake_tracker))}
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+runner_cmd = [{json.dumps(str(fake_runner))}]
+
+[[patrols]]
+id = "user-sentinel"
+repos = [{json.dumps(str(pub_repo))}]
+max_items_per_run = 5
+[patrols.precheck_config]
+include_github_prs = false
+leak_patterns = ["internal_host_[0-9]+", "^SECRET_TAG=\\\\d{{6}}$"]
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            rec = run_patrols(cfg, patrol_id="user-sentinel", force=True)[0]
+            self.assertEqual(rec["outcome"], "completed")
+            self.assertEqual(rec["filed_count"], 1)
+            leak_rejects = [r for r in rec["rejected"] if r.get("reason") == "private_leak"]
+            self.assertEqual(len(leak_rejects), 2)
+            self.assertTrue(all(r.get("kind") == "leak_pattern" for r in leak_rejects))
+            # Neither regex-private finding may have been submitted to the tracker
+            stored_text = db_path.read_text(encoding="utf-8")
+            self.assertIn("Clean public craft fix", stored_text)
+            self.assertNotIn("internal_host_42", stored_text)
+            self.assertNotIn("SECRET_TAG=847291", stored_text)
+            self.assertNotIn("847291", stored_text)
+
+    def test_sentinel_reports_incomplete_and_detects_leaks_for_nul_and_oversized_binary_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub_repo = root / "public-app"
+            _init_repo(pub_repo, origin="https://github.com/example/public-app.git")
+            env = _git_env()
+
+            priv_ref = "org/hidden-vault" + "-personal"
+            # 1) NUL-containing tracked file carrying a mandatory private suffix
+            bin_leak = pub_repo / "assets" / "blob.bin"
+            bin_leak.parent.mkdir(parents=True, exist_ok=True)
+            bin_leak.write_bytes(b"\x00\x01\x02" + priv_ref.encode("utf-8") + b"\x00tail")
+            # 2) Oversized NUL-containing tracked binary file (> 2 MiB)
+            big_bin = pub_repo / "assets" / "large.bin"
+            big_bin.write_bytes(b"\x00\x01" + (b"A" * (patrol_prechecks_mod._MAX_LEAK_SCAN_BYTES + 128)))
+
+            subprocess.run(["git", "add", "assets/blob.bin", "assets/large.bin"], cwd=pub_repo, check=True, env=env)
+            subprocess.run(["git", "commit", "-q", "-m", "add binary files"], cwd=pub_repo, check=True, env=env)
+
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+
+[[patrols]]
+id = "user-sentinel"
+repos = [{json.dumps(str(pub_repo))}]
+[patrols.precheck_config]
+include_github_prs = false
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            patrol = next(p for p in cfg.patrols if p.id == "user-sentinel")
+
+            res = run_sentinel_precheck(cfg, patrol)
+            scan = res["public_repo_private_leaks"]["example/public-app"]
+            self.assertFalse(scan["complete"])
+            # Only README.md was cleanly scanned; neither NUL-containing binary file is counted as scanned
+            self.assertEqual(scan["scanned_files"], 1)
+            self.assertTrue(any(d == "binary_file_unscanned:assets/blob.bin" for d in scan["diagnostics"]))
+            self.assertTrue(
+                any(d.startswith("binary_file_unscanned:assets/large.bin (exceeded ") for d in scan["diagnostics"])
+            )
+            self.assertTrue(any("assets/blob.bin:0:" in lk and "private_repo_suffix" in lk and "binary" in lk for lk in scan["leaks"]))
+            self.assertNotIn("hidden-vault", json.dumps(res))
+
 
 if __name__ == "__main__":
     unittest.main()

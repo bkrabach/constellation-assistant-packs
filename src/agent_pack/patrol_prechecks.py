@@ -284,6 +284,26 @@ def _sanitize_commit_line(
     return _sanitize_public_text(line, private_markers, compiled_leak_patterns)
 
 
+def _sanitize_grep_line(
+    line: str,
+    private_markers: tuple[str, ...],
+    compiled_leak_patterns: tuple[re.Pattern[str], ...] | list[re.Pattern[str]] = (),
+) -> str:
+    parts = line.split(":", 2)
+    if len(parts) == 3:
+        rel_path, lineno, content = parts
+        safe_path = _sanitize_path_text(rel_path, private_markers, compiled_leak_patterns)
+        safe_content = _sanitize_public_text(content, private_markers, compiled_leak_patterns)
+        if compiled_leak_patterns and safe_content == content:
+            stripped = content.strip()
+            if stripped and stripped != content:
+                san_stripped = _sanitize_public_text(stripped, private_markers, compiled_leak_patterns)
+                if san_stripped != stripped:
+                    safe_content = content.replace(stripped, san_stripped, 1)
+        return _sanitize_public_text(f"{safe_path}:{lineno}:{safe_content}", private_markers, compiled_leak_patterns)
+    return _sanitize_public_text(line, private_markers, compiled_leak_patterns)
+
+
 def _unique_key(mapping: dict[str, Any], key: str) -> str:
     if key not in mapping:
         return key
@@ -493,15 +513,33 @@ def _gh_pr_list(
     return []
 
 
-def _recent_commits(repos: tuple[str, ...], *, limit: int, timeout_s: float) -> dict[str, list[str]]:
+def _recent_commits(
+    repos: tuple[str, ...],
+    *,
+    limit: int,
+    timeout_s: float,
+    sanitize_public: bool = False,
+    private_markers: tuple[str, ...] = (),
+    compiled_leak_patterns: tuple[re.Pattern[str], ...] = (),
+) -> dict[str, list[str]]:
     recent: dict[str, list[str]] = {}
     for repo in repos:
         local_dir = _is_local_git_repo(repo)
         if local_dir is None:
             continue
         slug = _repo_display_slug(repo)
+        key = (
+            _unique_key(recent, _sanitize_path_text(slug, private_markers, compiled_leak_patterns))
+            if sanitize_public
+            else slug
+        )
         rc, out = _safe_git(local_dir, ["log", "-n", str(limit), "--oneline"], timeout_s=timeout_s)
-        recent[slug] = out.splitlines() if rc == 0 and out else []
+        lines = out.splitlines() if rc == 0 and out else []
+        recent[key] = (
+            [_sanitize_commit_line(ln, private_markers, compiled_leak_patterns) for ln in lines]
+            if sanitize_public
+            else lines
+        )
     return recent
 
 
@@ -596,6 +634,11 @@ def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     gh_bin = str(pc.get("gh_bin", "gh"))
     timeout_s = float(pc.get("git_timeout_s", 25.0))
     is_public = patrol.notify_visibility == "public"
+    compiled_leak_pats = tuple(
+        re.compile(p, re.IGNORECASE)
+        for p in pc.get("leak_patterns", ())
+        if isinstance(p, str) and p
+    )
     target_repos = tuple(r for r in patrol.repos if not (is_public and _is_private_target(r, patrol.private_repos)))
 
     pin_drift: list[dict[str, Any]] = []
@@ -627,11 +670,18 @@ def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
                 rc_log, log_out = _safe_git(tgt_dir, ["log", "--oneline", f"{pinned_rev}..{tgt_head}"], timeout_s=timeout_s)
                 if rc_log == 0 and log_out:
                     unpinned = log_out.splitlines()[:12]
+        out_src = _sanitize_path_text(src_slug, patrol.private_markers, compiled_leak_pats) if is_public else src_slug
+        out_tgt = _sanitize_path_text(tgt_slug, patrol.private_markers, compiled_leak_pats) if is_public else tgt_slug
+        out_pin = _sanitize_path_text(pin_rel, patrol.private_markers, compiled_leak_pats) if is_public else pin_rel
+        out_name = entry.get("name") or f"{out_src}:{out_pin}->{out_tgt}"
+        if is_public:
+            out_name = _sanitize_public_text(out_name, patrol.private_markers, compiled_leak_pats)
+            unpinned = [_sanitize_commit_line(ln, patrol.private_markers, compiled_leak_pats) for ln in unpinned]
         pin_drift.append({
-            "name": entry.get("name") or f"{src_slug}:{pin_rel}->{tgt_slug}",
-            "source_repo": src_slug,
-            "pin_file": pin_rel,
-            "target_repo": tgt_slug,
+            "name": out_name,
+            "source_repo": out_src,
+            "pin_file": out_pin,
+            "target_repo": out_tgt,
             "pinned_revision": pinned_rev[:12],
             "target_head": tgt_head[:12],
             "unpinned_commit_count": len(unpinned),
@@ -652,17 +702,50 @@ def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     )
 
     open_prs: dict[str, list[dict[str, Any]]] = {}
+    queried_open: set[str] = set()
     for repo in target_repos:
         slug = _should_query_github(repo, _is_local_git_repo(repo), include_gh)
-        if slug and slug not in open_prs:
-            open_prs[slug] = _gh_pr_list(
+        if slug and slug not in queried_open:
+            queried_open.add(slug)
+            raw_prs = _gh_pr_list(
                 gh_bin, slug, state="open", limit=pr_limit, fields="number,title,createdAt,headRefName", timeout_s=timeout_s
             )
+            pr_key = (
+                _unique_key(open_prs, _sanitize_path_text(slug, patrol.private_markers, compiled_leak_pats))
+                if is_public
+                else slug
+            )
+            if is_public:
+                open_prs[pr_key] = [
+                    {
+                        **p,
+                        "title": (
+                            _sanitize_public_text(p["title"], patrol.private_markers, compiled_leak_pats)
+                            if isinstance(p.get("title"), str)
+                            else p.get("title")
+                        ),
+                        "headRefName": (
+                            _sanitize_path_text(p["headRefName"], patrol.private_markers, compiled_leak_pats)
+                            if isinstance(p.get("headRefName"), str)
+                            else p.get("headRefName")
+                        ),
+                    }
+                    for p in raw_prs
+                ]
+            else:
+                open_prs[pr_key] = raw_prs
 
     return {
         "precheck": "drift",
         "pin_drift": pin_drift,
-        "recent_commits": _recent_commits(target_repos, limit=commit_limit, timeout_s=timeout_s),
+        "recent_commits": _recent_commits(
+            target_repos,
+            limit=commit_limit,
+            timeout_s=timeout_s,
+            sanitize_public=is_public,
+            private_markers=patrol.private_markers,
+            compiled_leak_patterns=compiled_leak_pats,
+        ),
         "overlay_tools_candidates_for_public_promotion": overlay_tools,
         "public_modules": public_modules,
         "open_prs": open_prs,
@@ -680,6 +763,11 @@ def run_craft_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     profile_cmd: tuple[str, ...] = pc.get("profile_cmd", ())
     dependabot_authors: tuple[str, ...] = pc.get("dependabot_authors", ("dependabot",))
     is_public = patrol.notify_visibility == "public"
+    compiled_leak_pats = tuple(
+        re.compile(p, re.IGNORECASE)
+        for p in pc.get("leak_patterns", ())
+        if isinstance(p, str) and p
+    )
     target_repos = tuple(r for r in patrol.repos if not (is_public and _is_private_target(r, patrol.private_repos)))
 
     live_profile: dict[str, Any] | None = None
@@ -720,22 +808,42 @@ def run_craft_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
             rc, out = _safe_git(repo_dir, args, timeout_s=timeout_s)
             if rc == 0 and out:
                 matches = out.splitlines()[:20]
+        out_slug = _sanitize_path_text(slug, patrol.private_markers, compiled_leak_pats) if is_public else slug
+        out_name = entry.get("name") or pattern
+        if is_public:
+            out_name = _sanitize_public_text(out_name, patrol.private_markers, compiled_leak_pats)
+            matches = [_sanitize_grep_line(ln, patrol.private_markers, compiled_leak_pats) for ln in matches]
         symbol_refs.append({
-            "name": entry.get("name") or pattern,
-            "repo": slug,
-            "pattern": pattern,
+            "name": out_name,
+            "repo": out_slug,
+            "pattern": _sanitize_public_text(pattern, patrol.private_markers, compiled_leak_pats) if is_public else pattern,
             "matches": matches,
         })
 
     dep_prs: dict[str, list[dict[str, Any]]] = {}
+    queried_dep: set[str] = set()
     for repo in target_repos:
         slug = _should_query_github(repo, _is_local_git_repo(repo), include_gh)
-        if slug and slug not in dep_prs:
+        if slug and slug not in queried_dep:
+            queried_dep.add(slug)
             prs = _gh_pr_list(
                 gh_bin, slug, state="open", limit=pr_limit, fields="number,title,author,createdAt", timeout_s=timeout_s
             )
-            dep_prs[slug] = [
-                {"number": p.get("number"), "title": p.get("title"), "createdAt": p.get("createdAt")}
+            dep_key = (
+                _unique_key(dep_prs, _sanitize_path_text(slug, patrol.private_markers, compiled_leak_pats))
+                if is_public
+                else slug
+            )
+            dep_prs[dep_key] = [
+                {
+                    "number": p.get("number"),
+                    "title": (
+                        _sanitize_public_text(p["title"], patrol.private_markers, compiled_leak_pats)
+                        if is_public and isinstance(p.get("title"), str)
+                        else p.get("title")
+                    ),
+                    "createdAt": p.get("createdAt"),
+                }
                 for p in prs
                 if any(
                     tok.lower() in str((p.get("author") or {}).get("login") or "").lower()
@@ -746,7 +854,14 @@ def run_craft_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     return {
         "precheck": "craft",
         "live_host_profile": live_profile,
-        "recent_commits": _recent_commits(target_repos, limit=commit_limit, timeout_s=timeout_s),
+        "recent_commits": _recent_commits(
+            target_repos,
+            limit=commit_limit,
+            timeout_s=timeout_s,
+            sanitize_public=is_public,
+            private_markers=patrol.private_markers,
+            compiled_leak_patterns=compiled_leak_pats,
+        ),
         "symbol_refs": symbol_refs,
         "open_dependabot_prs": dep_prs,
     }
@@ -978,12 +1093,35 @@ def _scan_repo_private_leaks(
             add_diag(f"file_read_error:{safe_path} ({type(exc).__name__})")
             continue
 
+        oversized = len(raw) > _MAX_LEAK_SCAN_BYTES
+        if oversized:
+            raw = raw[:_MAX_LEAK_SCAN_BYTES]
+
         if b"\x00" in raw[:8192]:
-            scanned_files += 1
+            if safe_path is None:
+                safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
+            suffix = f" (exceeded {_MAX_LEAK_SCAN_BYTES} bytes)" if oversized else ""
+            add_diag(f"binary_file_unscanned:{safe_path}{suffix}")
+            bin_reasons: list[str] = []
+            for probe in (
+                raw.decode("utf-8", errors="ignore"),
+                raw.replace(b"\x00", b"").decode("utf-8", errors="ignore"),
+            ):
+                if PRIVATE_SUFFIX_RE.search(probe) and "private_repo_suffix" not in bin_reasons:
+                    bin_reasons.append("private_repo_suffix")
+                if check_optional:
+                    if fixed_re is not None and fixed_re.search(probe) and "private_marker" not in bin_reasons:
+                        bin_reasons.append("private_marker")
+                    if any(pat_re.search(probe) for pat_re in compiled_leak_pats) and "leak_pattern" not in bin_reasons:
+                        bin_reasons.append("leak_pattern")
+            if bin_reasons:
+                leaks.append(f"{safe_path}:0: [redacted-private] ({', '.join(bin_reasons)}, binary)")
+                if len(leaks) >= max_leaks:
+                    add_diag(f"max_leaks_reached (limit={max_leaks})")
+                    break
             continue
 
-        if len(raw) > _MAX_LEAK_SCAN_BYTES:
-            raw = raw[:_MAX_LEAK_SCAN_BYTES]
+        if oversized:
             if safe_path is None:
                 safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
             add_diag(f"file_truncated:{safe_path} (exceeded {_MAX_LEAK_SCAN_BYTES} bytes)")
