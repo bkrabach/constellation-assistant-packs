@@ -1038,6 +1038,26 @@ class WorkerTests(unittest.TestCase):
         # Loose title mention still routes when no prefix or item["repos"] matches.
         picked = worker.select_route(cfg, {"title": "Fix amplifier-client-web scroll", "repos": []})
         self.assertEqual(picked.name if picked else None, "web")
+        # Duplicate basenames across owners fail closed on a bare repo name; exact bare-name route beats qualified basename.
+        dup_cfg = worker.WorkerConfig(
+            project="demo", actor="worker", runtime_bin="rt", runtime_home=None,
+            worktree_root=self.workspace, forbidden_repos=worker.ALWAYS_FORBIDDEN, default_route="b",
+            routes=(
+                worker.Route(name="a", repo_path=self.repo, match_repo="org-a/project"),
+                worker.Route(name="b", repo_path=self.repo, match_repo="org-b/project"),
+            ),
+        )
+        self.assertIsNone(worker.select_route(dup_cfg, {"title": "Ambiguous", "repos": ["project"]}))
+        bare_cfg = worker.WorkerConfig(
+            project="demo", actor="worker", runtime_bin="rt", runtime_home=None,
+            worktree_root=self.workspace, forbidden_repos=worker.ALWAYS_FORBIDDEN, default_route="a",
+            routes=(
+                worker.Route(name="a", repo_path=self.repo, match_repo="org-a/project"),
+                worker.Route(name="exact-bare", repo_path=self.repo, match_repo="project"),
+            ),
+        )
+        picked = worker.select_route(bare_cfg, {"title": "Exact bare", "repos": ["project"]})
+        self.assertEqual(picked.name if picked else None, "exact-bare")
 
     def test_review_retry_and_auto_pr_config_validation(self) -> None:
         cfg = load_worker_config(self.config(

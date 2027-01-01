@@ -493,12 +493,20 @@ def select_route(cfg: WorkerConfig, item: dict) -> Route | None:
     for route in cfg.routes:
         if any(title.startswith(prefix.lower()) for prefix in route.match_prefixes):
             return route
-    # 2. Explicit item["repos"] match across all routes.
+    # 2a. Exact normalized item["repos"] match across all routes.
     for route in cfg.routes:
-        if route.match_repo:
-            target = _norm_repo(route.match_repo)
-            if target in repos or target.rsplit("/", 1)[-1] in bare_repos:
-                return route
+        if route.match_repo and _norm_repo(route.match_repo) in repos:
+            return route
+    # 2b. Unique basename fallback for bare item["repos"] entries (fail closed if ambiguous across owners).
+    if bare_repos:
+        basename_matches = [
+            route for route in cfg.routes
+            if route.match_repo and _norm_repo(route.match_repo).rsplit("/", 1)[-1] in bare_repos
+        ]
+        if len(basename_matches) == 1:
+            return basename_matches[0]
+        if len(basename_matches) > 1:
+            return None
     # 3. Loose title repo-mention fallback across all routes.
     for route in cfg.routes:
         if route.match_repo and mentioned_repo(title, (route.match_repo,)):
