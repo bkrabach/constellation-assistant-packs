@@ -506,6 +506,88 @@ class ReachIntegrationTests(unittest.TestCase):
                 apply_instance("clu", config_root=cfg_root, manage_services=False, use_live_cli=False, run_npm=False)
             self.assertEqual(json.loads((inst_home / "config.json").read_text(encoding="utf-8"))["config"]["tool_connections"], [])
 
+    def test_direct_to_adapter_first_transition_creates_token_and_reconciles_auth(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_root, inst_home, vigil_home = _make_instance_dirs(tmp, "soren")
+            fake_reach = _make_fake_reach_bin(tmp / "amplifier-reach")
+            local_link = tmp / "local-link.json"
+            local_link.write_text(json.dumps({"url": "http://127.0.0.1:7331", "token": "direct-only-tok"}), encoding="utf-8")
+            remote_link = tmp / "remote-link.json"
+            remote_link.write_text(json.dumps({"url": "https://100.87.179.96:7331", "token": "remote-tok"}), encoding="utf-8")
+            local_toml = cfg_root / "soren" / "local.toml"
+
+            # 1. Start directly in direct mode (no reach-mcp-token file created)
+            local_toml.write_text(
+                f'pack = "packs/personal-assistant"\nrepo_path = "{REPO_ROOT}"\n\n'
+                f'[instance]\nslug = "soren"\nname = "Soren"\n'
+                f'agent_instance_home = "{inst_home}"\nvigil_home = "{vigil_home}"\n\n'
+                f'[owner]\nname = "Brian"\n\n[integrations]\nreach = true\n\n'
+                f'[integrations.reach_config]\nmode = "auto"\nport = 7335\n'
+                f'link_file = "{local_link}"\nreach_bin = "{fake_reach}"\n',
+                encoding="utf-8",
+            )
+            apply_instance("soren", config_root=cfg_root, manage_services=False, use_live_cli=False, run_npm=False)
+            self.assertFalse((inst_home / "secrets" / "reach-mcp-token").exists())
+            self.assertEqual((inst_home / "secrets" / "reach-auth").read_text(encoding="utf-8"), "Bearer direct-only-tok")
+
+            # 2. First transition direct -> http-adapter must generate reach-mcp-token and overwrite reach-auth
+            local_toml.write_text(
+                local_toml.read_text(encoding="utf-8").replace(str(local_link), str(remote_link)),
+                encoding="utf-8",
+            )
+            apply_instance("soren", config_root=cfg_root, manage_services=False, use_live_cli=False, run_npm=False)
+            tok_path = inst_home / "secrets" / "reach-mcp-token"
+            self.assertTrue(tok_path.is_file())
+            tok = tok_path.read_text(encoding="utf-8").strip()
+            self.assertGreaterEqual(len(tok), 32)
+            self.assertEqual((inst_home / "secrets" / "reach-auth").read_text(encoding="utf-8"), f"Bearer {tok}")
+
+    def test_incomplete_config_and_failed_service_cleanup_retain_ownership(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_root, inst_home, vigil_home = _make_instance_dirs(tmp, "clu")
+            svc_dir = tmp / "services"
+            fake_reach = _make_fake_reach_bin(tmp / "amplifier-reach")
+            remote_link = tmp / "remote-link.json"
+            remote_link.write_text(json.dumps({"url": "https://100.87.179.96:7331", "token": "remote-tok"}), encoding="utf-8")
+            local_toml = cfg_root / "clu" / "local.toml"
+            cfg_text = (
+                f'pack = "packs/personal-assistant"\nrepo_path = "{REPO_ROOT}"\n\n'
+                f'[instance]\nslug = "clu"\nname = "CLU"\n'
+                f'agent_instance_home = "{inst_home}"\nvigil_home = "{vigil_home}"\n\n'
+                f'[owner]\nname = "Brian"\n\n[integrations]\nreach = {{enabled}}\n\n'
+                f'[integrations.reach_config]\nmode = "http-adapter"\nport = 7335\n'
+                f'link_file = "{remote_link}"\nreach_bin = "{fake_reach}"\n'
+            )
+
+            # 1. Enable reach in http-adapter mode
+            local_toml.write_text(cfg_text.format(enabled="true"), encoding="utf-8")
+            apply_instance(
+                "clu", config_root=cfg_root, service_dir=svc_dir,
+                manage_services=False, use_live_cli=False, run_npm=False, platform_override="linux",
+            )
+            state1 = json.loads((cfg_root / "clu" / "state.json").read_text(encoding="utf-8"))
+            self.assertIn("amplifier-reach", state1["managed_tool_connections"])
+            self.assertIn("reach", state1["managed_services"])
+
+            # 2. Disable reach while live config times out AND systemd --user is unavailable
+            local_toml.write_text(cfg_text.format(enabled="false"), encoding="utf-8")
+            with (
+                patch("agent_pack.apply._get_live_instance_config", return_value={"_timeout": True}),
+                patch("agent_pack.services._systemd_user_available", return_value=False),
+            ):
+                res = apply_instance(
+                    "clu", config_root=cfg_root, service_dir=svc_dir,
+                    manage_services=True, use_live_cli=True, run_npm=False, platform_override="linux",
+                )
+            self.assertTrue(res.incomplete)
+            state2 = json.loads((cfg_root / "clu" / "state.json").read_text(encoding="utf-8"))
+            # Ownership of BOTH the surviving tool connection AND the unremoved service is retained for retry
+            self.assertIn("amplifier-reach", state2["managed_tool_connections"])
+            self.assertIn("reach", state2["managed_services"])
+            self.assertTrue((svc_dir / "agent-pack-clu-reach-mcp.service").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
