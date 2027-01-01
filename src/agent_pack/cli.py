@@ -1297,7 +1297,7 @@ def patrol_run_cmd(
             extra = f" next={rec['next_interval_hours']:g}h" if "next_interval_hours" in rec else ""
             err = f" error={rec['error']}" if "error" in rec else ""
             click.echo(f"  [{rec['outcome']:16s}] {rec['id']:18s} filed={rec.get('filed_count', 0)}{extra}{err}")
-    if any(rec.get("outcome") == "error" for rec in records):
+    if any(rec.get("outcome") in ("error", "partial_failure") for rec in records):
         raise click.exceptions.Exit(1)
 
 

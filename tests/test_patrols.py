@@ -405,12 +405,12 @@ for line in sys.stdin:
         resp = json.loads(sys.stdin.readline())
         trace["permission_response"] = resp
         reply = json.dumps({{"summary": "acp ok", "findings": []}})
+        Path({str(acp_trace)!r}).write_text(json.dumps(trace, indent=2), encoding="utf-8")
         print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"update": {{
             "sessionUpdate": "agent_message_chunk", "content": {{"text": reply}}
         }}}}}}), flush=True)
         print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}}), flush=True)
         break
-Path({str(acp_trace)!r}).write_text(json.dumps(trace, indent=2), encoding="utf-8")
 """,
             )
             overlay = root / "overlay.toml"
@@ -487,6 +487,247 @@ state_path = {json.dumps(str(root / "state.json"))}
             st_row = next(r for r in patrol_status(cfg) if r["id"] == "simplifier-craft")
             self.assertEqual(st_row["current_interval_hours"], 4.0)
             self.assertEqual(reset_patrols(cfg, patrol_id="simplifier-craft")[0]["current_interval_hours"], 4.0)
+
+    def test_acp_fails_closed_when_read_only_mode_unavailable_or_refused(self) -> None:
+        cases = [
+            ("missing_modes", '{"sessionId": "s1"}', False),
+            ("writable_only", '{"sessionId": "s1", "modes": {"currentModeId": "workspace", "availableModes": [{"id": "workspace"}]}}', False),
+            ("set_mode_error", '{"sessionId": "s1", "modes": {"currentModeId": "workspace", "availableModes": [{"id": "workspace"}, {"id": "read_only"}]}}', True),
+        ]
+        for case_name, new_res_json, fail_set_mode in cases:
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                db_path = root / "beads.json"
+                db_path.write_text(json.dumps({"items": []}), encoding="utf-8")
+                tracker = _make_fake_tracker(root, db_path)
+                prompt_marker = root / "prompted.flag"
+                fake_amp = _write_script(
+                    root / "fake-acp.py",
+                    f"""
+import json, sys
+from pathlib import Path
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {new_res_json}}}), flush=True)
+    elif m == "session/set_mode":
+        if {fail_set_mode!r}:
+            print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "error": {{"code": -32000, "message": "mode denied"}}}}), flush=True)
+        else:
+            print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"currentModeId": "workspace"}}}}), flush=True)
+    elif m == "session/prompt":
+        Path({str(prompt_marker)!r}).write_text("prompt_sent", encoding="utf-8")
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}}), flush=True)
+""",
+                )
+                overlay = root / "overlay.toml"
+                overlay.write_text(
+                    f'project = "demo_council"\nwork_tracker_bin = {json.dumps(str(tracker))}\n'
+                    f'amplifier_bin = {json.dumps(str(fake_amp))}\nstate_path = {json.dumps(str(root / "state.json"))}\n',
+                    encoding="utf-8",
+                )
+                cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+                rec = run_patrols(cfg, patrol_id="simplifier-craft", force=True)[0]
+                self.assertEqual(rec["outcome"], "error")
+                self.assertFalse(prompt_marker.exists(), f"session/prompt was dispatched in {case_name}")
+
+    def test_public_private_destination_boundary_and_mixed_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            priv_repo = "org/tools" + "-" + "personal"
+            reply = {
+                "summary": f"Checked {priv_repo} and SecretCodename at /home/alice/work.",
+                "findings": [
+                    {"title": f"Leak {priv_repo} ref", "repo": "example/public-app", "severity": "high", "description": "bad", "acceptance": "ok"},
+                    {"title": "Path leak in desc", "repo": "example/public-app", "severity": "medium", "description": "Found in /home/alice/repo/a.py", "acceptance": "ok"},
+                    {"title": "Marker leak in acceptance", "repo": "example/public-app", "severity": "low", "description": "clean", "acceptance": "Matches SecretCodename"},
+                    {"title": f"Tune SecretCodename sync in {priv_repo}", "repo": priv_repo, "severity": "medium", "description": "Legitimate private work", "acceptance": "Tests pass"},
+                    {"title": "Reduce WAL churn on idle loop", "repo": "example/public-app", "severity": "high", "description": "Clean public finding", "acceptance": "Zero idle DB opens"},
+                ],
+            }
+            overlay, _, db_path, _, notify_capture = self._setup_env(root, runner_reply=reply)
+            # Append mixed private_repos + private_markers + public notify_visibility
+            overlay.write_text(
+                overlay.read_text(encoding="utf-8")
+                + f'\nprivate_repos = [{json.dumps(priv_repo)}]\nprivate_markers = ["SecretCodename"]\nnotify_visibility = "public"\n',
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            rec = run_patrols(cfg, patrol_id="simplifier-craft", force=True)[0]
+            self.assertEqual(rec["outcome"], "completed")
+            self.assertEqual(rec["filed_count"], 2)
+            leak_rejects = [r for r in rec["rejected"] if r["reason"] == "private_leak"]
+            self.assertEqual(len(leak_rejects), 3)
+
+            # Verify public notification, CLI record, and persisted state scrub private markers/paths
+            notify_text = notify_capture.read_text(encoding="utf-8")
+            state_text = cfg.state_path.read_text(encoding="utf-8")
+            for blob in (notify_text, json.dumps(rec), state_text):
+                self.assertNotIn("SecretCodename", blob)
+                self.assertNotIn("/home/alice/", blob)
+                self.assertNotIn(priv_repo.split("/")[-1], blob)
+
+            # Legitimate private finding + clean public finding both landed in Beads
+            filed_titles = [it["title"] for it in json.loads(db_path.read_text(encoding="utf-8"))["items"]]
+            self.assertEqual(len(filed_titles), 2)
+            self.assertTrue(any("Reduce WAL churn" in t for t in filed_titles))
+            self.assertTrue(any("SecretCodename" in t for t in filed_titles))
+
+    def test_credential_redaction_across_precheck_prompt_tracker_state_notify_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tok_gh = "ghp_abcdefghijklmnopqrstuvwxyz123456"
+            tok_sk = "sk-secret1234567890abcdef"
+            tok_bearer = "Bearer tok_1234567890abcdef"
+            reply = {
+                "summary": f"Observed {tok_sk} and {tok_bearer}",
+                "findings": [{
+                    "title": f"Fix token handling for {tok_gh}",
+                    "repo": "example/app",
+                    "severity": "high",
+                    "description": f"Saw {tok_sk}",
+                    "acceptance": f"Never log {tok_bearer}",
+                }],
+            }
+            overlay, _, db_path, _, notify_capture = self._setup_env(root, runner_reply=reply)
+            # Overwrite precheck to emit a synthetic secret
+            _write_script(root / "precheck.py", f'print("precheck leak {tok_gh} {tok_bearer}")')
+
+            runner = CliRunner()
+            res = runner.invoke(
+                cli_main,
+                ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "simplifier-craft", "--json"],
+            )
+            self.assertEqual(res.exit_code, 0, res.output)
+            for dest_name, blob in (
+                ("prompt", (root / "prompt.txt").read_text(encoding="utf-8")),
+                ("beads", db_path.read_text(encoding="utf-8")),
+                ("state", (root / "patrol-state.json").read_text(encoding="utf-8")),
+                ("notify", notify_capture.read_text(encoding="utf-8")),
+                ("cli", res.output),
+            ):
+                for tok in (tok_gh, tok_sk, tok_bearer):
+                    self.assertNotIn(tok, blob, f"synthetic secret leaked to {dest_name}")
+                self.assertIn("[redacted]", blob, f"expected redaction marker in {dest_name}")
+
+    def test_concurrent_patrol_invocations_only_execute_and_file_once(self) -> None:
+        import concurrent.futures
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            started_flag = root / "started.flag"
+            release_flag = root / "release.flag"
+            reply = {"summary": "one finding", "findings": [{"title": "Unique concurrency bug", "repo": "example/app", "severity": "high", "description": "race", "acceptance": "fixed"}]}
+            overlay, _, db_path, reply_file, _ = self._setup_env(root, runner_reply=reply)
+            # Slow runner that signals start and waits until released (bounded 5s)
+            _write_script(
+                root / "runner.py",
+                f"""
+import sys, time
+from pathlib import Path
+sys.stdin.read()
+Path({str(started_flag)!r}).write_text("1", encoding="utf-8")
+deadline = time.monotonic() + 5.0
+while not Path({str(release_flag)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+print(Path({str(reply_file)!r}).read_text(encoding="utf-8"))
+""",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            t0 = 1_700_000_000.0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fut1 = pool.submit(run_patrols, cfg, patrol_id="simplifier-craft", now_ts=t0)
+                deadline = __import__("time").monotonic() + 5.0
+                while not started_flag.exists() and __import__("time").monotonic() < deadline:
+                    __import__("time").sleep(0.02)
+                self.assertTrue(started_flag.exists())
+                # Second concurrent invocation on SAME patrol must skip immediately without double-filing
+                rec2 = run_patrols(cfg, patrol_id="simplifier-craft", now_ts=t0)[0]
+                release_flag.write_text("go", encoding="utf-8")
+                rec1 = fut1.result(timeout=10)[0]
+
+            self.assertEqual(rec1["outcome"], "completed")
+            self.assertEqual(rec1["filed_count"], 1)
+            self.assertEqual(rec2["outcome"], "skipped_running")
+            self.assertEqual(len(json.loads(db_path.read_text(encoding="utf-8"))["items"]), 1)
+
+    def test_tracker_add_complete_and_partial_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            reply = {
+                "summary": "two items",
+                "findings": [
+                    {"title": "First actionable fix", "repo": "example/app", "severity": "high", "description": "d1", "acceptance": "a1"},
+                    {"title": "Second actionable fix", "repo": "example/app", "severity": "medium", "description": "d2", "acceptance": "a2"},
+                ],
+            }
+            overlay, _, db_path, _, notify_capture = self._setup_env(root, runner_reply=reply)
+            # Tracker that fails on EVERY add
+            fail_mode_file = root / "fail_mode.txt"
+            fail_mode_file.write_text("all", encoding="utf-8")
+            _write_script(
+                root / "fake-tracker.py",
+                f"""
+import json, sys
+from pathlib import Path
+db = Path({str(db_path)!r})
+mode = Path({str(fail_mode_file)!r}).read_text(encoding="utf-8").strip()
+args = sys.argv[1:]
+data = json.loads(db.read_text(encoding="utf-8")) if db.is_file() else {{"items": []}}
+if args[0] == "list":
+    print(json.dumps({{"project": "demo_council", "items": data["items"]}}))
+elif args[0] == "add":
+    if mode == "all" or (mode == "second" and len(data["items"]) >= 1):
+        sys.stderr.write("tracker unavailable\\n")
+        sys.exit(1)
+    item = {{"id": f"demo_council-{{len(data['items']) + 1:03d}}", "title": args[-1], "status": "open"}}
+    data["items"].append(item)
+    db.write_text(json.dumps(data), encoding="utf-8")
+    print(json.dumps(item))
+""",
+            )
+            runner = CliRunner()
+            # 1) Complete failure -> nonzero CLI exit, outcome=error, backoff NOT advanced (stays 4.0), notify fired
+            res = runner.invoke(
+                cli_main,
+                ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "simplifier-craft", "--json"],
+            )
+            self.assertEqual(res.exit_code, 1, res.output)
+            rec_all = json.loads(res.output)[0]
+            self.assertEqual(rec_all["outcome"], "error")
+            self.assertEqual(rec_all["next_interval_hours"], 4.0)
+            self.assertTrue(notify_capture.is_file())
+            st = json.loads((root / "patrol-state.json").read_text(encoding="utf-8"))["patrols"]["simplifier-craft"]
+            self.assertEqual(st["current_interval_hours"], 4.0)
+            self.assertNotIn("repo_heads", st)
+
+            # 2) Partial failure (1st succeeds, 2nd fails) -> nonzero CLI exit, outcome=partial_failure, 1st fingerprint saved
+            fail_mode_file.write_text("second", encoding="utf-8")
+            notify_capture.unlink()
+            res2 = runner.invoke(
+                cli_main,
+                ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "simplifier-craft", "--force", "--json"],
+            )
+            self.assertEqual(res2.exit_code, 1, res2.output)
+            rec_part = json.loads(res2.output)[0]
+            self.assertEqual(rec_part["outcome"], "partial_failure")
+            self.assertEqual(rec_part["filed_count"], 1)
+            self.assertTrue(notify_capture.is_file())
+            st2 = json.loads((root / "patrol-state.json").read_text(encoding="utf-8"))["patrols"]["simplifier-craft"]
+            self.assertEqual(len(st2["filed_fingerprints"]), 1)
+            # Re-running with working tracker deduplicates the 1st item via persisted fingerprint and files only the 2nd
+            fail_mode_file.write_text("none", encoding="utf-8")
+            res3 = runner.invoke(
+                cli_main,
+                ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "simplifier-craft", "--force", "--json"],
+            )
+            self.assertEqual(res3.exit_code, 0, res3.output)
+            rec3 = json.loads(res3.output)[0]
+            self.assertEqual(rec3["filed_count"], 1)
+            self.assertIn("Second actionable fix", rec3["filed"][0]["title"])
 
 
 if __name__ == "__main__":
