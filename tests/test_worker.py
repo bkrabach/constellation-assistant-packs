@@ -2219,6 +2219,187 @@ else:
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
+    def test_phase_duration_breakdown_reconciles_across_completed_retry_and_pr_run(self) -> None:
+        origin = self.add_bare_origin()
+        self.queue({"title": "Phase telemetry reconciliation"})
+        self.behave(turns=[
+            {"shell": "echo v1 > fix.txt && git add fix.txt && git commit -qm v1", "reply": "v1"},
+            {"shell": "echo v2 > fix.txt && git add fix.txt && git commit -qm v2", "reply": "v2"},
+        ])
+        calls_file = self.root / "phase_review_calls.json"
+        reviewer_body = f"""
+import json, os
+from pathlib import Path
+head = os.environ["REVIEW_HEAD_SHA"]
+path = Path({str(calls_file)!r})
+calls = json.loads(path.read_text()) if path.exists() else []
+calls.append(head)
+path.write_text(json.dumps(calls))
+v = "request_changes" if len(calls) == 1 else "approve"
+print(json.dumps({{"reviews": [
+    {{"reviewer": "rev-a", "family": "fam-a", "head_sha": head, "verdict": v}},
+    {{"reviewer": "rev-b", "family": "fam-b", "head_sha": head, "verdict": "approve"}},
+]}}))
+"""
+        self.gh_state(create_output="https://github.com/example/project/pull/202\n")
+        route = "resolve_on_complete = true\nmax_review_retries = 2\nauto_pr = true\n" + self.reviewer(reviewer_body)
+
+        # Advance a virtual offset on top of real monotonic time inside each phase so the real
+        # git/ACP/review/gh pipeline runs fast while producing deterministic, distinct durations.
+        real_monotonic = worker.time.monotonic
+        offset = [0.0]
+
+        def wrap_timed(fn, deltas):
+            it = iter(deltas)
+            def wrapped(*args, **kwargs):
+                res = fn(*args, **kwargs)
+                offset[0] += next(it)
+                return res
+            return wrapped
+
+        with (
+            self.patch_origin_slug(origin),
+            mock.patch.object(worker.time, "monotonic", side_effect=lambda: real_monotonic() + offset[0]),
+            mock.patch.object(worker, "run_acp_turn", side_effect=wrap_timed(worker.run_acp_turn, [120.0, 80.0])),
+            mock.patch.object(worker, "review_gate", side_effect=wrap_timed(worker.review_gate, [45.0, 35.0])),
+            mock.patch.object(worker, "_preflight_auto_pr", side_effect=wrap_timed(worker._preflight_auto_pr, [3.0])),
+            mock.patch.object(worker, "open_pull_request", side_effect=wrap_timed(worker.open_pull_request, [12.0])),
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+
+        self.assertEqual((record["outcome"], record["settled"], record["review_retries"]), ("resolved", True, 1))
+        for field, low in (("initial_turn_s", 120.0), ("review_gate_s", 80.0), ("retry_turns_s", 80.0), ("pr_step_s", 15.0)):
+            self.assertGreaterEqual(record[field], low)
+            self.assertLess(record[field], low + 10.0)
+
+        phase_sum = sum(record[k] for k in ("initial_turn_s", "review_gate_s", "retry_turns_s", "pr_step_s"))
+        self.assertLessEqual(abs(phase_sum - record["elapsed_s"]) / record["elapsed_s"], 0.05)
+
+        rounds = record["review_rounds"]
+        self.assertEqual([(r["round"], r["verdict"], r["passed"]) for r in rounds], [(1, "rejected", False), (2, "approved", True)])
+        self.assertGreaterEqual(rounds[0]["elapsed_s"], 45.0)
+        self.assertGreaterEqual(rounds[1]["elapsed_s"], 35.0)
+        self.assertAlmostEqual(sum(r["elapsed_s"] for r in rounds), record["review_gate_s"], delta=0.01)
+
+        feed_record = json.loads(self.feed.read_text().splitlines()[-1])
+        for key in ("elapsed_s", "initial_turn_s", "review_gate_s", "retry_turns_s", "pr_step_s", "review_rounds"):
+            self.assertEqual(feed_record[key], record[key])
+        self.assert_clean()
+
+    def test_phase_duration_breakdown_on_failed_unconfirmed_interrupted_and_refused_runs(self) -> None:
+        # 1a. Unconfirmed Amplifier turn (real unmocked monotonic clock) attributes stalled duration to initial_turn_s.
+        self.queue({"title": "Stalled unconfirmed run"})
+        self.behave(no_modes=True, shell="echo partial > partial.txt", hang=True, ignore_cancel=True)
+        with mock.patch.object(worker, "CANCEL_WAIT_S", 0.5), mock.patch.object(worker, "preserve_work"):
+            record = self.amplifier_once(turn_timeout_s=2)
+        self.assertEqual(record["outcome"], "unconfirmed")
+        self.assertGreaterEqual(record["initial_turn_s"], 2.0)
+        self.assertLessEqual(record["initial_turn_s"], record["elapsed_s"])
+        self.assertLess(record["elapsed_s"] - record["initial_turn_s"], 1.0)
+        self.assertEqual((record["review_gate_s"], record["retry_turns_s"], record["pr_step_s"]), (0.0, 0.0, 0.0))
+        self.assertEqual(record["review_rounds"], [])
+        worker.remove_checkout(Path(record["recovery_path"]))
+
+        # 1b. Long unconfirmed failure reconciles within 5% of total elapsed_s.
+        real_monotonic = worker.time.monotonic
+        offset = [0.0]
+
+        def fail_unconfirmed(*args, **kwargs):
+            offset[0] += 1200.0
+            raise worker.Unconfirmed("session still running")
+
+        self.queue({"title": "Long unconfirmed reconciliation"})
+        with (
+            mock.patch.object(worker.time, "monotonic", side_effect=lambda: real_monotonic() + offset[0]),
+            mock.patch.object(worker, "run_acp_turn", side_effect=fail_unconfirmed),
+        ):
+            rec = self.run_once()
+        self.assertEqual(rec["outcome"], "unconfirmed")
+        self.assertGreaterEqual(rec["initial_turn_s"], 1200.0)
+        self.assertEqual((rec["review_gate_s"], rec["retry_turns_s"], rec["pr_step_s"]), (0.0, 0.0, 0.0))
+        self.assertLessEqual(abs(rec["initial_turn_s"] - rec["elapsed_s"]) / rec["elapsed_s"], 0.05)
+        worker.remove_checkout(Path(rec["recovery_path"]))
+
+        # 2. Review gate verdicts cover timeout, error (crash), and incomplete (1/2 families).
+        for expected_verdict, body, extra_cfg in (
+            ("timeout", "import time; time.sleep(5)", {"review_timeout_s": 0.2}),
+            ("error", "raise SystemExit(2)", {}),
+            ("incomplete", REVIEWS % '[("rev-a", "fam-a", head, "approve")]', {}),
+        ):
+            with self.subTest(verdict=expected_verdict):
+                self.queue({"title": f"Review {expected_verdict}"})
+                self.behave(shell="echo v1 > f.txt && git add f.txt && git commit -qm v1", reply="v1")
+                rec = self.run_once(route="resolve_on_complete = true\n" + self.reviewer(body), **extra_cfg)
+                self.assertEqual(rec["outcome"], "needs_review")
+                self.assertEqual(len(rec["review_rounds"]), 1)
+                self.assertEqual(rec["review_rounds"][0]["verdict"], expected_verdict)
+                self.assertFalse(rec["review_rounds"][0]["passed"])
+                self.assertAlmostEqual(rec["review_gate_s"], rec["review_rounds"][0]["elapsed_s"], delta=0.002)
+                if expected_verdict == "timeout":
+                    self.assertGreaterEqual(rec["review_gate_s"], 0.15)
+                self.assertEqual((rec["retry_turns_s"], rec["pr_step_s"]), (0.0, 0.0))
+
+        # 3. Interrupted mid-review attributes review_gate_s and emits an interrupted review_rounds entry.
+        self.queue({"title": "Stopped mid-review"})
+        self.behave(shell="echo v1 > f.txt && git add f.txt && git commit -qm v1", reply="v1")
+        real_review = worker.review_gate
+
+        def stop_during_review(*args, **kwargs):
+            worker._STOP.set()
+            return real_review(*args, **kwargs)
+
+        with mock.patch.object(worker, "review_gate", side_effect=stop_during_review):
+            rec = self.run_once(route="resolve_on_complete = true\n" + self.reviewer("import time; time.sleep(5)"))
+        worker._STOP.clear()
+        self.assertEqual(rec["outcome"], "interrupted")
+        self.assertEqual([(r["verdict"], r["passed"]) for r in rec["review_rounds"]], [("interrupted", False)])
+        self.assertAlmostEqual(rec["review_gate_s"], rec["review_rounds"][0]["elapsed_s"], delta=0.002)
+
+        # 4. Retry failure (Unconfirmed during retry) still records initial_turn_s, review_gate_s, and retry_turns_s.
+        reject_body = REVIEWS % '[("rev-a", "fam-a", head, "request_changes"), ("rev-b", "fam-b", head, "approve")]'
+        self.queue({"title": "Unconfirmed on retry"})
+        self.behave(turns=[
+            {"no_modes": True, "shell": "echo v1 > f.txt && git add f.txt && git commit -qm v1", "reply": "v1"},
+            {"no_modes": True, "shell": "echo p2 > p2.txt", "hang": True, "ignore_cancel": True},
+        ])
+        with mock.patch.object(worker, "CANCEL_WAIT_S", 0.3):
+            rec = self.amplifier_once(
+                "resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(reject_body),
+                turn_timeout_s=1.0,
+            )
+        self.assertEqual(rec["outcome"], "unconfirmed")
+        self.assertGreater(rec["initial_turn_s"], 0.0)
+        self.assertGreater(rec["review_gate_s"], 0.0)
+        self.assertGreaterEqual(rec["retry_turns_s"], 1.0)
+        self.assertEqual(rec["pr_step_s"], 0.0)
+        self.assertEqual([r["verdict"] for r in rec["review_rounds"]], ["rejected"])
+        worker.remove_checkout(Path(rec["recovery_path"]))
+
+        # 5. PR failure emits pr_step_s and approved review_rounds; refused run emits zeroed phases and [].
+        origin = self.add_bare_origin()
+        self.queue({"title": "PR failed phases"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state(fail_create="HTTP 500")
+        with self.patch_origin_slug(origin):
+            rec = self.run_once(
+                gh_bin=str(self.gh),
+                route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL),
+            )
+        self.assertEqual(rec["outcome"], "pr_failed")
+        self.assertGreater(rec["pr_step_s"], 0.0)
+        self.assertEqual([r["verdict"] for r in rec["review_rounds"]], ["approved"])
+
+        self.queue({"title": "Forbidden repo", "repos": ["microsoft/amplifier-core"]})
+        rec = self.run_once()
+        self.assertEqual(rec["outcome"], "refused")
+        for key in ("initial_turn_s", "review_gate_s", "retry_turns_s", "pr_step_s"):
+            self.assertEqual(rec[key], 0.0)
+        self.assertEqual(rec["review_rounds"], [])
+        feed_rec = json.loads(self.feed.read_text().splitlines()[-1])
+        for key in ("initial_turn_s", "review_gate_s", "retry_turns_s", "pr_step_s", "review_rounds"):
+            self.assertEqual(feed_rec[key], rec[key])
+        self.assert_clean()
+
 
 if __name__ == "__main__":
     unittest.main()

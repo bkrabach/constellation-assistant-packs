@@ -970,7 +970,7 @@ def run_trace_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
             with contextlib.suppress(ValueError):
                 ev = json.loads(ln)
                 if isinstance(ev, dict):
-                    worker_events.append({
+                    entry: dict[str, Any] = {
                         "item_id": ev.get("item_id"),
                         "route": ev.get("route"),
                         "outcome": ev.get("outcome"),
@@ -978,7 +978,25 @@ def run_trace_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
                         "review_retries": ev.get("review_retries", 0),
                         "pr_url": ev.get("pr_url"),
                         "ts": ev.get("ts"),
-                    })
+                    }
+                    for phase_key in ("initial_turn_s", "review_gate_s", "retry_turns_s", "pr_step_s"):
+                        phase_val = ev.get(phase_key)
+                        if isinstance(phase_val, (int, float)) and not isinstance(phase_val, bool) and math.isfinite(phase_val):
+                            entry[phase_key] = phase_val
+                    raw_rounds = ev.get("review_rounds")
+                    if isinstance(raw_rounds, list):
+                        entry["review_rounds"] = [
+                            {
+                                "round": r.get("round"),
+                                "verdict": r.get("verdict")
+                                or ("approved" if r.get("passed") else ("rejected" if r.get("rejected") else "error")),
+                                "passed": r.get("passed"),
+                                "elapsed_s": r.get("elapsed_s"),
+                            }
+                            for r in raw_rounds[:20]
+                            if isinstance(r, dict)
+                        ]
+                    worker_events.append(entry)
 
     trials: list[dict[str, Any]] = []
     if isinstance(ledger_path, Path) and ledger_path.is_file():

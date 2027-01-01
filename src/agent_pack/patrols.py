@@ -750,6 +750,8 @@ _PRESERVED_SCHEMA_KEYS = frozenset({
     "target_head", "unpinned_commit_count", "unpinned_commits",
     "repo", "pattern", "matches", "title", "createdAt", "headRefName",
     "item_id", "route", "elapsed_s", "review_retries", "pr_url", "ts",
+    "initial_turn_s", "review_gate_s", "retry_turns_s", "pr_step_s",
+    "review_rounds", "round", "verdict", "passed", "head_sha", "approvals",
     "trial_id", "artifact", "full_diff_chars", "truncated", "role_verdicts",
     "severity", "private_target",
 })

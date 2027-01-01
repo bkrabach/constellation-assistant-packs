@@ -446,7 +446,22 @@ symbol_checks = [
                 "\n".join([
                     json.dumps({"item_id": "c-1", "route": "r1", "outcome": "completed", "elapsed_s": 42, "review_retries": 0, "ts": "t1"}),
                     "{not-valid-json",
-                    json.dumps({"item_id": "c-2", "route": "r1", "outcome": "error", "elapsed_s": 12, "review_retries": 1, "ts": "t2"}),
+                    json.dumps({
+                        "item_id": "c-2",
+                        "route": "r1",
+                        "outcome": "needs_review",
+                        "elapsed_s": 120.5,
+                        "initial_turn_s": 40.0,
+                        "review_gate_s": 50.5,
+                        "retry_turns_s": 30.0,
+                        "pr_step_s": 0.0,
+                        "review_retries": 1,
+                        "review_rounds": [
+                            {"round": 1, "head_sha": "aaa", "passed": False, "verdict": "rejected", "elapsed_s": 25.0},
+                            {"round": 2, "head_sha": "bbb", "passed": False, "verdict": "timeout", "elapsed_s": 25.5},
+                        ],
+                        "ts": "t2",
+                    }),
                     json.dumps({"item_id": "c-3", "route": "r2", "outcome": "completed", "elapsed_s": 31, "review_retries": 0, "pr_url": "https://example/pr/3", "ts": "t3"}),
                 ]) + "\n",
                 encoding="utf-8",
@@ -483,8 +498,22 @@ activity_sample = 2
             res = run_trace_precheck(cfg, patrol)
 
             self.assertEqual(res["precheck"], "trace")
-            self.assertEqual(res["recent_worker_outcomes"], {"completed": 2, "error": 1})
+            self.assertEqual(res["recent_worker_outcomes"], {"completed": 2, "needs_review": 1})
             self.assertEqual([e["item_id"] for e in res["recent_worker_events"]], ["c-2", "c-3"])
+            ev_c2, ev_c3 = res["recent_worker_events"]
+            self.assertEqual(
+                (ev_c2["initial_turn_s"], ev_c2["review_gate_s"], ev_c2["retry_turns_s"], ev_c2["pr_step_s"]),
+                (40.0, 50.5, 30.0, 0.0),
+            )
+            self.assertEqual(
+                ev_c2["review_rounds"],
+                [
+                    {"round": 1, "verdict": "rejected", "passed": False, "elapsed_s": 25.0},
+                    {"round": 2, "verdict": "timeout", "passed": False, "elapsed_s": 25.5},
+                ],
+            )
+            self.assertNotIn("initial_turn_s", ev_c3)
+            self.assertNotIn("review_rounds", ev_c3)
             self.assertEqual(len(res["recent_role_review_trials"]), 1)
             self.assertEqual(res["recent_role_review_trials"][0]["role_verdicts"], {"craft": "approve", "sentinel": "revise"})
 
