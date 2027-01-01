@@ -996,6 +996,9 @@ def run_trace_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
                             for r in raw_rounds[:20]
                             if isinstance(r, dict)
                         ]
+                    for key in ("failure_stage", "exit_code", "error_class", "branch", "branch_ref", "branch_pushed"):
+                        if key in ev:
+                            entry[key] = ev.get(key)
                     worker_events.append(entry)
 
     trials: list[dict[str, Any]] = []
