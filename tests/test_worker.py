@@ -1058,6 +1058,23 @@ class WorkerTests(unittest.TestCase):
         )
         picked = worker.select_route(bare_cfg, {"title": "Exact bare", "repos": ["project"]})
         self.assertEqual(picked.name if picked else None, "exact-bare")
+        # Exact owner-qualified match beats bare route regardless of route ordering.
+        for routes in (
+            (worker.Route(name="bare", repo_path=self.repo, match_repo="project"),
+             worker.Route(name="qual", repo_path=self.repo, match_repo="org-b/project")),
+            (worker.Route(name="qual", repo_path=self.repo, match_repo="org-b/project"),
+             worker.Route(name="bare", repo_path=self.repo, match_repo="project")),
+        ):
+            order_cfg = worker.WorkerConfig(
+                project="demo", actor="worker", runtime_bin="rt", runtime_home=None,
+                worktree_root=self.workspace, forbidden_repos=worker.ALWAYS_FORBIDDEN, default_route="",
+                routes=routes,
+            )
+            picked = worker.select_route(order_cfg, {"title": "Qualified item", "repos": ["org-b/project"]})
+            self.assertEqual(picked.name if picked else None, "qual")
+            # Unrelated owner falls back to unique bare route rather than matching org-b/project.
+            picked_other = worker.select_route(order_cfg, {"title": "Other org", "repos": ["other/project"]})
+            self.assertEqual(picked_other.name if picked_other else None, "bare")
 
     def test_review_retry_and_auto_pr_config_validation(self) -> None:
         cfg = load_worker_config(self.config(

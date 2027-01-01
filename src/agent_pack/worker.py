@@ -487,21 +487,25 @@ def _bound(value: object, limit: int = 1000) -> str:
 def select_route(cfg: WorkerConfig, item: dict) -> Route | None:
     title = item["title"].strip().lower()
     raw_repos = [_norm_repo(repo) for repo in item["repos"] if repo.strip()]
-    repos = {name for repo in raw_repos for name in (repo, repo.rsplit("/", 1)[-1])}
-    bare_repos = {repo for repo in raw_repos if "/" not in repo}
+    raw_repo_set = set(raw_repos)
+    bare_items = {repo for repo in raw_repos if "/" not in repo}
+    item_basenames = {repo.rsplit("/", 1)[-1] for repo in raw_repos}
     # 1. Explicit title prefix match across all routes.
     for route in cfg.routes:
         if any(title.startswith(prefix.lower()) for prefix in route.match_prefixes):
             return route
     # 2a. Exact normalized item["repos"] match across all routes.
     for route in cfg.routes:
-        if route.match_repo and _norm_repo(route.match_repo) in repos:
+        if route.match_repo and _norm_repo(route.match_repo) in raw_repo_set:
             return route
-    # 2b. Unique basename fallback for bare item["repos"] entries (fail closed if ambiguous across owners).
-    if bare_repos:
+    # 2b. Unique basename fallback when either the item repo or route match_repo is bare (never across mismatched owners).
+    if raw_repos:
         basename_matches = [
             route for route in cfg.routes
-            if route.match_repo and _norm_repo(route.match_repo).rsplit("/", 1)[-1] in bare_repos
+            if route.match_repo and (
+                ("/" not in (target := _norm_repo(route.match_repo)) and target in item_basenames)
+                or ("/" in target and target.rsplit("/", 1)[-1] in bare_items)
+            )
         ]
         if len(basename_matches) == 1:
             return basename_matches[0]
