@@ -477,7 +477,7 @@ def _read_item(cfg: WorkerConfig, item_id: str) -> dict:
 
 
 def _norm_repo(value: str) -> str:
-    return value.strip().rstrip("/").removesuffix(".git").lower()
+    return value.strip().rstrip("/").lower().removesuffix(".git")
 
 
 def _bound(value: object, limit: int = 1000) -> str:

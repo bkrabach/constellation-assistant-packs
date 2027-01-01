@@ -1028,10 +1028,20 @@ class WorkerTests(unittest.TestCase):
         for repos in ([], ["microsoft/amplifier-unified"]):
             picked = worker.select_route(cfg, {"title": "[Web UI] Interim bug (microsoft/amplifier-unified#3431)", "repos": repos})
             self.assertEqual(picked.name if picked else None, "web")
-        # Explicit item["repos"] beats earlier route's loose title repo mention.
-        for repos in (["microsoft/amplifier-client-web"], ["amplifier-client-web"]):
+        # Explicit item["repos"] beats earlier route's loose title repo mention (including mixed-case .GIT suffixes).
+        for repos in (["microsoft/amplifier-client-web"], ["amplifier-client-web"], ["Microsoft/Amplifier-Client-Web.GIT"]):
             picked = worker.select_route(cfg, {"title": "Regression noted in amplifier-unified#3431", "repos": repos})
             self.assertEqual(picked.name if picked else None, "web")
+        git_suffix_cfg = worker.WorkerConfig(
+            project="demo", actor="worker", runtime_bin="rt", runtime_home=None,
+            worktree_root=self.workspace, forbidden_repos=worker.ALWAYS_FORBIDDEN, default_route="other",
+            routes=(
+                worker.Route(name="other", repo_path=self.repo, match_repo="org/other"),
+                worker.Route(name="target", repo_path=self.repo, match_repo="Org/Project.GIT"),
+            ),
+        )
+        picked = worker.select_route(git_suffix_cfg, {"title": "Mentions other", "repos": ["org/project.git"]})
+        self.assertEqual(picked.name if picked else None, "target")
         # Different org with same repo basename does not falsely match explicit item["repos"].
         picked = worker.select_route(cfg, {"title": "Unrelated", "repos": ["other/amplifier-client-web"]})
         self.assertEqual(picked.name if picked else None, "unified")  # default_route
