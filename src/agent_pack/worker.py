@@ -476,8 +476,66 @@ def _read_item(cfg: WorkerConfig, item_id: str) -> dict:
 # --- routing and prompt -----------------------------------------------------
 
 
+_DESC_REPO_RE = re.compile(r"(?:^|\|\s*)Repo\s*:\s*`?([^\s|,;()`]+)`?", re.IGNORECASE)
+_REPO_URL_HOST_RE = re.compile(r"^(?:(?:https?|ssh|git)://[^/\s]+/|git@[^:\s]+:)", re.IGNORECASE)
+
+
 def _norm_repo(value: str) -> str:
-    return value.strip().rstrip("/").lower().removesuffix(".git")
+    cleaned = _REPO_URL_HOST_RE.sub("", value.strip()).strip().strip("/").lower()
+    return cleaned.removesuffix(".git")
+
+
+def _is_private_repo_ref(value: str) -> bool:
+    norm = _norm_repo(value)
+    return bool(norm) and norm.endswith("-personal")
+
+
+def _description_repos(item: dict) -> list[str]:
+    """Extract structured `Repo: <slug>` metadata from the leading header block (before the first blank line)."""
+    desc = str(item.get("description") or "")
+    if not desc:
+        return []
+    found: list[str] = []
+    started = False
+    for raw_line in desc.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if started:
+                break
+            continue
+        started = True
+        for m in _DESC_REPO_RE.finditer(line):
+            val = m.group(1).strip()
+            if val and val.lower() not in {"unspecified", "none", "n/a", "unknown"}:
+                found.append(val)
+        if len(found) >= 6:
+            break
+    return found
+
+
+def _match_routes_by_repos(cfg: WorkerConfig, raw_repos: list[str]) -> tuple[bool, Route | None]:
+    """Match routes against explicit normalized repo slugs. Returns (decided, route)."""
+    normed = [r for r in (_norm_repo(repo) for repo in raw_repos if str(repo).strip()) if r]
+    if not normed:
+        return False, None
+    repo_set = set(normed)
+    bare_items = {repo for repo in normed if "/" not in repo}
+    item_basenames = {repo.rsplit("/", 1)[-1] for repo in normed}
+    for route in cfg.routes:
+        if route.match_repo and _norm_repo(route.match_repo) in repo_set:
+            return True, route
+    basename_matches = [
+        route for route in cfg.routes
+        if route.match_repo and (
+            ("/" not in (target := _norm_repo(route.match_repo)) and target in item_basenames)
+            or ("/" in target and target.rsplit("/", 1)[-1] in bare_items)
+        )
+    ]
+    if len(basename_matches) == 1:
+        return True, basename_matches[0]
+    if len(basename_matches) > 1:
+        return True, None
+    return False, None
 
 
 def _bound(value: object, limit: int = 1000) -> str:
@@ -486,36 +544,51 @@ def _bound(value: object, limit: int = 1000) -> str:
 
 def select_route(cfg: WorkerConfig, item: dict) -> Route | None:
     title = item["title"].strip().lower()
-    raw_repos = [_norm_repo(repo) for repo in item["repos"] if repo.strip()]
-    raw_repo_set = set(raw_repos)
-    bare_items = {repo for repo in raw_repos if "/" not in repo}
-    item_basenames = {repo.rsplit("/", 1)[-1] for repo in raw_repos}
-    # 1. Explicit title prefix match across all routes.
+    tracker_repos = [r for r in (item.get("repos") or []) if str(r).strip()]
+    desc_repos = [_norm_repo(r) for r in _description_repos(item)]
+    unique_desc = list(dict.fromkeys(r for r in desc_repos if r))
+    explicit_all = [*tracker_repos, *unique_desc]
+    has_private_meta = any(_is_private_repo_ref(r) for r in explicit_all)
+
+    # Reject mixed public+private visibility in tracker_repos immediately.
+    if tracker_repos and any(_is_private_repo_ref(r) for r in tracker_repos) and any(
+        not _is_private_repo_ref(r) for r in tracker_repos
+    ):
+        return None
+
+    # 1. Explicit title prefix match across all routes (never route a private-tagged item to a public prefix route).
     for route in cfg.routes:
         if any(title.startswith(prefix.lower()) for prefix in route.match_prefixes):
+            if has_private_meta and not _is_private_repo_ref(route.match_repo):
+                return None
             return route
-    # 2a. Exact normalized item["repos"] match across all routes.
-    for route in cfg.routes:
-        if route.match_repo and _norm_repo(route.match_repo) in raw_repo_set:
-            return route
-    # 2b. Unique basename fallback when either the item repo or route match_repo is bare (never across mismatched owners).
-    if raw_repos:
-        basename_matches = [
-            route for route in cfg.routes
-            if route.match_repo and (
-                ("/" not in (target := _norm_repo(route.match_repo)) and target in item_basenames)
-                or ("/" in target and target.rsplit("/", 1)[-1] in bare_items)
-            )
-        ]
-        if len(basename_matches) == 1:
-            return basename_matches[0]
-        if len(basename_matches) > 1:
+    # 2. Authoritative tracker item["repos"] match (exact, then unique basename; fails closed on ambiguity or unmatched private target).
+    if tracker_repos:
+        decided, matched = _match_routes_by_repos(cfg, tracker_repos)
+        if decided:
+            if matched and has_private_meta and not _is_private_repo_ref(matched.match_repo):
+                return None
+            return matched
+        if any(_is_private_repo_ref(r) for r in tracker_repos):
             return None
+    else:
+        # 2b. Structured leading `Repo:` header fallback ONLY when tracker item["repos"] is absent.
+        # Fails closed on conflicting OR unmatched explicit `Repo:` headers so items never misroute into default_route.
+        if len(unique_desc) > 1:
+            return None
+        if unique_desc:
+            decided, matched = _match_routes_by_repos(cfg, unique_desc)
+            return matched if decided else None
     # 3. Loose title repo-mention fallback across all routes.
     for route in cfg.routes:
         if route.match_repo and mentioned_repo(title, (route.match_repo,)):
+            if has_private_meta and not _is_private_repo_ref(route.match_repo):
+                return None
             return route
-    return next((route for route in cfg.routes if route.name == cfg.default_route), None)
+    default = next((route for route in cfg.routes if route.name == cfg.default_route), None)
+    if default and has_private_meta and not _is_private_repo_ref(default.match_repo):
+        return None
+    return default
 
 
 def build_prompt(cfg: WorkerConfig, route: Route, item: dict) -> str:

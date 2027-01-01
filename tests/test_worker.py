@@ -1085,6 +1085,76 @@ class WorkerTests(unittest.TestCase):
             # Unrelated owner falls back to unique bare route rather than matching org-b/project.
             picked_other = worker.select_route(order_cfg, {"title": "Other org", "repos": ["other/project"]})
             self.assertEqual(picked_other.name if picked_other else None, "bare")
+        # Structured `Repo:` metadata in description routes [Patrol] items without manual title edits,
+        # and URL-form repos normalize cleanly; late prose `Repo:` lines do not hijack routing.
+        patrol_cfg = worker.WorkerConfig(
+            project="demo", actor="worker", runtime_bin="rt", runtime_home=None,
+            worktree_root=self.workspace, forbidden_repos=worker.ALWAYS_FORBIDDEN, default_route="unified",
+            routes=(
+                worker.Route(name="unified", repo_path=self.repo, match_repo="microsoft/amplifier-unified", match_prefixes=("[Perf]", "[Security]")),
+                worker.Route(name="web", repo_path=self.repo, match_repo="microsoft/amplifier-client-web", match_prefixes=("[Web UI]",)),
+                worker.Route(name="packs", repo_path=self.repo, match_repo="org/assistant-packs", match_prefixes=("[Packs]",)),
+            ),
+        )
+        picked_patrol = worker.select_route(
+            patrol_cfg,
+            {"title": "[Patrol][Security] Tighten lock permissions", "repos": [], "description": "Repo: org/assistant-packs\nSeverity: medium"},
+        )
+        self.assertEqual(picked_patrol.name if picked_patrol else None, "packs")
+        picked_url = worker.select_route(
+            patrol_cfg,
+            {"title": "[Patrol][Craft] [Perf] Fix scroll", "repos": [], "description": "Severity: high | Repo: https://github.com/microsoft/amplifier-client-web.git"},
+        )
+        self.assertEqual(picked_url.name if picked_url else None, "web")
+        picked_late = worker.select_route(
+            patrol_cfg,
+            {"title": "General unified issue", "repos": [], "description": "Summary line\n\nRepo: org/assistant-packs"},
+        )
+        self.assertEqual(picked_late.name if picked_late else None, "unified")
+        # Authoritative item["repos"] beats conflicting description Repo: header regardless of route order.
+        picked_auth = worker.select_route(
+            patrol_cfg,
+            {"title": "[Patrol][Security] Check", "repos": ["org/assistant-packs"], "description": "Repo: microsoft/amplifier-unified\nSeverity: high"},
+        )
+        self.assertEqual(picked_auth.name if picked_auth else None, "packs")
+        # Conflicting Repo: lines (multi-line OR same-line pipe-delimited) fail closed; repeated identical Repo: matches cleanly.
+        for bad_desc in (
+            "Repo: org/assistant-packs\nRepo: microsoft/amplifier-unified",
+            "Repo: org/assistant-packs | Repo: org/project-personal",
+            "Repo: org/project-personal | Repo: org/assistant-packs",
+        ):
+            self.assertIsNone(worker.select_route(patrol_cfg, {"title": "[Patrol][Security] Conflicting", "repos": [], "description": bad_desc}))
+        picked_dup = worker.select_route(
+            patrol_cfg,
+            {"title": "[Patrol][Security] Identical", "repos": [], "description": "Repo: org/assistant-packs | Repo: org/assistant-packs"},
+        )
+        self.assertEqual(picked_dup.name if picked_dup else None, "packs")
+        # Unmatched explicit Repo: header (or unmatched private tracker repo) fails closed instead of falling through to default_route.
+        self.assertIsNone(
+            worker.select_route(
+                patrol_cfg,
+                {"title": "[Patrol][Craft] Unmatched (org/project-personal)", "repos": [], "description": "Repo: org/project-personal\nSeverity: high"},
+            )
+        )
+        self.assertIsNone(
+            worker.select_route(
+                patrol_cfg,
+                {"title": "Private tracker item", "repos": ["org/project-personal"], "description": ""},
+            )
+        )
+        # Private metadata blocks public prefix routing, mixed public+private tracker repos, and indented headers.
+        self.assertIsNone(
+            worker.select_route(
+                patrol_cfg,
+                {"title": "[Security] Private leak check", "repos": [], "description": "\n  Repo: org/project-personal\nSeverity: high"},
+            )
+        )
+        self.assertIsNone(
+            worker.select_route(
+                patrol_cfg,
+                {"title": "Mixed visibility", "repos": ["org/assistant-packs", "org/project-personal"], "description": ""},
+            )
+        )
 
     def test_review_retry_and_auto_pr_config_validation(self) -> None:
         cfg = load_worker_config(self.config(

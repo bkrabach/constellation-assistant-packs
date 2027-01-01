@@ -959,6 +959,72 @@ elif args[0] == "add":
             after_files = sorted(p.relative_to(core_repo) for p in core_repo.rglob("*"))
             self.assertEqual(after_files, before_files)
 
+    def test_patrol_filed_title_includes_repo_and_routes_without_manual_edits(self) -> None:
+        from agent_pack import patrols, worker as worker_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            added_records: list[dict[str, str]] = []
+            tracker = root / "fake-tracker.py"
+            tracker_log = root / "added.jsonl"
+            tracker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                f"log = pathlib.Path({json.dumps(str(tracker_log))})\n"
+                "if sys.argv[1] == 'list':\n"
+                "    print(json.dumps({'items': []}))\n"
+                "elif sys.argv[1] == 'add':\n"
+                "    desc = sys.argv[sys.argv.index('--description') + 1]\n"
+                "    title = sys.argv[-1]\n"
+                "    with log.open('a', encoding='utf-8') as fh:\n"
+                "        fh.write(json.dumps({'title': title, 'description': desc}) + '\\n')\n"
+                "    print(json.dumps({'id': 'demo-1'}))\n",
+                encoding="utf-8",
+            )
+            tracker.chmod(0o755)
+            runner_script = root / "runner.py"
+            runner_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'summary': 'ok', 'findings': ["
+                "{'title': 'Tighten lock file mode', 'repo': 'org/packs-repo', 'severity': 'medium', 'description': 'Mode 0664', 'acceptance': 'Mode 0600'},"
+                "{'title': 'Already mentions org/web-client', 'repo': 'org/web-client', 'severity': 'low', 'description': 'Trim CSS', 'acceptance': 'Clean'}"
+                "]}))\n",
+                encoding="utf-8",
+            )
+            runner_script.chmod(0o755)
+            ov = root / "overlay.toml"
+            ov.write_text(
+                f'project = "demo"\n'
+                f'work_tracker_bin = {json.dumps(str(tracker))}\n'
+                f'state_path = {json.dumps(str(root / "state.json"))}\n'
+                f'workdir = {json.dumps(str(root))}\n'
+                f'runner_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(runner_script))}]\n'
+                '[[patrols]]\nid = "user-sentinel"\nrepos = ["org/packs-repo", "org/web-client"]\n',
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, ov)
+            rec = patrols.run_patrol(cfg, next(p for p in cfg.patrols if p.id == "user-sentinel"), force=True)
+            self.assertEqual(rec["filed_count"], 2)
+            added_records = [json.loads(ln) for ln in tracker_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertTrue(added_records[0]["title"].endswith("(org/packs-repo)"))
+            # Should not duplicate repo suffix when already present in the title
+            self.assertFalse(added_records[1]["title"].endswith("(org/web-client)"))
+
+            wcfg = worker_mod.WorkerConfig(
+                project="demo", actor="worker", runtime_bin="rt", runtime_home=None,
+                worktree_root=root, forbidden_repos=worker_mod.ALWAYS_FORBIDDEN, default_route="unified",
+                routes=(
+                    worker_mod.Route(name="unified", repo_path=root, match_repo="org/unified", match_prefixes=("[Perf]", "[Security]")),
+                    worker_mod.Route(name="packs", repo_path=root, match_repo="org/packs-repo", match_prefixes=("[Packs]",)),
+                    worker_mod.Route(name="web", repo_path=root, match_repo="org/web-client", match_prefixes=("[Web UI]",)),
+                ),
+            )
+            r0 = worker_mod.select_route(wcfg, {"title": added_records[0]["title"], "description": added_records[0]["description"], "repos": []})
+            r1 = worker_mod.select_route(wcfg, {"title": added_records[1]["title"], "description": added_records[1]["description"], "repos": []})
+            self.assertEqual(r0.name if r0 else None, "packs")
+            self.assertEqual(r1.name if r1 else None, "web")
+
 
 if __name__ == "__main__":
     unittest.main()
