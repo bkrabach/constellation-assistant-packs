@@ -1001,16 +1001,17 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Unknown JSON field", bad.stderr)
         # When the real gh binary is installed, validate every requested field directly against it (no network).
         gh_bin = shutil.which("gh")
-        if gh_bin:
-            for subcmd, requested in (
-                (["pr", "list", "--json"], worker.PR_JSON_FIELDS),
-                (["pr", "view", "--json"], worker.PR_JSON_FIELDS),
-                (["repo", "view", "--json"], worker.REPO_JSON_FIELDS),
-            ):
-                proc = subprocess.run([gh_bin, *subcmd], capture_output=True, text=True, timeout=15)
-                supported = {line.strip() for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip().isidentifier()}
-                self.assertTrue(supported, f"real gh {' '.join(subcmd)} reported no fields")
-                self.assertEqual(set(requested) - supported, set(), f"unsupported fields for gh {' '.join(subcmd)}")
+        if not gh_bin:
+            self.skipTest("gh CLI not installed on PATH")
+        for subcmd, requested in (
+            (["pr", "list", "--json"], worker.PR_JSON_FIELDS),
+            (["pr", "view", "--json"], worker.PR_JSON_FIELDS),
+            (["repo", "view", "--json"], worker.REPO_JSON_FIELDS),
+        ):
+            proc = subprocess.run([gh_bin, *subcmd], capture_output=True, text=True, timeout=15)
+            supported = {line.strip() for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip().isidentifier()}
+            self.assertTrue(supported, f"real gh {' '.join(subcmd)} reported no fields")
+            self.assertEqual(set(requested) - supported, set(), f"unsupported fields for gh {' '.join(subcmd)}")
 
     def test_select_route_precedence(self) -> None:
         cfg = worker.WorkerConfig(
@@ -1085,6 +1086,32 @@ class WorkerTests(unittest.TestCase):
             # Unrelated owner falls back to unique bare route rather than matching org-b/project.
             picked_other = worker.select_route(order_cfg, {"title": "Other org", "repos": ["other/project"]})
             self.assertEqual(picked_other.name if picked_other else None, "bare")
+        # Structured `Repo:` metadata in description routes [Patrol] items without manual title edits,
+        # and URL-form repos normalize cleanly; late prose `Repo:` lines do not hijack routing.
+        patrol_cfg = worker.WorkerConfig(
+            project="demo", actor="worker", runtime_bin="rt", runtime_home=None,
+            worktree_root=self.workspace, forbidden_repos=worker.ALWAYS_FORBIDDEN, default_route="unified",
+            routes=(
+                worker.Route(name="unified", repo_path=self.repo, match_repo="microsoft/amplifier-unified", match_prefixes=("[Perf]", "[Security]")),
+                worker.Route(name="web", repo_path=self.repo, match_repo="microsoft/amplifier-client-web", match_prefixes=("[Web UI]",)),
+                worker.Route(name="packs", repo_path=self.repo, match_repo="org/assistant-packs", match_prefixes=("[Packs]",)),
+            ),
+        )
+        picked_patrol = worker.select_route(
+            patrol_cfg,
+            {"title": "[Patrol][Security] Tighten lock permissions", "repos": [], "description": "Repo: org/assistant-packs\nSeverity: medium"},
+        )
+        self.assertEqual(picked_patrol.name if picked_patrol else None, "packs")
+        picked_url = worker.select_route(
+            patrol_cfg,
+            {"title": "[Patrol][Craft] [Perf] Fix scroll", "repos": [], "description": "Severity: high | Repo: https://github.com/microsoft/amplifier-client-web.git"},
+        )
+        self.assertEqual(picked_url.name if picked_url else None, "web")
+        picked_late = worker.select_route(
+            patrol_cfg,
+            {"title": "General unified issue", "repos": [], "description": "\n".join(f"line {i}" for i in range(12)) + "\nRepo: org/assistant-packs"},
+        )
+        self.assertEqual(picked_late.name if picked_late else None, "unified")
 
     def test_review_retry_and_auto_pr_config_validation(self) -> None:
         cfg = load_worker_config(self.config(

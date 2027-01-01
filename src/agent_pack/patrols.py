@@ -879,7 +879,10 @@ def _filter_and_file_findings(
         acc = raw_acc if is_private else _relativize_watched_paths(raw_acc, repo_map)
 
         # Build complete outbound payload BEFORE forbidden-repo and public/private checks
-        full_title = redact(f"{patrol.title_prefix} {title}" if not title.startswith(patrol.title_prefix) else title)
+        titled = f"{patrol.title_prefix} {title}" if not title.startswith(patrol.title_prefix) else title
+        if repo and not mentioned_repo(titled, (repo,)):
+            titled = f"{titled} ({repo})"
+        full_title = redact(titled)
         full_desc = redact(f"Repo: {repo or 'unspecified'}\nSeverity: {severity}\nPatrol: {patrol.id} ({patrol.role})\n\n{desc}".strip())
         full_acc = redact(acc or "Given the identified issue, when fixed, then targeted verification tests pass.")
         outbound_blob = f"{repo}\n{full_title}\n{full_desc}\n{full_acc}"
