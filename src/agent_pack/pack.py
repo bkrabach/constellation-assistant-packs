@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ipaddress
+import json
 from pathlib import Path
 import re
 import tomllib
@@ -372,6 +374,116 @@ def substitute_vars(text: str, variables: dict[str, str]) -> str:
 
 
 VALID_APPROVAL_POLICIES = ("auto", "ask")
+VALID_REACH_MODES = ("auto", "direct", "http-adapter")
+
+
+def _is_loopback_http_url(raw_url: str) -> bool:
+    """Return True iff raw_url is a clean literal loopback HTTP URL accepted by AgentInstance."""
+    parsed = urlparse(raw_url.strip())
+    if parsed.scheme != "http":
+        return False
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if not ip.is_loopback:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port is None or (1 <= port <= 65535)
+
+
+def read_reach_link_file(link_path: Path) -> tuple[str, str]:
+    """Read and validate ``(url, token)`` from a Reach connection JSON file."""
+    try:
+        raw = json.loads(link_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"[integrations.reach_config] cannot read link_file {link_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"[integrations.reach_config] link_file {link_path} must contain a JSON object.")
+    url = str(raw.get("url") or "").strip()
+    token = str(raw.get("token") or "").strip()
+    if not url:
+        raise ValueError(f"[integrations.reach_config] link_file {link_path} is missing a non-empty 'url'.")
+    if any(ch in token for ch in ("\r", "\n", "\0")):
+        raise ValueError(f"[integrations.reach_config] link_file {link_path} contains control characters in 'token'.")
+    return url, token
+
+
+def _reach_direct_mcp_url(base_url: str) -> str:
+    trimmed = base_url.strip().rstrip("/")
+    parsed = urlparse(trimmed)
+    if parsed.path.rstrip("/").endswith("/mcp"):
+        return trimmed
+    return f"{trimmed}/mcp"
+
+
+def resolve_reach_spec(spec: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Resolve effective mode, endpoint URL, and validated settings for `[integrations] reach = true`."""
+    raw_mode = cfg.get("mode")
+    mode = "auto" if raw_mode is None else str(raw_mode).strip().lower()
+    if mode not in VALID_REACH_MODES:
+        raise ValueError(
+            f"Invalid [integrations.reach_config] mode {raw_mode!r}; expected one of: {', '.join(VALID_REACH_MODES)}."
+        )
+
+    raw_port = cfg.get("port")
+    port = int(spec.get("default_port") or 7335) if raw_port is None else int(raw_port)
+    if isinstance(raw_port, bool) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid [integrations.reach_config] port {raw_port!r}; expected integer 1..65535.")
+
+    raw_link = str(cfg.get("link_file") or "").strip()
+    if not raw_link:
+        raise ValueError("[integrations.reach_config] link_file is required when reach = true.")
+    if any(ch in raw_link for ch in ("\r", "\n", "\0")):
+        raise ValueError("[integrations.reach_config] link_file must not contain control characters.")
+    link_path = Path(raw_link).expanduser()
+
+    link_url = ""
+    if link_path.is_dir():
+        raise ValueError(f"[integrations.reach_config] link_file must be a file, not a directory: {link_path}")
+    if link_path.is_file():
+        link_url, _ = read_reach_link_file(link_path)
+
+    if mode == "direct":
+        if not link_path.is_file():
+            raise ValueError(
+                f"[integrations.reach_config] mode = 'direct' requires an existing link_file ({link_path})."
+            )
+        if not _is_loopback_http_url(link_url):
+            raise ValueError(
+                f"[integrations.reach_config] mode = 'direct' requires a literal loopback http:// URL in {link_path} "
+                f"(got {link_url!r}); use mode = 'auto' or 'http-adapter' for remote/TLS Reach links."
+            )
+        reach_mode = "direct"
+        endpoint_url = _reach_direct_mcp_url(link_url)
+    elif mode == "http-adapter":
+        reach_mode = "http-adapter"
+        endpoint_url = f"http://127.0.0.1:{port}/mcp"
+    else:
+        if link_url and _is_loopback_http_url(link_url):
+            reach_mode = "direct"
+            endpoint_url = _reach_direct_mcp_url(link_url)
+        else:
+            reach_mode = "http-adapter"
+            endpoint_url = f"http://127.0.0.1:{port}/mcp"
+
+    return {
+        **spec,
+        "connection_name": str(cfg.get("connection_name") or spec["connection_name"]),
+        "port": port,
+        "url": endpoint_url,
+        "reach_mode": reach_mode,
+        "link_file": str(link_path),
+        "user_config": cfg,
+    }
 
 
 def _validate_approval_policy(value: Any) -> str:
@@ -469,14 +581,17 @@ def render_pack(pack: LoadedPack, local: LocalConfig) -> RenderedPack:
     for sid, spec in pack.sidecars.items():
         if local.integration_enabled(sid):
             cfg = local.integration_config(sid)
-            port = int(cfg.get("port") or spec.get("default_port") or 0)
-            enabled_sidecars[sid] = {
-                **spec,
-                "connection_name": str(cfg.get("connection_name") or spec["connection_name"]),
-                "port": port,
-                "url": f"http://127.0.0.1:{port}/mcp",
-                "user_config": cfg,
-            }
+            if sid == "reach":
+                enabled_sidecars[sid] = resolve_reach_spec(spec, cfg)
+            else:
+                port = int(cfg.get("port") or spec.get("default_port") or 0)
+                enabled_sidecars[sid] = {
+                    **spec,
+                    "connection_name": str(cfg.get("connection_name") or spec["connection_name"]),
+                    "port": port,
+                    "url": f"http://127.0.0.1:{port}/mcp",
+                    "user_config": cfg,
+                }
 
     effective_policy, allowed_mcp_mutations, managed_sidecar_mutations = _resolve_policy_mutations(
         pack.policy, local.policy, enabled_sidecars

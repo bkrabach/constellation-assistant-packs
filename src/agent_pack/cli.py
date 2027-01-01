@@ -76,6 +76,7 @@ def _write_local_toml(path: Path, data: dict) -> None:
         f'microsoft_personal = {"true" if integ.get("microsoft_personal") else "false"}',
         f'dev_relay = {"true" if integ.get("dev_relay") else "false"}',
         f'workiq = {"true" if integ["workiq"] else "false"}',
+        f'reach = {"true" if integ.get("reach") else "false"}',
         f'reach_browser = {"true" if integ["reach_browser"] else "false"}',
         f'team_pulse = {"true" if integ["team_pulse"] else "false"}',
         f'ado = {"true" if integ["ado"] else "false"}',

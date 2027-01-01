@@ -28,3 +28,14 @@ restart_on_failure = true
 
 [policy]
 approval_policy = "auto"
+
+[sidecars.reach]
+connection_name = "amplifier-reach"
+optional = true
+trust_readonly = true
+default_port = 7335
+allowed_mutations = [
+  "amplifier_reach_methods",
+  "amplifier_reach_call",
+  "amplifier_reach_interrupt",
+]

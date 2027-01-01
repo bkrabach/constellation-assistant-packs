@@ -106,6 +106,37 @@ def default_reach_link_file(slug: str, platform: str | None = None, home: Path |
     return _xdg_dir("XDG_CONFIG_HOME", h / ".config") / "reach" / f"{slug}-browser-link.json"
 
 
+def default_reach_bin(platform: str | None = None, home: Path | None = None) -> str | None:
+    """Locate an installed ``amplifier-reach`` executable on this host, or return None."""
+    plat = detect_platform(platform)
+    h = home or Path.home()
+    candidates: list[Path] = []
+    if home is None:
+        found = shutil.which("amplifier-reach")
+        if found:
+            candidates.append(Path(found))
+    if plat == "macos":
+        candidates.extend([
+            h / "Applications" / "Amplifier Reach.app" / "Contents" / "Resources" / "runner" / "amplifier-reach",
+            Path("/Applications/Amplifier Reach.app/Contents/Resources/runner/amplifier-reach"),
+            h / ".local" / "bin" / "amplifier-reach",
+        ])
+    elif plat == "windows":
+        candidates.extend([
+            _win_local_appdata(h) / "Amplifier Reach" / "amplifier-reach.exe",
+            _win_local_appdata(h) / "Programs" / "Amplifier Reach" / "amplifier-reach.exe",
+        ])
+    else:
+        candidates.extend([
+            _xdg_dir("XDG_DATA_HOME", h / ".local" / "share") / "amplifier-reach" / "amplifier-reach" / "amplifier-reach",
+            h / ".local" / "bin" / "amplifier-reach",
+        ])
+    for cand in candidates:
+        if cand.is_file() and (plat == "windows" or os.access(cand, os.X_OK)):
+            return str(cand)
+    return None
+
+
 def default_workiq_bridge_bin(platform: str | None = None, home: Path | None = None) -> str:
     found = shutil.which("workiq-mcp-bridge")
     if found:

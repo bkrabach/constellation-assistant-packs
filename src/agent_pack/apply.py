@@ -31,9 +31,19 @@ from .node_runtime import (
     resolve_npm_for_node,
     resolve_trusted_node,
 )
-from .pack import LocalConfig, RenderedPack, config_dir_for, effective_slack_participation, load_local_config, load_pack, render_pack
+from .pack import (
+    LocalConfig,
+    RenderedPack,
+    config_dir_for,
+    effective_slack_participation,
+    load_local_config,
+    load_pack,
+    read_reach_link_file,
+    render_pack,
+)
 from .platform import (
     default_env_path,
+    default_reach_bin,
     default_service_dir,
     default_workiq_bridge_bin,
     detect_platform,
@@ -103,6 +113,7 @@ def _sidecar_secret_names(sid: str) -> tuple[str, str]:
         "google_workspace": ("google-workspace-token", "google-workspace-auth"),
         "microsoft_personal": ("microsoft-personal-token", "microsoft-personal-auth"),
         "dev_relay": ("dev-relay-token", "dev-relay-auth"),
+        "reach": ("reach-mcp-token", "reach-auth"),
         "reach_browser": ("reach-guard-token", "reach-browser-auth"),
         "ado": ("ado-mcp-token", "ado-mcp-auth"),
         "azure_readonly": ("azure-mcp-token", "azure-mcp-auth"),
@@ -250,7 +261,14 @@ def _compute_instance_config_update(
     managed: list[dict[str, Any]] = []
     for sid, spec in rendered.sidecars.items():
         tok_name, auth_name = _sidecar_secret_names(sid)
-        if sid != "workiq" or not (secrets_dir / auth_name).is_file():
+        if sid == "reach" and spec.get("reach_mode") == "direct":
+            _, token = read_reach_link_file(Path(str(spec["link_file"])))
+            if not token:
+                raise ValueError(
+                    f"[integrations.reach_config] link_file {spec['link_file']} is missing a non-empty 'token'."
+                )
+            _private_write_bytes(secrets_dir / auth_name, f"Bearer {token}".encode("utf-8"), 0o600)
+        elif sid != "workiq" or not (secrets_dir / auth_name).is_file():
             _ensure_bearer_secrets(secrets_dir, tok_name, auth_name)
         else:
             _strip_auth_newlines(secrets_dir / auth_name)
@@ -1503,6 +1521,7 @@ class _SidecarRuntimePreflight:
     configured_node_cache: dict[str, ConfiguredNodeProbe]
     notes: list[str]
     wiq_tokens_file: Path | None = None
+    reach_bin: str | None = None
 
 
 def _resolve_sidecar_node_bin(
@@ -1647,6 +1666,53 @@ def _preflight_sidecar_runtimes(
                 host_node_cache=host_node_cache,
                 configured_node_cache=configured_node_cache,
             )
+    reach_bin: str | None = None
+    if "reach" in rendered.sidecars:
+        reach_spec = rendered.sidecars["reach"]
+        reach_ucfg = reach_spec["user_config"]
+        reach_link_path = Path(str(reach_spec["link_file"]))
+        if reach_spec.get("reach_mode") == "direct":
+            _, link_token = read_reach_link_file(reach_link_path)
+            if not link_token:
+                raise ValueError(
+                    f"[integrations.reach_config] link_file {reach_link_path} is missing a non-empty 'token'."
+                )
+            if len(f"Bearer {link_token}".encode("utf-8")) > 8192:
+                raise ValueError(
+                    f"[integrations.reach_config] token in {reach_link_path} exceeds the 8 KiB header limit."
+                )
+        else:
+            explicit_reach_bin = str(reach_ucfg.get("reach_bin") or "").strip()
+            if explicit_reach_bin:
+                expanded_reach = Path(explicit_reach_bin).expanduser()
+                if not is_valid_executable_path(str(expanded_reach), platform=platform) or not is_executable_file(
+                    expanded_reach, platform=platform
+                ):
+                    raise RuntimeError(
+                        f"Cannot configure 'reach' sidecar: configured [integrations.reach_config].reach_bin "
+                        f"({expanded_reach}) is missing or not executable."
+                    )
+                reach_bin = str(expanded_reach)
+            else:
+                reach_bin = default_reach_bin(platform=platform)
+                if not reach_bin:
+                    raise RuntimeError(
+                        "Cannot configure 'reach' http-adapter sidecar: no `amplifier-reach` binary found. "
+                        "Install Amplifier Reach or set [integrations.reach_config].reach_bin in local.toml."
+                    )
+            if not reach_link_path.is_file():
+                notes.append(
+                    f"Configured [integrations.reach_config].link_file ({reach_link_path}) does not exist yet; "
+                    "save the Reach link JSON (mode 0600) before starting the Reach MCP adapter."
+                )
+        if reach_link_path.is_file() and os.name == "posix" and platform != "windows":
+            mode = stat.S_IMODE(reach_link_path.stat().st_mode)
+            if mode & 0o077:
+                notes.append(
+                    f"Configured [integrations.reach_config].link_file ({reach_link_path}) has overly permissive "
+                    f"mode {mode:04o}; restrict permissions with `chmod 600`."
+                )
+
     return _SidecarRuntimePreflight(
         wiq_managed=wiq_managed,
         wiq_js_path=wiq_js_path,
@@ -1657,6 +1723,7 @@ def _preflight_sidecar_runtimes(
         configured_node_cache=configured_node_cache,
         notes=notes,
         wiq_tokens_file=wiq_tokens_file,
+        reach_bin=reach_bin,
     )
 
 
@@ -1868,6 +1935,40 @@ def _build_sidecar_defs(
             log_dir=tools_dir,
             log_prefix="dev-relay-mcp",
         )
+
+    if "reach" in rendered.sidecars:
+        spec = rendered.sidecars["reach"]
+        if spec.get("reach_mode") == "http-adapter":
+            tok_name, _ = _sidecar_secret_names("reach")
+            reach_bin = preflight.reach_bin if preflight is not None else None
+            if not reach_bin:
+                explicit = str(spec["user_config"].get("reach_bin") or "").strip()
+                reach_bin = str(Path(explicit).expanduser()) if explicit else default_reach_bin(platform=platform)
+            if not reach_bin:
+                raise RuntimeError(
+                    "Cannot configure 'reach' http-adapter sidecar: no `amplifier-reach` binary found."
+                )
+            defs["reach"] = ServiceDef(
+                name=f"agent-pack-{local.slug}-reach-mcp",
+                macos_label=f"io.constellation.{local.slug}-reach-mcp",
+                argv=[
+                    reach_bin,
+                    "--connection-file",
+                    str(spec["link_file"]),
+                    "mcp",
+                    "--http",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(spec["port"]),
+                    "--token-file",
+                    str(secrets_dir / tok_name),
+                ],
+                workdir=tools_dir,
+                env=base_env,
+                log_dir=tools_dir,
+                log_prefix="reach-mcp",
+            )
 
     if "reach_browser" in rendered.sidecars:
         spec = rendered.sidecars["reach_browser"]

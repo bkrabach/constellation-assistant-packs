@@ -570,10 +570,12 @@ def _format_bootstrap_local_toml(
         "",
         "[integrations]",
     ]
-    for key in ("google_workspace", "microsoft_personal", "dev_relay", "workiq", "reach_browser", "team_pulse", "ado", "azure_readonly", "github"):
+    for key in ("google_workspace", "microsoft_personal", "dev_relay", "workiq", "reach", "reach_browser", "team_pulse", "ado", "azure_readonly", "github"):
         lines.append(f'{key} = {"true" if integrations.get(key) else "false"}')
     if integrations.get("workiq"):
         lines += ["", "[integrations.workiq_config]", "port = 47910", "manage_service = true"]
+    if integrations.get("reach"):
+        lines += ["", "[integrations.reach_config]", 'mode = "auto"', "port = 7335", f"link_file = {q(str(default_reach_link_file(slug, plat)))}"]
     if integrations.get("reach_browser"):
         lines += ["", "[integrations.reach_browser_config]", "port = 7334", f"link_file = {q(str(default_reach_link_file(slug, plat)))}"]
     return "\n".join(lines) + "\n"
@@ -586,6 +588,7 @@ def _resolve_integrations(pack: str, overrides: dict[str, bool] | None) -> dict[
         "microsoft_personal": "microsoft-personal" in pack_lower,
         "dev_relay": "dev-relay" in pack_lower,
         "workiq": "microsoft" in pack_lower and "microsoft-personal" not in pack_lower,
+        "reach": False,
         "reach_browser": False,
         "team_pulse": False,
         "ado": False,

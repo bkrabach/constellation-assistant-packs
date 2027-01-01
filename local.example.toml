@@ -58,6 +58,7 @@ google_workspace = false
 microsoft_personal = false
 dev_relay = false
 workiq = true
+reach = false
 reach_browser = false
 team_pulse = false
 ado = false
@@ -90,6 +91,16 @@ workiq_js = ""  # Optional explicit @microsoft/workiq/bin/workiq.js path
 # `--tokens-file` instead of the default single `--token-file` (for example, to serve
 # read-only scoped tokens alongside the instance's own full-access token):
 # tokens_file = "~/Library/Application Support/WorkIQBridge/tokens.toml"
+
+[integrations.reach_config]
+# Full Amplifier Reach MCP (browser + desktop/native control + self-service link management).
+# mode = "auto" uses direct http://127.0.0.1:<port>/mcp when link_file points at a local
+# loopback Reach host, and automatically runs a local `amplifier-reach mcp --http` adapter
+# sidecar when link_file points at a remote/TLS Reach host.
+mode = "auto"   # "auto" | "direct" | "http-adapter"
+port = 7335     # local loopback port used only in http-adapter mode
+link_file = "~/Library/Application Support/Reach/assistant-browser-link.json"
+# reach_bin = ""  # Optional explicit amplifier-reach binary path for http-adapter mode
 
 [integrations.reach_browser_config]
 port = 7334
