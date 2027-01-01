@@ -1302,7 +1302,28 @@ else:
         self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
         self.assertIn("manual reconciliation required", record["pr_error"])
         self.assertEqual(json.loads((self.root / "gh_state.json").read_text()).get("closed_urls", []), [])
-        # 6. Changing remote HEAD (default branch) after PR create while refs/heads/main is intact does NOT close the valid PR.
+        # 6. Confirmed feature-branch advance post-create closes attributed PR even if base ref is simultaneously missing.
+        created_seen = False
+        def advance_branch_and_drop_base(argv, **kwargs):
+            nonlocal created_seen
+            res = real_run(argv, **kwargs)
+            if len(argv) >= 3 and argv[1:3] == ["pr", "create"]:
+                created_seen = True
+            elif created_seen and argv[0] == "git" and "ls-remote" in argv:
+                branch_ref = next(a for a in argv if a.startswith("refs/heads/worker/"))
+                return (0, f"{'f' * 40}\t{branch_ref}\n", "")
+            return res
+        self.queue({"title": "Confirmed head advance with missing base"})
+        self.behave(shell="echo adv > adv.txt && git add adv.txt && git commit -qm adv", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/952\n")
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=advance_branch_and_drop_base):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertEqual(
+            json.loads((self.root / "gh_state.json").read_text()).get("closed_urls", []),
+            ["https://github.com/example/project/pull/952"],
+        )
+        # 7. Changing remote HEAD (default branch) after PR create while refs/heads/main is intact does NOT close the valid PR.
         git(origin, "update-ref", "refs/heads/release-next", self.head)
         flipped_head = False
         def flip_default_head_after_create(argv, **kwargs):
@@ -1470,6 +1491,34 @@ else:
             worker._build_pr_metadata(cfg, {"id": "demo-1", "title": "bad\0title"}, "b", "main", "github.com/a/b", "u", "a" * 40, {}, "m")
         with self.assertRaisesRegex(WorkerError, "oversized reviewer"):
             worker._build_pr_metadata(cfg, {"id": "demo-1", "title": "ok"}, "b", "main", "github.com/a/b", "u", "a" * 40, {"approvals": ["x" * 201]}, "m")
+        # End-to-end integration: committed secret, private ref on public repo, and public repo named *-personal
+        # all block before git push / gh pr create, keep the local branch, and never leak secrets to feed or tracker.
+        origin = self.add_bare_origin()
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        secret_tok = "ghp_e2esecret1234567890abcdef"
+        for label, item, shell, slug, repo_ov, expected_err in (
+            ("committed secret", {"title": "Clean"}, f"echo '{secret_tok}' > sec.txt && git add sec.txt && git commit -qm s",
+             "github.com/example/project", {}, "secret material"),
+            ("private ref on public repo", {"title": "Sync acme/ops-personal"},
+             "echo ok > ok.txt && git add ok.txt && git commit -qm ok",
+             "github.com/example/public-repo", {}, "private (-personal)"),
+            ("public repo ending in -personal", {"title": "Sync acme/ops-personal"},
+             "echo ok > ok.txt && git add ok.txt && git commit -qm ok",
+             "github.com/example/ops-personal", {"isPrivate": False}, "private (-personal)"),
+        ):
+            with self.subTest(label):
+                self.queue(item)
+                self.behave(shell=shell, reply="Done.")
+                self.gh_state(repo_view=repo_ov)
+                with self.patch_origin_slug(origin, slug):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+                self.assertIn(expected_err, record["pr_error"])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+                self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+                self.assertTrue(git(self.repo, "rev-parse", "--verify", f"refs/heads/{record['branch']}"))
+        persisted = self.feed.read_text() + (self.root / "tracker.json").read_text()
+        self.assertNotIn(secret_tok, persisted)
         self.assert_clean()
 
     def test_auto_pr_remote_base_ancestry_and_branch_collisions(self) -> None:

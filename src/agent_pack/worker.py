@@ -1735,6 +1735,8 @@ def _verify_live_refs(
                     cur_base_sha = sha.strip()
                 elif ref == branch_ref:
                     cur_branch_sha = sha.strip()
+        if require_branch and cur_branch_sha and cur_branch_sha != head:
+            raise _ConfirmedMismatch("remote branch head moved away from the reviewed commit")
         if not cur_base_sha:
             raise WorkerError(f"remote base branch {base_branch} could not be resolved")
         if not _commit_exists(repo, cur_base_sha):
