@@ -1700,18 +1700,51 @@ def _verify_live_refs(
     custody: subprocess.Popen | None,
     *,
     require_branch: bool = True,
+    check_default_head: bool = True,
 ) -> None:
-    """Revalidate remote default branch, reviewed merge-base, and (optionally) feature branch SHA via Git."""
-    cur_base_branch, cur_base_sha, cur_branch_sha = _inspect_remote_refs(repo, push_url, branch, push_env, custody)
+    """Revalidate remote base merge-base and (optionally) feature branch SHA and default HEAD via Git."""
+    if check_default_head:
+        cur_base_branch, cur_base_sha, cur_branch_sha = _inspect_remote_refs(repo, push_url, branch, push_env, custody)
+        if cur_base_branch != base_branch:
+            raise _ConfirmedMismatch(
+                f"remote default branch changed from {base_branch} to {cur_base_branch}; refusing to publish unreviewed diff"
+            )
+    else:
+        base_ref, branch_ref = f"refs/heads/{base_branch}", f"refs/heads/{branch}"
+        argv = _git_prefix("-C", repo, "ls-remote", push_url, base_ref, branch_ref)
+        rc, stdout, stderr = _run_interruptible(
+            argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
+        )
+        if rc != 0:
+            raise WorkerError(f"git ls-remote failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+        cur_base_sha = cur_branch_sha = ""
+        for line in stdout.splitlines():
+            sha, _, ref = line.partition("\t")
+            if SHA_RE.fullmatch(sha.strip()):
+                if ref == base_ref:
+                    cur_base_sha = sha.strip()
+                elif ref == branch_ref:
+                    cur_branch_sha = sha.strip()
+        if not cur_base_sha:
+            raise WorkerError(f"remote base branch {base_branch} could not be resolved")
+        if not _commit_exists(repo, cur_base_sha):
+            fetch_argv = _git_prefix(
+                "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                push_url, base_ref,
+            )
+            rc, stdout, stderr = _run_interruptible(
+                fetch_argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git fetch",
+            )
+            if rc != 0 or not _commit_exists(repo, cur_base_sha):
+                raise WorkerError(f"remote base commit {cur_base_sha[:12]} is unavailable locally after fetch")
     if require_branch and cur_branch_sha != head:
         raise _ConfirmedMismatch("remote branch head moved away from the reviewed commit")
     if (
-        cur_base_branch != base_branch
-        or not _is_ancestor(repo, base, cur_base_sha)
+        not _is_ancestor(repo, base, cur_base_sha)
         or _git("-C", repo, "merge-base", "--all", head, cur_base_sha).splitlines() != [base]
     ):
         raise _ConfirmedMismatch(
-            f"PR merge-base with remote {cur_base_branch or base_branch} changed; refusing to publish unreviewed diff"
+            f"PR merge-base with remote {base_branch} changed; refusing to publish unreviewed diff"
         )
 
 
@@ -1745,43 +1778,53 @@ def _close_mismatched_pr(
     return f"failed to close mismatched PR {url} (exit {rc}): {redact((stderr or stdout).strip())[:200]}"
 
 
-def _verify_created_pr_or_close(
+def _confirmed_pr_mismatch(entry: dict, head: str, check_pr_refs) -> tuple[str, bool]:
+    """Return ``(mismatch_reason, indeterminate)`` for an attributed PR entry."""
+    head_oid = entry.get("headRefOid")
+    if not isinstance(head_oid, str) or not SHA_RE.fullmatch(head_oid):
+        return "PR metadata is missing a valid headRefOid", True
+    if head_oid != head:
+        return "PR headRefOid did not match reviewed commit", False
+    try:
+        check_pr_refs()
+    except _ConfirmedMismatch as exc:
+        return str(exc), False
+    except WorkerError as exc:
+        return str(exc), True
+    return "", False
+
+
+def _verify_pr_entry_or_close(
     cfg: WorkerConfig,
     repo: Path,
     gh_repo: str,
     raw_url: str,
+    entry: dict,
     branch: str,
     head: str,
     base_branch: str,
     attempt_marker: str,
     custody: subprocess.Popen | None,
-    check_live_refs,
+    check_pr_refs,
 ) -> str:
     req_norm = _normalize_pr_url(raw_url)
-    entry = _view_pr(cfg, repo, gh_repo, raw_url, custody)
     entry_url = entry.get("url") if isinstance(entry.get("url"), str) else ""
     if req_norm is None or _normalize_pr_url(entry_url) != req_norm:
         raise WorkerError(
             f"viewed PR URL disagreed with requested PR URL ({raw_url}); refusing to accept or close automatically"
         )
     attributed = _is_attributed_open_pr(entry, gh_repo, branch, base_branch, attempt_marker)
-    head_oid = entry.get("headRefOid")
     if attributed:
-        if not isinstance(head_oid, str) or not SHA_RE.fullmatch(head_oid):
-            raise WorkerError(f"PR metadata is missing a valid headRefOid ({attributed}; manual reconciliation required)")
-        mismatch_reason = "PR headRefOid did not match reviewed commit" if head_oid != head else ""
-        if not mismatch_reason:
-            try:
-                check_live_refs()
-            except _ConfirmedMismatch as exc:
-                mismatch_reason = str(exc)
-        if not mismatch_reason:
+        reason, indeterminate = _confirmed_pr_mismatch(entry, head, check_pr_refs)
+        if not reason:
             return attributed
+        if indeterminate:
+            raise WorkerError(f"{reason} ({attributed}; manual reconciliation required)")
         close_note = _close_mismatched_pr(cfg, repo, gh_repo, attributed, custody)
-        raise WorkerError(f"created PR failed head/base/repository verification: {mismatch_reason} ({close_note})")
+        raise WorkerError(f"created PR failed head/base/repository verification: {reason} ({close_note})")
     matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
     if matched:
-        check_live_refs()
+        check_pr_refs()
         return matched
     raise WorkerError(
         f"created PR failed head/base/repository verification (not closed: PR {raw_url} was not positively attributed)"
@@ -1798,11 +1841,12 @@ def _reconcile_ambiguous_create(
     attempt_marker: str,
     pre_existing_urls: set[str],
     custody: subprocess.Popen | None,
-    check_live_refs,
+    check_pr_refs,
     *,
+    expected_url: str | None = None,
     create_error: str | None = None,
 ) -> str:
-    """Single bounded lookup for a newly created attributed PR after an ambiguous ``gh pr create`` outcome."""
+    """Single bounded, non-recursive reconciliation for an ambiguous create or post-creation view failure."""
     _check_active(custody)
     try:
         entries = _list_open_prs(cfg, repo, gh_repo, branch, custody)
@@ -1810,13 +1854,34 @@ def _reconcile_ambiguous_create(
         prefix = f"{create_error}; " if create_error else ""
         raise WorkerError(f"{prefix}reconciliation failed ({exc}); manual reconciliation required") from exc
     attributed = [
-        url for entry in entries
-        if (url := _is_attributed_open_pr(entry, gh_repo, branch, base_branch, attempt_marker))
+        (url, entry) for entry in entries
+        if isinstance(entry, dict)
+        and (url := _is_attributed_open_pr(entry, gh_repo, branch, base_branch, attempt_marker))
         and url not in pre_existing_urls
     ]
     if len(attributed) == 1:
-        return _verify_created_pr_or_close(
-            cfg, repo, gh_repo, attributed[0], branch, head, base_branch, attempt_marker, custody, check_live_refs,
+        target_url, list_entry = attributed[0]
+        if expected_url is not None:
+            exp_norm = _normalize_pr_url(expected_url)
+            if exp_norm is None or _normalize_pr_url(target_url) != exp_norm:
+                raise WorkerError(
+                    f"reconciled PR URL ({target_url}) disagreed with requested PR URL ({expected_url}); "
+                    "refusing to accept or close automatically (manual reconciliation required)"
+                )
+        try:
+            view_entry = _view_pr(cfg, repo, gh_repo, target_url, custody)
+        except WorkerError as view_exc:
+            reason, indeterminate = _confirmed_pr_mismatch(list_entry, head, check_pr_refs)
+            if reason and not indeterminate:
+                close_note = _close_mismatched_pr(cfg, repo, gh_repo, target_url, custody)
+                raise WorkerError(
+                    f"created PR failed verification after persistent view failure ({view_exc}; {reason}; {close_note})"
+                ) from view_exc
+            raise WorkerError(
+                f"{view_exc} (could not verify state of created PR {target_url}; manual reconciliation required)"
+            ) from view_exc
+        return _verify_pr_entry_or_close(
+            cfg, repo, gh_repo, target_url, view_entry, branch, head, base_branch, attempt_marker, custody, check_pr_refs,
         )
     prefix = f"{create_error}; " if create_error else "gh pr create did not return a PR URL; "
     detail = "multiple attributed PRs found" if len(attributed) > 1 else "no attributed PR found"
@@ -1889,7 +1954,10 @@ def open_pull_request(
     )
 
     check_live_refs = lambda: _verify_live_refs(
-        repo, push_url, branch, base_branch, base, head, push_env, custody, require_branch=True,
+        repo, push_url, branch, base_branch, base, head, push_env, custody, require_branch=True, check_default_head=True,
+    )
+    check_pr_refs = lambda: _verify_live_refs(
+        repo, push_url, branch, base_branch, base, head, push_env, custody, require_branch=True, check_default_head=False,
     )
     # Revalidate live base merge-base and canonical identity/visibility immediately before push.
     _verify_live_refs(repo, push_url, branch, base_branch, base, head, push_env, custody, require_branch=False)
@@ -1928,7 +1996,7 @@ def open_pull_request(
         matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
         if not matched or _normalize_pr_url(matched) != _normalize_pr_url(existing):
             raise WorkerError("existing PR failed head/base/repository verification")
-        check_live_refs()
+        check_pr_refs()
         return matched
 
     argv = [
@@ -1946,22 +2014,29 @@ def open_pull_request(
     except WorkerError as exc:
         return _reconcile_ambiguous_create(
             cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
-            pre_existing_urls, custody, check_live_refs, create_error=str(exc),
+            pre_existing_urls, custody, check_pr_refs, create_error=str(exc),
         )
     if rc != 0:
         err = f"gh pr create failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}"
         return _reconcile_ambiguous_create(
             cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
-            pre_existing_urls, custody, check_live_refs, create_error=err,
+            pre_existing_urls, custody, check_pr_refs, create_error=err,
         )
     raw_url = _extract_pr_url(stdout)
     if not raw_url:
         return _reconcile_ambiguous_create(
             cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
-            pre_existing_urls, custody, check_live_refs,
+            pre_existing_urls, custody, check_pr_refs,
         )
-    return _verify_created_pr_or_close(
-        cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, attempt_marker, custody, check_live_refs,
+    try:
+        entry = _view_pr(cfg, route.repo_path, gh_repo, raw_url, custody)
+    except WorkerError as view_exc:
+        return _reconcile_ambiguous_create(
+            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
+            pre_existing_urls, custody, check_pr_refs, expected_url=raw_url, create_error=str(view_exc),
+        )
+    return _verify_pr_entry_or_close(
+        cfg, route.repo_path, gh_repo, raw_url, entry, branch, head, base_branch, attempt_marker, custody, check_pr_refs,
     )
 
 

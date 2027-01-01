@@ -253,7 +253,13 @@ if args[:2] == ["pr", "list"]:
     created = state.get("created")
     if isinstance(created, dict) and str(created.get("state") or "").upper() == "OPEN" and created.get("headRefName") == branch:
         if not any(e.get("url") == created.get("url") for e in entries):
-            entries.append(dict(created))
+            created_row = dict(created)
+            for k, v in (state.get("list_created_override") or {}).items():
+                if v == "$DELETE":
+                    created_row.pop(k, None)
+                else:
+                    created_row[k] = v
+            entries.append(created_row)
     print(json.dumps(entries))
     sys.exit(0)
 if args[:2] == ["pr", "create"]:
@@ -278,6 +284,13 @@ if args[:2] == ["pr", "create"]:
     sys.exit(0)
 if args[:2] == ["pr", "view"]:
     validate_json_fields(REAL_PR_FIELDS)
+    seq = state.get("fail_view_seq")
+    if isinstance(seq, list) and seq:
+        err = seq.pop(0)
+        state_path.write_text(json.dumps(state))
+        if err:
+            sys.stderr.write(err)
+            sys.exit(1)
     if state.get("fail_view"):
         sys.stderr.write(state["fail_view"])
         sys.exit(1)
@@ -1230,11 +1243,19 @@ else:
                 self.assertNotIn("pr_url", record)
                 gh_state = json.loads((self.root / "gh_state.json").read_text())
                 self.assertEqual(gh_state.get("closed_urls", []), expect_closed)
-        # 4. Ambiguous gh pr create (exits nonzero or omits URL after creating PR) reconciles via attempt marker.
-        for label, gh_kw in (
+        # 4. Ambiguous gh pr create & post-creation view failures reconcile boundedly (and only auto-close confirmed mismatches).
+        for label, gh_kw, expected_outcome, expected_closed in (
             ("create fails after persisting", {"fail_create": "timeout", "persist_on_fail_create": True,
-                                               "created_url": "https://github.com/example/project/pull/91"}),
-            ("create omits URL", {"create_output": "", "created_url": "https://github.com/example/project/pull/92"}),
+                                               "created_url": "https://github.com/example/project/pull/91"}, "resolved", []),
+            ("create omits URL", {"create_output": "", "created_url": "https://github.com/example/project/pull/92"}, "resolved", []),
+            ("transient view failure recovers", {"create_output": "https://github.com/example/project/pull/93\n",
+                                                 "fail_view_seq": ["HTTP 502", ""]}, "resolved", []),
+            ("persistent view failure + matching list preserves PR",
+             {"create_output": "https://github.com/example/project/pull/94\n", "fail_view": "HTTP 502"}, "pr_failed", []),
+            ("persistent view failure + confirmed head mismatch closes PR",
+             {"create_output": "https://github.com/example/project/pull/95\n", "fail_view": "HTTP 502",
+              "list_created_override": {"headRefOid": "0" * 40}},
+             "pr_failed", ["https://github.com/example/project/pull/95"]),
         ):
             with self.subTest(label):
                 self.queue({"title": f"Reconcile {label}"})
@@ -1242,7 +1263,31 @@ else:
                 self.gh_state(**gh_kw)
                 with self.patch_origin_slug(origin):
                     record = self.run_once(gh_bin=str(self.gh), route=route)
-                self.assertEqual((record["outcome"], record["pr_url"]), ("resolved", gh_kw["created_url"]))
+                self.assertEqual(record["outcome"], expected_outcome)
+                gh_state = json.loads((self.root / "gh_state.json").read_text())
+                self.assertEqual(gh_state.get("closed_urls", []), expected_closed)
+                if expected_outcome == "pr_failed" and not expected_closed:
+                    self.assertIn("manual reconciliation required", record["pr_error"])
+                    self.assertIn("pull/94", record["pr_error"])
+        # 5. Changing remote HEAD (default branch) after PR create while refs/heads/main is intact does NOT close the valid PR.
+        git(origin, "update-ref", "refs/heads/release-next", self.head)
+        real_run = worker._run_interruptible
+        flipped_head = False
+        def flip_default_head_after_create(argv, **kwargs):
+            nonlocal flipped_head
+            res = real_run(argv, **kwargs)
+            if not flipped_head and len(argv) >= 3 and argv[1:3] == ["pr", "create"]:
+                flipped_head = True
+                git(origin, "symbolic-ref", "HEAD", "refs/heads/release-next")
+            return res
+        self.queue({"title": "Default branch changes post-create"})
+        self.behave(shell="echo ok3 > ok3.txt && git add ok3.txt && git commit -qm ok3", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/96\n")
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=flip_default_head_after_create):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.assertEqual((record["outcome"], record["pr_url"]), ("resolved", "https://github.com/example/project/pull/96"))
+        self.assertEqual(json.loads((self.root / "gh_state.json").read_text()).get("closed_urls", []), [])
         self.assert_clean()
 
     def test_auto_pr_push_target_canonical_repo_and_visibility_guards(self) -> None:
