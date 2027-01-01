@@ -5,6 +5,7 @@ mission = "Relentlessly reduce complexity, code bloat, slow/redundant tests, sto
 routing_role = "coding"
 charter_contracts = [
   "minimalism-and-craft.v1.md",
+  "public-base-private-overlay.v1.md",
 ]
 checked_by = ["platform-parity", "user-sentinel"]
 powers = [

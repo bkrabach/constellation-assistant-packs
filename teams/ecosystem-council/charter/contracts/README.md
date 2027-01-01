@@ -11,3 +11,8 @@ routine engineering judgment open.
 | [Cross-Environment Parity](cross-environment-parity.v1.md) | `platform-parity` | Shared mental model with native OS idioms across macOS, Windows, Linux, Web, Headless, iOS and Android |
 | [Autonomous Delivery](autonomous-delivery.v1.md) | `release-conductor` | Three-channel promotion (`experimental` -> `preview` -> `recommended`), real composition graph, live verification |
 | [Empirical Evolution & Escalation](empirical-evolution-and-escalation.v1.md) | `evolution-lab`, `intent-steward` | Problems-to-Ideas Git corpus, shadow-bench proof before rollout, and narrow human-owner escalation rules |
+| [Public Base & Private Overlay](public-base-private-overlay.v1.md) | `intent-steward`, `user-sentinel`, `simplifier-craft` | Generic public pack foundations, composable local/private overlays, upstreaming reusable capabilities, public-safety boundaries |
+
+## Shared Engineering References
+
+- [System-Wide Performance Engineering Guidance](../references/performance-engineering.md) — First-principles invariants for `O(active)` scaling, zero-work idleness, event-loop protection, SQLite/WAL physics, fail-safe caching, live profiling, and mechanical test pinning.

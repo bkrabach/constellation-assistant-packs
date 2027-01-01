@@ -77,8 +77,12 @@ class EcosystemCouncilTeamPackTests(unittest.TestCase):
             "cross-environment-parity.v1.md",
             "autonomous-delivery.v1.md",
             "empirical-evolution-and-escalation.v1.md",
+            "public-base-private-overlay.v1.md",
         }
         self.assertEqual(set(team.charter.contracts.keys()), expected_contracts)
+        perf_ref = TEAM_DIR / "charter" / "references" / "performance-engineering.md"
+        self.assertTrue(perf_ref.is_file())
+        self.assertIn("Cost Must Scale With Active Work", perf_ref.read_text(encoding="utf-8"))
 
         # Every contract follows native amplifier-converge boundary form.
         for name, path in team.charter.contracts.items():

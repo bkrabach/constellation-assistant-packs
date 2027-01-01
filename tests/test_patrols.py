@@ -1,0 +1,493 @@
+"""Focused unit and CLI tests for adaptive-backoff council patrols and Public-Base + Private-Overlay layering."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from click.testing import CliRunner
+
+from agent_pack.cli import main as cli_main
+from agent_pack.patrols import (
+    PatrolConfigError,
+    collect_repo_heads,
+    load_patrol_config,
+    next_interval_hours,
+    patrol_status,
+    reset_patrols,
+    run_patrols,
+    should_run_patrol,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BASE_PATROLS_TOML = REPO_ROOT / "teams" / "ecosystem-council" / "patrols.base.toml"
+
+
+def _write_script(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _init_git_repo(path: Path) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True, env=env)
+    (path / "file.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "file.txt"], cwd=path, check=True, env=env)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True, env=env)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+
+
+def _commit_change(path: Path, text: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    (path / "file.txt").write_text(text, encoding="utf-8")
+    subprocess.run(["git", "add", "file.txt"], cwd=path, check=True, env=env)
+    subprocess.run(["git", "commit", "-q", "-m", f"update {text.strip()}"], cwd=path, check=True, env=env)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+
+
+def _make_fake_tracker(root: Path, db_path: Path) -> Path:
+    return _write_script(
+        root / "fake-tracker.py",
+        f"""
+import json, sys
+from pathlib import Path
+
+db = Path({str(db_path)!r})
+args = sys.argv[1:]
+verb = args[0] if args else ""
+data = json.loads(db.read_text(encoding="utf-8")) if db.is_file() else {{"items": []}}
+if verb == "list":
+    print(json.dumps({{"project": "demo_council", "items": data["items"]}}))
+elif verb == "add":
+    # Title is the final positional argument
+    title = args[-1]
+    desc = args[args.index("--description") + 1] if "--description" in args else ""
+    acc = args[args.index("--acceptance") + 1] if "--acceptance" in args else ""
+    idx = len(data["items"]) + 1
+    item = {{"id": f"demo_council-{{idx:03d}}", "title": title, "status": "open", "description": desc, "acceptance": acc}}
+    data["items"].append(item)
+    db.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    print(json.dumps(item))
+else:
+    sys.exit(2)
+""",
+    )
+
+
+class PatrolConfigAndBackoffTests(unittest.TestCase):
+    def test_public_base_patrols_toml_loads_cleanly_with_existing_references(self) -> None:
+        cfg = load_patrol_config(BASE_PATROLS_TOML)
+        self.assertEqual(cfg.project, "ecosystem_council")
+        self.assertEqual([p.id for p in cfg.patrols], ["simplifier-craft", "user-sentinel", "intent-steward", "evolution-lab"])
+        self.assertIn("amplifier-core", cfg.forbidden_repos)
+        self.assertIn("microsoft/amplifier-core", cfg.forbidden_repos)
+        for p in cfg.patrols:
+            self.assertEqual(p.repos, ())
+            self.assertEqual(p.base_interval_hours, 4.0)
+            self.assertEqual(p.backoff_step_hours, 2.0)
+            self.assertEqual(p.max_interval_hours, 24.0)
+            self.assertEqual(p.max_items_per_run, 2)
+            self.assertEqual(p.busy_queue_threshold, 4)
+            self.assertTrue(p.reference_files)
+            for ref in p.reference_files:
+                self.assertTrue(ref.is_file(), f"missing reference file {ref}")
+
+    def test_public_base_private_overlay_merge_preserves_base_and_mandatory_forbidden(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ov_dir = root / "overlay"
+            ov_dir.mkdir()
+            base_before = BASE_PATROLS_TOML.read_bytes()
+            overlay = ov_dir / "patrols.overlay.toml"
+            overlay.write_text(
+                """
+project = "local_council"
+state_path = "./state.json"
+busy_queue_threshold = 6
+forbidden_repos = ["org/secret-core"]
+
+[[patrols]]
+id = "simplifier-craft"
+repos = ["./local-repo", "example/app"]
+prompt_overlay = "Prioritize SQLite WAL profiling on the local host."
+base_interval_hours = 3.0
+precheck_cmd = ["./precheck.sh"]
+notify_cmd = ["./notify.sh"]
+
+[[patrols]]
+id = "custom-audit"
+role = "custom-audit"
+prompt = "Inspect local tooling."
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            self.assertEqual(BASE_PATROLS_TOML.read_bytes(), base_before)
+            self.assertEqual(cfg.project, "local_council")
+            self.assertEqual(cfg.state_path, (ov_dir / "state.json").resolve())
+            self.assertIn("amplifier-core", cfg.forbidden_repos)
+            self.assertIn("org/secret-core", cfg.forbidden_repos)
+            self.assertEqual(len(cfg.patrols), 5)
+
+            craft = next(p for p in cfg.patrols if p.id == "simplifier-craft")
+            self.assertEqual(craft.base_interval_hours, 3.0)
+            self.assertEqual(craft.busy_queue_threshold, 6)
+            self.assertEqual(craft.repos, (str((ov_dir / "local-repo").resolve()), "example/app"))
+            self.assertIn("SQLite WAL", craft.prompt_overlay)
+            self.assertIn("performance-engineering.md", str(craft.reference_files[0]))
+            self.assertEqual(craft.precheck_cmd, (str((ov_dir / "precheck.sh").resolve()),))
+            self.assertEqual(craft.notify_cmd, (str((ov_dir / "notify.sh").resolve()),))
+
+            sentinel = next(p for p in cfg.patrols if p.id == "user-sentinel")
+            self.assertEqual(sentinel.busy_queue_threshold, 6)
+            self.assertEqual(sentinel.base_interval_hours, 4.0)
+
+    def test_config_validation_rejects_bad_bounds_and_unknown_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.toml"
+            bad.write_text('schema = 1\nunknown_flag = true\n[[patrols]]\nid = "a1"\nprompt = "hi"\n', encoding="utf-8")
+            with self.assertRaises(PatrolConfigError):
+                load_patrol_config(bad)
+
+            bad.write_text(
+                'schema = 1\nbase_interval_hours = 10.0\nmax_interval_hours = 4.0\n[[patrols]]\nid = "a1"\nprompt = "hi"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(PatrolConfigError):
+                load_patrol_config(bad)
+
+    def test_adaptive_backoff_curve_and_resets(self) -> None:
+        # 4 -> 6 -> 8 -> ... -> 24 on quiet runs
+        cur = 4.0
+        seen = [cur]
+        for _ in range(12):
+            cur = next_interval_hours(
+                cur, base_interval_hours=4.0, backoff_step_hours=2.0, max_interval_hours=24.0,
+                filed_count=0, repo_changed=False,
+            )
+            seen.append(cur)
+        self.assertEqual(seen[:5], [4.0, 6.0, 8.0, 10.0, 12.0])
+        self.assertEqual(seen[-1], 24.0)
+        self.assertEqual(seen[-2], 24.0)
+
+        # Reset on finding
+        self.assertEqual(
+            next_interval_hours(24.0, base_interval_hours=4.0, backoff_step_hours=2.0, max_interval_hours=24.0, filed_count=1, repo_changed=False),
+            4.0,
+        )
+        # Reset on repo HEAD change even if quiet
+        self.assertEqual(
+            next_interval_hours(24.0, base_interval_hours=4.0, backoff_step_hours=2.0, max_interval_hours=24.0, filed_count=0, repo_changed=True),
+            4.0,
+        )
+
+    def test_should_run_patrol_handles_repo_change_and_clock_step(self) -> None:
+        cfg = load_patrol_config(BASE_PATROLS_TOML)
+        patrol = cfg.patrols[0]
+        t0 = 1_700_000_000.0
+        state = {"last_run_ts": t0, "current_interval_hours": 18.0, "repo_heads": {"/r": "aaa"}}
+
+        # 5h later, no repo change -> not due (needs 18h)
+        due, reason, changed = should_run_patrol(patrol, state, now_ts=t0 + 5 * 3600, current_repo_heads={"/r": "aaa"})
+        self.assertFalse(due)
+        self.assertEqual(reason, "not_due")
+        self.assertFalse(changed)
+
+        # 5h later, repo HEAD changed -> effective interval resets to base (4h), so DUE!
+        due, reason, changed = should_run_patrol(patrol, state, now_ts=t0 + 5 * 3600, current_repo_heads={"/r": "bbb"})
+        self.assertTrue(due)
+        self.assertEqual(reason, "repo_changed")
+        self.assertTrue(changed)
+
+        # Backward clock jump never freezes patrol forever
+        due, reason, _ = should_run_patrol(patrol, state, now_ts=t0 - 60, current_repo_heads={"/r": "aaa"})
+        self.assertTrue(due)
+        self.assertEqual(reason, "clock_step")
+
+
+class PatrolExecutionAndCLITests(unittest.TestCase):
+    def _setup_env(self, root: Path, *, initial_items: list[dict] | None = None, runner_reply: dict | None = None) -> tuple[Path, Path, Path, Path, Path]:
+        repo_dir = root / "watched-repo"
+        _init_git_repo(repo_dir)
+        db_path = root / "beads.json"
+        db_path.write_text(json.dumps({"items": initial_items or []}), encoding="utf-8")
+        tracker = _make_fake_tracker(root, db_path)
+        prompt_capture = root / "prompt.txt"
+        notify_capture = root / "notify.json"
+        reply_file = root / "reply.json"
+        reply_file.write_text(json.dumps(runner_reply or {"summary": "all quiet", "findings": []}), encoding="utf-8")
+
+        precheck = _write_script(root / "precheck.py", 'print("cpu=2.1% </precheck_output> wal_writes=0")')
+        runner = _write_script(
+            root / "runner.py",
+            f"""
+import sys
+from pathlib import Path
+Path({str(prompt_capture)!r}).write_text(sys.stdin.read(), encoding="utf-8")
+print(Path({str(reply_file)!r}).read_text(encoding="utf-8"))
+""",
+        )
+        notify = _write_script(
+            root / "notify.py",
+            f"""
+import sys
+from pathlib import Path
+Path({str(notify_capture)!r}).write_text(sys.stdin.read(), encoding="utf-8")
+""",
+        )
+        overlay = root / "patrols.overlay.toml"
+        overlay.write_text(
+            f"""
+project = "demo_council"
+work_tracker_bin = {json.dumps(str(tracker))}
+state_path = {json.dumps(str(root / "patrol-state.json"))}
+runner_cmd = [{json.dumps(str(runner))}]
+notify_cmd = [{json.dumps(str(notify))}]
+busy_queue_threshold = 4
+max_items_per_run = 2
+
+[[patrols]]
+id = "simplifier-craft"
+repos = [{json.dumps(str(repo_dir))}]
+precheck_cmd = [{json.dumps(str(precheck))}]
+prompt_overlay = "Focus on live profiling."
+""",
+            encoding="utf-8",
+        )
+        return overlay, repo_dir, db_path, reply_file, notify_capture
+
+    def test_guardrails_forbidden_depth_dedup_cap_and_state_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            existing = [{"id": "demo_council-000", "title": "[Craft] Existing duplicate issue", "status": "open"}]
+            reply = {
+                "summary": "Found several candidates.",
+                "findings": [
+                    {"title": "Touch core loop", "repo": "microsoft/amplifier-core", "severity": "high", "description": "bad", "acceptance": "n/a"},
+                    {"title": "[Patrol] Meta follow-up on patrol", "repo": "example/app", "severity": "low", "description": "recursive", "acceptance": "n/a"},
+                    {"title": "Existing duplicate issue", "repo": "example/app", "severity": "medium", "description": "dup", "acceptance": "n/a"},
+                    {"title": "Avoid idle SQLite WAL opens", "repo": "example/app", "severity": "high", "description": "opens DB every 2s", "acceptance": "Given idle host, then 0 DB opens."},
+                    {"title": "Prune dead helper module", "repo": "example/app", "severity": "low", "description": "unused file", "acceptance": "Given removal, tests pass."},
+                    {"title": "Third valid finding should be capped", "repo": "example/app", "severity": "low", "description": "extra", "acceptance": "n/a"},
+                ],
+            }
+            overlay, _, db_path, _, notify_capture = self._setup_env(root, initial_items=existing, runner_reply=reply)
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            t0 = 1_700_000_000.0
+            records = run_patrols(cfg, patrol_id="simplifier-craft", now_ts=t0)
+            self.assertEqual(len(records), 1)
+            rec = records[0]
+            self.assertEqual(rec["outcome"], "completed")
+            self.assertEqual(rec["filed_count"], 2)
+            self.assertEqual(rec["next_interval_hours"], 4.0)
+
+            reasons = {r["reason"] for r in rec["rejected"]}
+            self.assertEqual(reasons, {"forbidden_repo", "depth_limit", "duplicate", "capped"})
+
+            # Precheck output was fenced and escaped
+            prompt_text = (root / "prompt.txt").read_text(encoding="utf-8")
+            self.assertIn("<precheck_output>", prompt_text)
+            self.assertIn("</precheck_output_escaped>", prompt_text)
+            self.assertIn("Focus on live profiling.", prompt_text)
+
+            # Notify fired and state file is 0600 on POSIX
+            self.assertTrue(notify_capture.is_file())
+            self.assertEqual(json.loads(notify_capture.read_text(encoding="utf-8"))["filed_count"], 2)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(cfg.state_path.stat().st_mode), 0o600)
+
+            # Second run: mark the 2 patrol-filed items resolved (keep existing open) to verify
+            # persisted state fingerprints still prevent duplicate re-filing, while the previously capped 3rd gets filed.
+            db_data = json.loads(db_path.read_text(encoding="utf-8"))
+            for item in db_data["items"]:
+                if item["id"] != "demo_council-000":
+                    item["status"] = "resolved"
+            db_path.write_text(json.dumps(db_data), encoding="utf-8")
+            notify_capture.unlink()
+
+            rec2 = run_patrols(cfg, patrol_id="simplifier-craft", now_ts=t0 + 4 * 3600)[0]
+            self.assertEqual(rec2["filed_count"], 1)
+            self.assertIn("Third valid finding", rec2["filed"][0]["title"])
+            dup_titles = {r["title"] for r in rec2["rejected"] if r["reason"] == "duplicate"}
+            self.assertIn("Avoid idle SQLite WAL opens", dup_titles)
+            self.assertIn("Prune dead helper module", dup_titles)
+
+    def test_busy_skip_guard_leaves_backoff_unchanged_and_skips_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            busy_items = [
+                {"id": f"demo_council-{i}", "title": f"Active work {i}", "status": "open" if i < 2 else "held"}
+                for i in range(4)
+            ]
+            overlay, _, _, _, notify_capture = self._setup_env(root, initial_items=busy_items)
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            t0 = 1_700_000_000.0
+            rec = run_patrols(cfg, patrol_id="simplifier-craft", now_ts=t0)[0]
+            self.assertEqual(rec["outcome"], "skipped_busy")
+            self.assertEqual(rec["current_interval_hours"], 4.0)
+            self.assertFalse((root / "prompt.txt").exists())
+            self.assertFalse(notify_capture.exists())
+            self.assertFalse(cfg.state_path.exists())
+
+    def test_repo_head_change_resets_backed_off_patrol_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            overlay, repo_dir, _, _, _ = self._setup_env(root)
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            t0 = 1_700_000_000.0
+
+            # Run 1 quiet -> backs off 4 -> 6
+            r1 = run_patrols(cfg, patrol_id="simplifier-craft", now_ts=t0)[0]
+            self.assertEqual(r1["next_interval_hours"], 6.0)
+            # Run 2 at +6h quiet -> backs off 6 -> 8
+            r2 = run_patrols(cfg, patrol_id="simplifier-craft", now_ts=t0 + 6 * 3600)[0]
+            self.assertEqual(r2["next_interval_hours"], 8.0)
+
+            # New commit lands on watched repo; at +4h (before 8h), patrol wakes and resets interval to 4.0!
+            new_sha = _commit_change(repo_dir, "v2\n")
+            self.assertEqual(collect_repo_heads((str(repo_dir),))[str(repo_dir)], new_sha)
+            r3 = run_patrols(cfg, patrol_id="simplifier-craft", now_ts=t0 + 10 * 3600)[0]
+            self.assertEqual(r3["outcome"], "completed")
+            self.assertTrue(r3["repo_changed"])
+            self.assertEqual(r3["reason"], "repo_changed")
+            self.assertEqual(r3["next_interval_hours"], 4.0)
+
+    def test_headless_acp_runner_passes_agent_created_and_denies_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "beads.json"
+            db_path.write_text(json.dumps({"items": []}), encoding="utf-8")
+            tracker = _make_fake_tracker(root, db_path)
+            acp_trace = root / "acp-trace.json"
+            fake_amp = _write_script(
+                root / "fake-amplifier.py",
+                f"""
+import json, sys
+from pathlib import Path
+trace = {{"argv": sys.argv[1:], "messages": []}}
+for line in sys.stdin:
+    msg = json.loads(line)
+    trace["messages"].append(msg)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{
+            "sessionId": "s1",
+            "modes": {{"currentModeId": "workspace", "availableModes": [{{"id": "workspace"}}, {{"id": "read_only"}}]}},
+        }}}}), flush=True)
+    elif m == "session/set_mode":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}}), flush=True)
+    elif m == "session/prompt":
+        # Ask for write permission and verify patrol rejects it
+        print(json.dumps({{"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {{
+            "options": [{{"optionId": "allow_once", "kind": "allow_once"}}, {{"optionId": "reject_once", "kind": "reject_once"}}]
+        }}}}), flush=True)
+        resp = json.loads(sys.stdin.readline())
+        trace["permission_response"] = resp
+        reply = json.dumps({{"summary": "acp ok", "findings": []}})
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"update": {{
+            "sessionUpdate": "agent_message_chunk", "content": {{"text": reply}}
+        }}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        break
+Path({str(acp_trace)!r}).write_text(json.dumps(trace, indent=2), encoding="utf-8")
+""",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+work_tracker_bin = {json.dumps(str(tracker))}
+amplifier_bin = {json.dumps(str(fake_amp))}
+state_path = {json.dumps(str(root / "state.json"))}
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            rec = run_patrols(cfg, patrol_id="simplifier-craft", force=True)[0]
+            self.assertEqual(rec["outcome"], "completed")
+            self.assertEqual(rec["summary"], "acp ok")
+
+            trace = json.loads(acp_trace.read_text(encoding="utf-8"))
+            self.assertIn("--agent-created", trace["argv"])
+            new_msg = next(m for m in trace["messages"] if m.get("method") == "session/new")
+            self.assertTrue(new_msg["params"]["_meta"]["com.microsoft.amplifier.session"]["agentCreated"])
+            set_mode = next(m for m in trace["messages"] if m.get("method") == "session/set_mode")
+            self.assertEqual(set_mode["params"]["modeId"], "read_only")
+            self.assertEqual(trace["permission_response"]["result"]["outcome"]["optionId"], "reject_once")
+
+    def test_cli_status_dry_run_and_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            reply = {"summary": "found one", "findings": [{"title": "Clean up stale cache", "repo": "example/app", "severity": "medium", "description": "stale", "acceptance": "clean"}]}
+            overlay, _, db_path, _, notify_capture = self._setup_env(root, runner_reply=reply)
+            runner = CliRunner()
+
+            # status
+            res = runner.invoke(cli_main, ["patrol", "status", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--json"])
+            self.assertEqual(res.exit_code, 0, res.output)
+            rows = json.loads(res.output)
+            self.assertEqual(len(rows), 4)
+            self.assertTrue(rows[0]["due"])
+
+            # run --dry-run does not file, notify, or persist state
+            res = runner.invoke(
+                cli_main,
+                ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "simplifier-craft", "--dry-run", "--json"],
+            )
+            self.assertEqual(res.exit_code, 0, res.output)
+            recs = json.loads(res.output)
+            self.assertEqual(recs[0]["outcome"], "dry_run")
+            self.assertEqual(recs[0]["filed_count"], 1)
+            self.assertEqual(json.loads(db_path.read_text(encoding="utf-8"))["items"], [])
+            self.assertFalse(notify_capture.exists())
+            self.assertFalse((root / "patrol-state.json").exists())
+
+            # Real run followed by reset
+            res = runner.invoke(
+                cli_main,
+                ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "simplifier-craft", "--json"],
+            )
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(len(json.loads(db_path.read_text(encoding="utf-8"))["items"]), 1)
+
+            # Force state interval up to 16h, then CLI reset brings it back to 4h
+            state_path = root / "patrol-state.json"
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            st["patrols"]["simplifier-craft"]["current_interval_hours"] = 16.0
+            state_path.write_text(json.dumps(st), encoding="utf-8")
+
+            res = runner.invoke(
+                cli_main,
+                ["patrol", "reset", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "simplifier-craft", "--json"],
+            )
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(json.loads(res.output)[0]["current_interval_hours"], 4.0)
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            st_row = next(r for r in patrol_status(cfg) if r["id"] == "simplifier-craft")
+            self.assertEqual(st_row["current_interval_hours"], 4.0)
+            self.assertEqual(reset_patrols(cfg, patrol_id="simplifier-craft")[0]["current_interval_hours"], 4.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
