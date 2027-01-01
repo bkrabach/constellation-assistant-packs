@@ -464,7 +464,16 @@ def should_run_patrol(
 def _file_lock(lock_path: Path, *, nonblocking: bool):
     """Acquire a cross-process file lock (POSIX flock or Windows msvcrt), yielding True if acquired."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(lock_path, "a+b")
+    open_flags = os.O_CREAT | os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, open_flags, 0o600)
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "a+b")
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
     locked = False
     try:
         if fcntl is not None:
