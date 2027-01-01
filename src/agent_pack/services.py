@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -332,27 +333,52 @@ def _reconcile_windows(
             if not has_schtasks:
                 failed_removals.add(sid)
                 continue
-            subprocess.run(["schtasks", "/End", "/TN", tname], check=False, capture_output=True, text=True)
-            deleted = subprocess.run(
-                ["schtasks", "/Delete", "/TN", tname, "/F"],
+            end = subprocess.run(
+                ["schtasks", "/End", "/TN", tname],
                 check=False,
                 capture_output=True,
                 text=True,
             )
-            if deleted.returncode != 0:
+            task_absent = False
+            if end.returncode != 0:
                 query = subprocess.run(
-                    ["schtasks", "/Query", "/TN", tname],
+                    ["schtasks", "/Query", "/TN", tname, "/FO", "LIST"],
                     check=False,
                     capture_output=True,
                     text=True,
                 )
                 qmsg = f"{query.stdout}\n{query.stderr}".lower()
-                confirmed_absent = query.returncode != 0 and (
+                task_absent = query.returncode != 0 and (
                     "cannot find" in qmsg or "does not exist" in qmsg
                 )
-                if not confirmed_absent:
+                confirmed_stopped = query.returncode == 0 and any(
+                    re.search(r"^\s*status:\s*(ready|disabled)\s*$", ln)
+                    for ln in qmsg.splitlines()
+                )
+                if not (task_absent or confirmed_stopped):
                     failed_removals.add(sid)
                     continue
+            if not task_absent:
+                deleted = subprocess.run(
+                    ["schtasks", "/Delete", "/TN", tname, "/F"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if deleted.returncode != 0:
+                    query = subprocess.run(
+                        ["schtasks", "/Query", "/TN", tname],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    qmsg = f"{query.stdout}\n{query.stderr}".lower()
+                    confirmed_absent = query.returncode != 0 and (
+                        "cannot find" in qmsg or "does not exist" in qmsg
+                    )
+                    if not confirmed_absent:
+                        failed_removals.add(sid)
+                        continue
         if cpath.is_file():
             cpath.unlink(missing_ok=True)
             changed_files.append(str(cpath))

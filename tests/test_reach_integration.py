@@ -641,17 +641,24 @@ class ReachIntegrationTests(unittest.TestCase):
             self.assertIn("reach", failed)
             self.assertTrue(unit.is_file())
 
-            # 3. Windows: schtasks /Delete fails + /Query returns access denied -> retain ownership
+            # 3. Windows: schtasks /End fails while task is still Running -> do NOT /Delete and retain ownership
             win_dir = tmp / "win"
             win_dir.mkdir()
             cmd = win_dir / "agent-pack-clu-reach-mcp.cmd"
             cmd.write_text("@echo off\n", encoding="utf-8")
+            win_calls: list[list[str]] = []
+
+            def fake_win_run(argv, **_kwargs):
+                win_calls.append(list(argv))
+                if "/End" in argv:
+                    return CompletedProcess(args=argv, returncode=1, stdout="", stderr="ERROR: Access is denied.")
+                if "/Query" in argv:
+                    return CompletedProcess(args=argv, returncode=0, stdout="TaskName: Constellation-agent-pack-clu-reach-mcp\nStatus: Running\n", stderr="")
+                return CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+
             with (
                 patch("agent_pack.services.shutil.which", return_value="schtasks"),
-                patch(
-                    "agent_pack.services.subprocess.run",
-                    return_value=CompletedProcess(args=[], returncode=1, stdout="", stderr="ERROR: Access is denied."),
-                ),
+                patch("agent_pack.services.subprocess.run", side_effect=fake_win_run),
             ):
                 failed = reconcile_services(
                     "windows", {}, sync_def, set(), win_dir, True,
@@ -659,6 +666,7 @@ class ReachIntegrationTests(unittest.TestCase):
                 )
             self.assertIn("reach", failed)
             self.assertTrue(cmd.is_file())
+            self.assertFalse(any("/Delete" in c for c in win_calls))
 
 
 if __name__ == "__main__":
