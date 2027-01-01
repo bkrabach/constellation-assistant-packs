@@ -2256,6 +2256,7 @@ def apply_instance(
 
     effective_manage = manage_launchd if manage_services is None else manage_services
     all_conn_names = {str(spec["connection_name"]) for spec in pack.sidecars.values()}
+    desired_conn_names = {str(spec["connection_name"]) for spec in rendered.sidecars.values()}
     _reconcile_instance_config(
         local,
         rendered,
@@ -2264,6 +2265,16 @@ def apply_instance(
         use_live_cli=use_live_cli,
         previously_managed_connections=previously_managed_connections,
     )
+    # Persist tool-connection ownership immediately after config reconciliation so a later
+    # exception (e.g. during service reload) cannot orphan an enabled connection.
+    next_managed_connections = (
+        sorted((previously_managed_connections or set()) | desired_conn_names)
+        if result.incomplete
+        else sorted(desired_conn_names)
+    )
+    state["managed_tool_connections"] = next_managed_connections
+    _private_write_bytes(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"), 0o600)
+
     _ensure_acp_token(local, rendered, result, use_live_cli=use_live_cli)
     _reconcile_slack_context(local, result, rendered=rendered, use_live_cli=use_live_cli)
     _reconcile_approval_policy_delegation(local, result, use_live_cli=use_live_cli)
@@ -2296,6 +2307,18 @@ def apply_instance(
         if sid not in sidecar_defs and isinstance(meta, dict)
     }
 
+    # Record union of previous + desired managed services BEFORE reconciling so an exception
+    # mid-reconcile (e.g. launchctl/systemctl failure) cannot orphan a newly written unit.
+    pre_reconcile_services = {
+        **{sid: meta for sid, meta in previously_managed_services.items() if isinstance(meta, dict)},
+        **{
+            sid: {"name": svc.name, "macos_label": svc.macos_label}
+            for sid, svc in sidecar_defs.items()
+        },
+    }
+    state["managed_services"] = pre_reconcile_services
+    _private_write_bytes(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"), 0o600)
+
     failed_service_removals = reconcile_services(
         plat,
         sidecar_defs,
@@ -2310,12 +2333,6 @@ def apply_instance(
         removed_services=removed_services,
     )
 
-    desired_conn_names = {str(spec["connection_name"]) for spec in rendered.sidecars.values()}
-    next_managed_connections = (
-        sorted((previously_managed_connections or set()) | desired_conn_names)
-        if result.incomplete
-        else sorted(desired_conn_names)
-    )
     next_managed_services = {
         sid: {"name": svc.name, "macos_label": svc.macos_label}
         for sid, svc in sidecar_defs.items()

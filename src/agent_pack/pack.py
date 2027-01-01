@@ -377,8 +377,14 @@ VALID_APPROVAL_POLICIES = ("auto", "ask")
 VALID_REACH_MODES = ("auto", "direct", "http-adapter")
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def _is_loopback_http_url(raw_url: str) -> bool:
     """Return True iff raw_url is a clean literal loopback HTTP URL accepted by AgentInstance."""
+    if _has_control_chars(raw_url) or any(ch.isspace() for ch in raw_url.strip()):
+        return False
     parsed = urlparse(raw_url.strip())
     if parsed.scheme != "http":
         return False
@@ -391,7 +397,11 @@ def _is_loopback_http_url(raw_url: str) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    if not ip.is_loopback:
+    # Match Rust IpAddr::is_loopback(): IPv4 127.0.0.0/8 or IPv6 ::1 (reject IPv4-mapped ::ffff:127.0.0.1).
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip != ipaddress.IPv6Address("::1"):
+            return False
+    elif not ip.is_loopback:
         return False
     try:
         port = parsed.port
@@ -434,7 +444,9 @@ def read_reach_link_file(link_path: Path) -> tuple[str, str]:
         raise ValueError(f"[integrations.reach_config] link_file {link_path} is missing a non-empty string 'token'.")
     url = raw_url.strip()
     token = raw_token.strip()
-    if any(ch in token for ch in ("\r", "\n", "\0")):
+    if _has_control_chars(url):
+        raise ValueError(f"[integrations.reach_config] link_file {link_path} contains control characters in 'url'.")
+    if _has_control_chars(token):
         raise ValueError(f"[integrations.reach_config] link_file {link_path} contains control characters in 'token'.")
     if len(f"Bearer {token}".encode("utf-8")) > 8192:
         raise ValueError(f"[integrations.reach_config] token in {link_path} exceeds the 8 KiB header limit.")
@@ -442,11 +454,14 @@ def read_reach_link_file(link_path: Path) -> tuple[str, str]:
 
 
 def _reach_direct_mcp_url(base_url: str) -> str:
-    trimmed = base_url.strip().rstrip("/")
-    parsed = urlparse(trimmed)
-    if parsed.path.rstrip("/").endswith("/mcp"):
-        return trimmed
-    return f"{trimmed}/mcp"
+    parsed = urlparse(base_url.strip())
+    host = parsed.hostname or ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    port_fmt = f":{parsed.port}" if parsed.port is not None else ""
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/mcp"):
+        path = f"{path}/mcp"
+    return f"{parsed.scheme}://{host_fmt}{port_fmt}{path}"
 
 
 def resolve_reach_spec(spec: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
@@ -478,7 +493,7 @@ def resolve_reach_spec(spec: dict[str, Any], cfg: dict[str, Any]) -> dict[str, A
     raw_link = (raw_link_val or "").strip()
     if not raw_link:
         raise ValueError("[integrations.reach_config] link_file is required when reach = true.")
-    if any(ch in raw_link for ch in ("\r", "\n", "\0")):
+    if _has_control_chars(raw_link):
         raise ValueError("[integrations.reach_config] link_file must not contain control characters.")
     if not _is_absolute_link_path(raw_link):
         raise ValueError(
