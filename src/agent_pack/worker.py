@@ -486,17 +486,44 @@ def _norm_repo(value: str) -> str:
 
 
 def _description_repos(item: dict) -> list[str]:
-    """Extract explicit structured `Repo: <slug>` metadata from the top header lines of description."""
+    """Extract structured `Repo: <slug>` metadata from the leading header block (before the first blank line)."""
     desc = str(item.get("description") or "")
     if not desc:
         return []
     found: list[str] = []
-    for line in desc.splitlines()[:10]:
+    for line in desc.splitlines()[:6]:
+        if not line.strip():
+            break
         if m := _DESC_REPO_RE.search(line):
             val = m.group(1).strip()
             if val and val.lower() not in {"unspecified", "none", "n/a", "unknown"}:
                 found.append(val)
     return found
+
+
+def _match_routes_by_repos(cfg: WorkerConfig, raw_repos: list[str]) -> tuple[bool, Route | None]:
+    """Match routes against explicit normalized repo slugs. Returns (decided, route)."""
+    normed = [r for r in (_norm_repo(repo) for repo in raw_repos if str(repo).strip()) if r]
+    if not normed:
+        return False, None
+    repo_set = set(normed)
+    bare_items = {repo for repo in normed if "/" not in repo}
+    item_basenames = {repo.rsplit("/", 1)[-1] for repo in normed}
+    for route in cfg.routes:
+        if route.match_repo and _norm_repo(route.match_repo) in repo_set:
+            return True, route
+    basename_matches = [
+        route for route in cfg.routes
+        if route.match_repo and (
+            ("/" not in (target := _norm_repo(route.match_repo)) and target in item_basenames)
+            or ("/" in target and target.rsplit("/", 1)[-1] in bare_items)
+        )
+    ]
+    if len(basename_matches) == 1:
+        return True, basename_matches[0]
+    if len(basename_matches) > 1:
+        return True, None
+    return False, None
 
 
 def _bound(value: object, limit: int = 1000) -> str:
@@ -505,36 +532,26 @@ def _bound(value: object, limit: int = 1000) -> str:
 
 def select_route(cfg: WorkerConfig, item: dict) -> Route | None:
     title = item["title"].strip().lower()
-    raw_repos = [
-        _norm_repo(repo)
-        for repo in [*(item.get("repos") or []), *_description_repos(item)]
-        if str(repo).strip()
-    ]
-    raw_repos = [repo for repo in raw_repos if repo]
-    raw_repo_set = set(raw_repos)
-    bare_items = {repo for repo in raw_repos if "/" not in repo}
-    item_basenames = {repo.rsplit("/", 1)[-1] for repo in raw_repos}
     # 1. Explicit title prefix match across all routes.
     for route in cfg.routes:
         if any(title.startswith(prefix.lower()) for prefix in route.match_prefixes):
             return route
-    # 2a. Exact normalized item["repos"] or structured description `Repo:` match across all routes.
-    for route in cfg.routes:
-        if route.match_repo and _norm_repo(route.match_repo) in raw_repo_set:
-            return route
-    # 2b. Unique basename fallback when either the item repo or route match_repo is bare (never across mismatched owners).
-    if raw_repos:
-        basename_matches = [
-            route for route in cfg.routes
-            if route.match_repo and (
-                ("/" not in (target := _norm_repo(route.match_repo)) and target in item_basenames)
-                or ("/" in target and target.rsplit("/", 1)[-1] in bare_items)
-            )
-        ]
-        if len(basename_matches) == 1:
-            return basename_matches[0]
-        if len(basename_matches) > 1:
-            return None
+    # 2. Authoritative tracker item["repos"] match (exact, then unique basename; fails closed on ambiguity).
+    tracker_repos = [r for r in (item.get("repos") or []) if str(r).strip()]
+    if tracker_repos:
+        decided, matched = _match_routes_by_repos(cfg, tracker_repos)
+        if decided:
+            return matched
+    else:
+        # 2b. Structured leading `Repo:` header fallback ONLY when tracker item["repos"] is absent.
+        desc_repos = [_norm_repo(r) for r in _description_repos(item)]
+        unique_desc = list(dict.fromkeys(r for r in desc_repos if r))
+        if len(unique_desc) > 1:
+            return None  # Fail closed on conflicting Repo: headers.
+        if unique_desc:
+            decided, matched = _match_routes_by_repos(cfg, unique_desc)
+            if decided:
+                return matched
     # 3. Loose title repo-mention fallback across all routes.
     for route in cfg.routes:
         if route.match_repo and mentioned_repo(title, (route.match_repo,)):

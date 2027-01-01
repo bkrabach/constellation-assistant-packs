@@ -1001,17 +1001,16 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Unknown JSON field", bad.stderr)
         # When the real gh binary is installed, validate every requested field directly against it (no network).
         gh_bin = shutil.which("gh")
-        if not gh_bin:
-            self.skipTest("gh CLI not installed on PATH")
-        for subcmd, requested in (
-            (["pr", "list", "--json"], worker.PR_JSON_FIELDS),
-            (["pr", "view", "--json"], worker.PR_JSON_FIELDS),
-            (["repo", "view", "--json"], worker.REPO_JSON_FIELDS),
-        ):
-            proc = subprocess.run([gh_bin, *subcmd], capture_output=True, text=True, timeout=15)
-            supported = {line.strip() for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip().isidentifier()}
-            self.assertTrue(supported, f"real gh {' '.join(subcmd)} reported no fields")
-            self.assertEqual(set(requested) - supported, set(), f"unsupported fields for gh {' '.join(subcmd)}")
+        if gh_bin:
+            for subcmd, requested in (
+                (["pr", "list", "--json"], worker.PR_JSON_FIELDS),
+                (["pr", "view", "--json"], worker.PR_JSON_FIELDS),
+                (["repo", "view", "--json"], worker.REPO_JSON_FIELDS),
+            ):
+                proc = subprocess.run([gh_bin, *subcmd], capture_output=True, text=True, timeout=15)
+                supported = {line.strip() for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip().isidentifier()}
+                self.assertTrue(supported, f"real gh {' '.join(subcmd)} reported no fields")
+                self.assertEqual(set(requested) - supported, set(), f"unsupported fields for gh {' '.join(subcmd)}")
 
     def test_select_route_precedence(self) -> None:
         cfg = worker.WorkerConfig(
@@ -1109,9 +1108,22 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(picked_url.name if picked_url else None, "web")
         picked_late = worker.select_route(
             patrol_cfg,
-            {"title": "General unified issue", "repos": [], "description": "\n".join(f"line {i}" for i in range(12)) + "\nRepo: org/assistant-packs"},
+            {"title": "General unified issue", "repos": [], "description": "Summary line\n\nRepo: org/assistant-packs"},
         )
         self.assertEqual(picked_late.name if picked_late else None, "unified")
+        # Authoritative item["repos"] beats conflicting description Repo: header regardless of route order.
+        picked_auth = worker.select_route(
+            patrol_cfg,
+            {"title": "[Patrol][Security] Check", "repos": ["org/assistant-packs"], "description": "Repo: microsoft/amplifier-unified\nSeverity: high"},
+        )
+        self.assertEqual(picked_auth.name if picked_auth else None, "packs")
+        # Conflicting Repo: lines in the leading header fail closed instead of guessing by route order.
+        self.assertIsNone(
+            worker.select_route(
+                patrol_cfg,
+                {"title": "[Patrol][Security] Conflicting", "repos": [], "description": "Repo: org/assistant-packs\nRepo: microsoft/amplifier-unified"},
+            )
+        )
 
     def test_review_retry_and_auto_pr_config_validation(self) -> None:
         cfg = load_worker_config(self.config(
