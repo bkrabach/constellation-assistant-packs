@@ -462,7 +462,21 @@ symbol_checks = [
                         ],
                         "ts": "t2",
                     }),
-                    json.dumps({"item_id": "c-3", "route": "r2", "outcome": "completed", "elapsed_s": 31, "review_retries": 0, "pr_url": "https://example/pr/3", "ts": "t3"}),
+                    json.dumps({
+                        "item_id": "c-3",
+                        "route": "r2",
+                        "outcome": "pr_failed",
+                        "elapsed_s": 3.1,
+                        "review_retries": 0,
+                        "pr_url": None,
+                        "failure_stage": "pr_create",
+                        "exit_code": 1,
+                        "error_class": "permission_denied",
+                        "branch": "worker/c-3-deadbeef",
+                        "branch_ref": "refs/heads/worker/c-3-deadbeef",
+                        "branch_pushed": True,
+                        "ts": "t3",
+                    }),
                 ]) + "\n",
                 encoding="utf-8",
             )
@@ -498,7 +512,7 @@ activity_sample = 2
             res = run_trace_precheck(cfg, patrol)
 
             self.assertEqual(res["precheck"], "trace")
-            self.assertEqual(res["recent_worker_outcomes"], {"completed": 2, "needs_review": 1})
+            self.assertEqual(res["recent_worker_outcomes"], {"completed": 1, "needs_review": 1, "pr_failed": 1})
             self.assertEqual([e["item_id"] for e in res["recent_worker_events"]], ["c-2", "c-3"])
             ev_c2, ev_c3 = res["recent_worker_events"]
             self.assertEqual(
@@ -511,6 +525,11 @@ activity_sample = 2
                     {"round": 1, "verdict": "rejected", "passed": False, "elapsed_s": 25.0},
                     {"round": 2, "verdict": "timeout", "passed": False, "elapsed_s": 25.5},
                 ],
+            )
+            self.assertNotIn("failure_stage", ev_c2)
+            self.assertEqual(
+                (ev_c3["failure_stage"], ev_c3["exit_code"], ev_c3["error_class"], ev_c3["branch"], ev_c3["branch_ref"], ev_c3["branch_pushed"]),
+                ("pr_create", 1, "permission_denied", "worker/c-3-deadbeef", "refs/heads/worker/c-3-deadbeef", True),
             )
             self.assertNotIn("initial_turn_s", ev_c3)
             self.assertNotIn("review_rounds", ev_c3)

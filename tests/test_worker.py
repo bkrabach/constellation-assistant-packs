@@ -173,9 +173,9 @@ from pathlib import Path
 state_path = Path(__file__).with_name("gh_state.json")
 state = json.loads(state_path.read_text())
 args = sys.argv[1:]
-state["calls"].append({"args": args, "gh_repo_env": os.environ.get("GH_REPO"), "gh_host_env": os.environ.get("GH_HOST")})
+state["calls"].append({"args": args, "gh_repo_env": os.environ.get("GH_REPO"), "gh_host_env": os.environ.get("GH_HOST"), "gh_prompt_disabled": os.environ.get("GH_PROMPT_DISABLED")})
 state_path.write_text(json.dumps(state))
-REAL_REPO_FIELDS = {"id", "name", "nameWithOwner", "url", "isPrivate", "visibility", "defaultBranchRef"}
+REAL_REPO_FIELDS = {"id", "name", "nameWithOwner", "url", "isPrivate", "visibility", "defaultBranchRef", "isArchived", "viewerPermission"}
 REAL_PR_FIELDS = {
     "number", "url", "state", "headRefName", "headRefOid", "baseRefName",
     "headRepository", "headRepositoryOwner", "body", "title", "isDraft", "isCrossRepository",
@@ -217,9 +217,11 @@ def expand_entry(entry, branch, repo_slug):
     return row
 if args[:2] == ["repo", "view"]:
     validate_json_fields(REAL_REPO_FIELDS)
+    if state.get("sleep_repo_view"):
+        time.sleep(float(state["sleep_repo_view"]))
     if state.get("fail_repo_view"):
         sys.stderr.write(state["fail_repo_view"])
-        sys.exit(1)
+        sys.exit(int(state.get("fail_repo_view_code", 1)))
     slug = args[2]
     nwo = owner_repo(slug)
     host = slug.split("/", 1)[0] if slug.count("/") == 2 else "github.com"
@@ -228,6 +230,8 @@ if args[:2] == ["repo", "view"]:
         "nameWithOwner": nwo,
         "url": f"https://{host}/{nwo}",
         "isPrivate": nwo.rsplit("/", 1)[-1].lower().endswith("-personal"),
+        "isArchived": False,
+        "viewerPermission": "ADMIN",
     }
     seq = state.get("repo_view_seq")
     if isinstance(seq, list) and seq:
@@ -279,7 +283,7 @@ if args[:2] == ["pr", "create"]:
         state_path.write_text(json.dumps(state))
     if state.get("fail_create"):
         sys.stderr.write(state["fail_create"])
-        sys.exit(1)
+        sys.exit(int(state.get("fail_create_code", 1)))
     print(state.get("create_output", url))
     sys.exit(0)
 if args[:2] == ["pr", "view"]:
@@ -1437,7 +1441,7 @@ else:
                         if fake_ls_mode in ("advance_base", "advance_base_drop_branch"):
                             pushed = git(origin, "rev-parse", f"refs/heads/{record_branch[0]}")
                             git(origin, "update-ref", "refs/heads/main", git(origin, "rev-parse", f"{pushed}^"))
-                    elif argv[0] == "git" and "push" in argv:
+                    elif argv[0] == "git" and "push" in argv and "--dry-run" not in argv:
                         ref_arg = next(a for a in argv if ":refs/heads/" in a)
                         record_branch[0] = ref_arg.split(":refs/heads/", 1)[1]
                     elif created_seen and argv[0] == "git" and "ls-remote" in argv:
@@ -1491,7 +1495,7 @@ else:
         raced_fetch = [False]
         pushed_br = [""]
         def advance_base_during_post_create_fetch(argv, **kwargs):
-            if argv[0] == "git" and "push" in argv:
+            if argv[0] == "git" and "push" in argv and "--dry-run" not in argv:
                 ref_arg = next(a for a in argv if ":refs/heads/" in a)
                 pushed_br[0] = ref_arg.split(":refs/heads/", 1)[1]
                 return real_run(argv, **kwargs)
@@ -1991,7 +1995,7 @@ else:
 
         real_run = worker._run_interruptible
         def race_create_branch(argv, **kwargs):
-            if argv[0] == "git" and "push" in argv:
+            if argv[0] == "git" and "push" in argv and "--dry-run" not in argv:
                 git(origin, "update-ref", f"refs/heads/{b3}", self.head)
             return real_run(argv, **kwargs)
         self.queue({"title": "Lease race"})
@@ -2015,7 +2019,7 @@ else:
         def advance_base_to_parent(argv, **kwargs):
             nonlocal advanced
             res = real_run(argv, **kwargs)
-            if not advanced and argv[0] == "git" and "push" in argv:
+            if not advanced and argv[0] == "git" and "push" in argv and "--dry-run" not in argv:
                 advanced = True
                 ref_arg = next(a for a in argv if ":refs/heads/" in a)
                 pushed_sha = ref_arg.split(":", 1)[0]
@@ -2042,7 +2046,7 @@ else:
                 raced = [False]
                 br_ref = [""]
                 def race_pre_create_fetch(argv, **kwargs):
-                    if argv[0] == "git" and "push" in argv:
+                    if argv[0] == "git" and "push" in argv and "--dry-run" not in argv:
                         br_ref[0] = next(a for a in argv if ":refs/heads/" in a).split(":refs/heads/", 1)[1]
                         return real_run(argv, **kwargs)
                     if len(argv) >= 3 and argv[1:3] == ["pr", "list"]:
@@ -2089,7 +2093,7 @@ else:
         push_argvs: list[list[str]] = []
 
         def intercept_push(argv, **kwargs):
-            if argv[0] == "git" and "push" in argv:
+            if argv[0] == "git" and "push" in argv and "--dry-run" not in argv:
                 push_argvs.append(list(argv))
                 ref_arg = next(a for a in argv if ":refs/heads/" in a)
                 approved_sha, branch_name = ref_arg.split(":refs/heads/", 1)
@@ -2172,7 +2176,7 @@ else:
         lose_flag = self.root / "lose_custody"
         real_run = worker._run_interruptible
         def lose_on_push(argv, **kwargs):
-            if argv[0] == "git" and "push" in argv:
+            if argv[0] == "git" and "push" in argv and "--dry-run" not in argv:
                 lose_flag.touch()
                 time.sleep(0.2)
             return real_run(argv, **kwargs)
@@ -2215,7 +2219,13 @@ else:
             record = self.run_once(gh_bin=str(self.gh), route=route)
         self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
         self.assertIn("HTTP 403", record["pr_error"])
+        self.assertEqual(record["failure_stage"], "pr_create")
+        self.assertEqual(record["exit_code"], 1)
+        self.assertEqual(record["error_class"], "permission_denied")
+        self.assertTrue(record["branch_pushed"])
+        self.assertEqual(record["branch_ref"], f"refs/heads/{record['branch']}")
         self.assertEqual(git(self.repo, "show", f"{record['branch']}:ok3.txt"), "ok3")
+        self.assertEqual(git(origin, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
@@ -2398,6 +2408,188 @@ print(json.dumps({{"reviews": [
         feed_rec = json.loads(self.feed.read_text().splitlines()[-1])
         for key in ("initial_turn_s", "review_gate_s", "retry_turns_s", "pr_step_s", "review_rounds"):
             self.assertEqual(feed_rec[key], rec[key])
+        self.assert_clean()
+
+    def test_auto_pr_preflight_fails_fast_without_burning_turn(self) -> None:
+        self.assertLess(worker.PREFLIGHT_TIMEOUT_S, 10.0)
+        origin = self.add_bare_origin()
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        # Verify GH_PROMPT_DISABLED=1 is always set on gh calls.
+        self.queue({"title": "Check prompt disabled"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/150\n")
+        with self.patch_origin_slug(origin):
+            ok_rec = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual(ok_rec["outcome"], "resolved")
+        self.assertTrue(all(call["gh_prompt_disabled"] == "1" for call in self.gh_raw_calls()))
+
+        # 1. Missing gh auth token, invalid gh target (404/archived), insufficient permission, missing gh binary.
+        preflight_gh_cases = (
+            ("missing gh auth token", {"fail_repo_view": "To get started with GitHub CLI, please run: gh auth login\n", "fail_repo_view_code": 4},
+             str(self.gh), "preflight_repo", 4, "auth_missing"),
+            ("invalid gh PR target 404", {"fail_repo_view": "GraphQL: Could not resolve to a Repository (HTTP 404)\n", "fail_repo_view_code": 1},
+             str(self.gh), "preflight_repo", 1, "target_not_found"),
+            ("archived gh PR target", {"repo_view": {"isArchived": True}},
+             str(self.gh), "preflight_repo", None, "invalid_target"),
+            ("read-only viewer permission", {"repo_view": {"viewerPermission": "READ"}},
+             str(self.gh), "preflight_repo", None, "permission_denied"),
+            ("missing gh binary", {}, str(self.root / "nonexistent-gh"), "preflight_repo", None, "tool_missing"),
+        )
+        for label, gh_kw, gh_bin, exp_stage, exp_code, exp_class in preflight_gh_cases:
+            with self.subTest(label):
+                self.queue({"title": f"Preflight {label}"})
+                self.behave(shell="echo should-not-run > nope.txt && git add nope.txt && git commit -qm nope", reply="Done.")
+                self.gh_state(**gh_kw)
+                t0 = time.monotonic()
+                with self.patch_origin_slug(origin):
+                    record = self.run_once(gh_bin=gh_bin, route=route)
+                wall = time.monotonic() - t0
+                self.assertLess(wall, 10.0)
+                self.assertLess(record["elapsed_s"], 10.0)
+                self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("pr_failed", "blocked", False))
+                self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), (exp_stage, exp_code, exp_class))
+                self.assertFalse((self.home / "seen-0.json").exists(), "agent turn must not run when preflight fails")
+                feed_rec = json.loads(self.feed.read_text().splitlines()[-1])
+                self.assertEqual((feed_rec["failure_stage"], feed_rec["exit_code"], feed_rec["error_class"]), (exp_stage, exp_code, exp_class))
+
+        # 2. Dirty/diverged local base (unpushed local commit on main) fails fast at preflight without burning a turn.
+        (self.repo / "unpushed.txt").write_text("ahead\n")
+        git(self.repo, "add", "unpushed.txt")
+        git(self.repo, "commit", "--quiet", "-m", "unpushed local commit")
+        self.queue({"title": "Dirty local base"})
+        self.behave(shell="echo nope > nope.txt && git add nope.txt && git commit -qm nope", reply="Done.")
+        self.gh_state()
+        t0 = time.monotonic()
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        git(self.repo, "reset", "--hard", "--quiet", self.head)
+        self.assertLess(time.monotonic() - t0, 10.0)
+        self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("pr_failed", "blocked", False))
+        self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("preflight_remote", None, "base_diverged"))
+        self.assertFalse((self.home / "seen-0.json").exists())
+
+        # 3. Unpushable remote: missing remote path and git push --dry-run auth/permission rejection.
+        missing_remote = self.root / "missing-origin.git"
+        git(self.repo, "remote", "set-url", "origin", str(missing_remote))
+        self.queue({"title": "Missing remote"})
+        self.behave(shell="echo nope > nope.txt && git add nope.txt && git commit -qm nope", reply="Done.")
+        self.gh_state()
+        with self.patch_origin_slug(missing_remote):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        git(self.repo, "remote", "set-url", "origin", str(origin))
+        self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("pr_failed", "blocked", False))
+        self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("preflight_remote", 128, "target_not_found"))
+        self.assertFalse((self.home / "seen-0.json").exists())
+
+        real_run = worker._run_interruptible
+        for label, stderr_msg, exp_class in (
+            ("git push dry-run auth missing", "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n", "auth_missing"),
+            ("git push dry-run permission denied", "ERROR: Permission to example/project.git denied to bot.\nfatal: Could not read from remote repository.\n", "permission_denied"),
+        ):
+            with self.subTest(label):
+                def fail_dry_run(argv, _msg=stderr_msg, **kwargs):
+                    if argv and argv[0] == "git" and "push" in argv and "--dry-run" in argv:
+                        return (128, "", _msg)
+                    return real_run(argv, **kwargs)
+
+                self.queue({"title": label})
+                self.behave(shell="echo nope > nope.txt && git add nope.txt && git commit -qm nope", reply="Done.")
+                self.gh_state()
+                with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=fail_dry_run):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("pr_failed", "blocked", False))
+                self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("preflight_remote", 128, exp_class))
+                self.assertFalse((self.home / "seen-0.json").exists())
+
+        # 4. Missing origin remote fails fast as refused with preflight_target taxonomy.
+        git(self.repo, "remote", "remove", "origin")
+        self.queue({"title": "No origin remote"})
+        self.behave(shell="echo nope > nope.txt && git add nope.txt && git commit -qm nope", reply="Done.")
+        record = self.run_once(gh_bin=str(self.gh), route=route)
+        git(self.repo, "remote", "add", "origin", str(origin))
+        self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("refused", "blocked", False))
+        self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("preflight_target", None, "invalid_target"))
+        self.assertFalse((self.home / "seen-0.json").exists())
+
+        # 5. Hanging preflight enforces tight PREFLIGHT_TIMEOUT_S budget and fails fast without running turn.
+        self.queue({"title": "Hanging preflight"})
+        self.behave(shell="echo nope > nope.txt && git add nope.txt && git commit -qm nope", reply="Done.")
+        self.gh_state(sleep_repo_view=5.0)
+        t0 = time.monotonic()
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "PREFLIGHT_TIMEOUT_S", 0.4):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("pr_failed", "blocked", False))
+        self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("preflight_repo", None, "timeout"))
+        self.assertFalse((self.home / "seen-0.json").exists())
+        self.assert_clean()
+
+    def test_auto_pr_failure_taxonomy_and_branch_preservation(self) -> None:
+        origin = self.add_bare_origin()
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        # 1. Push rejection emits failure_stage=git_push, exit_code=1, error_class=branch_protection and preserves local branch ref.
+        reject_hook = origin / "hooks" / "pre-receive"
+        reject_hook.write_text("#!/bin/sh\necho 'protected branch hook declined' >&2\nexit 1\n")
+        reject_hook.chmod(0o700)
+        self.queue({"title": "Push rejected by protection"})
+        self.behave(shell="echo v1 > p.txt && git add p.txt && git commit -qm p1", reply="Done.")
+        self.gh_state()
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        reject_hook.unlink()
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("git_push", 1, "branch_protection"))
+        self.assertFalse(record["branch_pushed"])
+        self.assertEqual(record["branch_ref"], f"refs/heads/{record['branch']}")
+        self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+        feed_rec = json.loads(self.feed.read_text().splitlines()[-1])
+        self.assertEqual(
+            (feed_rec["failure_stage"], feed_rec["exit_code"], feed_rec["error_class"], feed_rec["branch_ref"], feed_rec["branch_pushed"]),
+            ("git_push", 1, "branch_protection", f"refs/heads/{record['branch']}", False),
+        )
+
+        # 2. PR creation auth failure (exit 4) after successful push preserves BOTH pushed remote ref and local branch ref.
+        self.queue({"title": "PR create auth failure"})
+        self.behave(shell="echo v2 > c.txt && git add c.txt && git commit -qm c1", reply="Done.")
+        self.gh_state(fail_create="HTTP 401: Bad credentials\n", fail_create_code=4)
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("pr_create", 4, "auth_missing"))
+        self.assertTrue(record["branch_pushed"])
+        self.assertEqual(record["branch_ref"], f"refs/heads/{record['branch']}")
+        self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+        self.assertEqual(git(origin, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+
+        # 3. Persistent gh pr view HTTP 502 after create emits failure_stage=pr_verify, exit_code=1, error_class=remote_error.
+        self.queue({"title": "PR view 502"})
+        self.behave(shell="echo v3 > v.txt && git add v.txt && git commit -qm v1", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/199\n", fail_view="HTTP 502 Bad Gateway\n")
+        with self.patch_origin_slug(origin):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("pr_verify", 1, "remote_error"))
+        self.assertTrue(record["branch_pushed"])
+        self.assertEqual(git(origin, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+
+        # 4. Direct unit checks for _classify_pr_error coverage across taxonomy classes.
+        for msg, kw, expected_cls in (
+            ("gh repo did not run: [Errno 2] No such file or directory", {}, "tool_missing"),
+            ("git push exceeded 8s", {}, "timeout"),
+            ("HTTP 429: secondary rate limit exceeded", {"tool": "gh", "exit_code": 1}, "rate_limited"),
+            ("fatal: unable to access 'https://github.com/a/b': Could not resolve host: github.com", {"tool": "git", "exit_code": 128}, "network_error"),
+            ("gh pr list did not return valid JSON", {"tool": "gh"}, "invalid_response"),
+            ("origin remote targets a forbidden repository (amplifier-core)", {}, "invalid_target"),
+            ("refusing to publish secret material in blob content", {}, "boundary_violation"),
+            ("error: failed to push some refs (stale info)", {"tool": "git", "exit_code": 1}, "ref_conflict"),
+            ("unexpected git failure", {"tool": "git", "exit_code": 2}, "git_error"),
+            ("unexpected gh failure", {"tool": "gh", "exit_code": 2}, "gh_error"),
+            ("mystery failure", {}, "unknown"),
+        ):
+            with self.subTest(expected_cls):
+                got = worker._classify_pr_error(msg, **kw)
+                self.assertEqual(got, expected_cls)
+                self.assertIn(got, worker.PR_ERROR_CLASSES)
         self.assert_clean()
 
 
