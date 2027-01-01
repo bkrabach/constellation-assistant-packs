@@ -1,0 +1,775 @@
+"""Reusable, config-driven council patrol prechecks (drift, craft, trace, sentinel).
+
+Strictly generic public-base implementation: zero hardcoded host paths, personal
+usernames, persona names, private repository names, or channel identifiers.
+Watched repositories and optional local bindings come from patrol configuration
+and private overlays.
+"""
+from __future__ import annotations
+
+from collections import Counter
+import contextlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+from typing import TYPE_CHECKING, Any
+
+from .worker import PRIVATE_SUFFIX_RE, forbidden_match, redact
+
+if TYPE_CHECKING:
+    from .patrols import PatrolConfig, PatrolSpec
+
+BUILTIN_PRECHECKS = frozenset({"drift", "craft", "trace", "sentinel"})
+
+PRECHECK_CONFIG_KEYS = frozenset({
+    "commit_limit",
+    "pr_limit",
+    "include_github_prs",
+    "gh_bin",
+    "git_timeout_s",
+    # drift (intent-steward)
+    "pin_checks",
+    "overlay_tools_dir",
+    "public_modules_dir",
+    # craft (simplifier-craft)
+    "profile_cmd",
+    "symbol_checks",
+    "dependabot_authors",
+    # trace (evolution-lab)
+    "worker_activity_path",
+    "review_ledger_path",
+    "activity_window",
+    "activity_sample",
+    "ledger_window",
+    "ledger_sample",
+    # sentinel (user-sentinel)
+    "leak_patterns",
+    "leak_exclude_paths",
+    "permission_check_paths",
+    "check_state_path_permissions",
+    "agent_branch_prefixes",
+    "ai_attribution_markers",
+})
+
+_PIN_CHECK_KEYS = frozenset({"source_repo", "pin_file", "target_repo", "json_path", "name"})
+_SYMBOL_CHECK_KEYS = frozenset({"repo", "pattern", "paths", "name"})
+_GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SAFE_REV_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
+HOME_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|C:\\Users\\[A-Za-z0-9._-]+\\)", re.IGNORECASE)
+PRIVATE_TOKEN_RE = re.compile(rf"[A-Za-z0-9_./:-]*{PRIVATE_SUFFIX_RE.pattern}", re.IGNORECASE)
+DEFAULT_AI_ATTRIBUTION_MARKERS = ("[Agent \u00b7 AI]",)
+
+
+# --- shared path, git, and sanitization helpers -----------------------------
+
+
+def _resolve_path(raw: str, anchor: Path) -> Path:
+    p = Path(raw).expanduser()
+    return p.resolve() if p.is_absolute() else (anchor / p).resolve()
+
+
+def _resolve_argv(argv: list[str], anchor: Path) -> tuple[str, ...]:
+    if not argv:
+        return ()
+    prog = argv[0]
+    first = str(_resolve_path(prog, anchor)) if (os.sep in prog or "/" in prog or prog.startswith("~")) else prog
+    return (first, *argv[1:])
+
+
+def _resolve_repo_list(entries: list[str], anchor: Path) -> tuple[str, ...]:
+    prefixes = ("~", "/", "./", "../") if os.sep == "/" else ("~", "/", "./", "../", f".{os.sep}", f"..{os.sep}")
+    return tuple(str(_resolve_path(r, anchor)) if r.startswith(prefixes) else r for r in entries)
+
+
+def _safe_git(repo_dir: Path, args: list[str], *, timeout_s: float = 25.0) -> tuple[int, str]:
+    cmd = [
+        "git",
+        "--no-replace-objects",
+        "-c", f"core.hooksPath={os.devnull}",
+        "-c", "core.fsmonitor=false",
+        "-C", str(repo_dir),
+        *args,
+    ]
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout_s)
+        return proc.returncode, (proc.stdout or "").strip()
+    return -1, ""
+
+
+def _git_origin_url(repo_dir: Path) -> str:
+    rc, out = _safe_git(repo_dir, ["remote", "get-url", "origin"], timeout_s=5.0)
+    return out if rc == 0 else ""
+
+
+def _repo_display_slug(repo: str) -> str:
+    """Return a clean public-safe repo slug (never exposing local home paths)."""
+    p = Path(repo)
+    if p.is_absolute() or repo.startswith(("~", "./", "../")):
+        if p.is_dir() and (p / ".git").exists():
+            origin = _git_origin_url(p)
+            if origin:
+                m = re.search(r"[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$", origin)
+                if m:
+                    return m.group(1)
+        return p.name or "local-repo"
+    return repo
+
+
+def _is_private_target(repo: str, private_repos: tuple[str, ...]) -> bool:
+    if not repo:
+        return False
+    if PRIVATE_SUFFIX_RE.search(repo):
+        return True
+    return bool(private_repos and forbidden_match([repo], private_repos))
+
+
+def _sanitize_public_text(text: str, private_markers: tuple[str, ...]) -> str:
+    cleaned = redact(text)
+    cleaned = HOME_PATH_RE.sub("[redacted-path]/", cleaned)
+    cleaned = PRIVATE_TOKEN_RE.sub("[redacted-private]", cleaned)
+    for marker in sorted(private_markers, key=len, reverse=True):
+        if len(marker) >= 3:
+            cleaned = re.sub(re.escape(marker), "[redacted-private]", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _is_local_git_repo(repo: str) -> Path | None:
+    p = Path(repo)
+    if p.is_dir() and (p / ".git").exists():
+        return p
+    return None
+
+
+def _resolve_repo_ref(ref: str, watched_repos: tuple[str, ...]) -> tuple[str, Path | None]:
+    local = _is_local_git_repo(ref)
+    if local is not None:
+        return _repo_display_slug(ref), local
+    for watched in watched_repos:
+        w_local = _is_local_git_repo(watched)
+        if w_local is None:
+            continue
+        w_slug = _repo_display_slug(watched)
+        if ref == w_slug or ref == w_local.name:
+            return w_slug, w_local
+    return _repo_display_slug(ref), None
+
+
+# --- config parsing & validation --------------------------------------------
+
+
+def parse_precheck_config(
+    raw: Any,
+    anchor: Path,
+    prefix: str,
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> dict[str, Any]:
+    """Validate and path-resolve a ``[patrols.precheck_config]`` table."""
+
+    def need(cond: object, msg: str) -> None:
+        if not cond:
+            raise error_cls(msg)
+
+    def str_list(val: Any, name: str) -> list[str]:
+        need(
+            isinstance(val, list) and all(isinstance(v, str) and v.strip() for v in val),
+            f"{name} must be a list of non-empty strings",
+        )
+        return [v.strip() for v in val]
+
+    def pos_int(val: Any, name: str, upper: int) -> int:
+        need(type(val) is int and 1 <= val <= upper, f"{name} must be an integer in 1..{upper}")
+        return int(val)
+
+    need(isinstance(raw, dict), f"{prefix} must be a table")
+    unknown = sorted(set(raw) - PRECHECK_CONFIG_KEYS)
+    need(not unknown, f"{prefix}: unknown keys {unknown}")
+
+    out: dict[str, Any] = {}
+    for key, upper in (
+        ("commit_limit", 100),
+        ("pr_limit", 100),
+        ("activity_window", 1000),
+        ("activity_sample", 1000),
+        ("ledger_window", 1000),
+        ("ledger_sample", 1000),
+    ):
+        if key in raw:
+            out[key] = pos_int(raw[key], f"{prefix}.{key}", upper)
+
+    if "include_github_prs" in raw:
+        val = raw["include_github_prs"]
+        need(
+            type(val) is bool or (isinstance(val, str) and val.strip() == "auto"),
+            f"{prefix}.include_github_prs must be true, false, or 'auto'",
+        )
+        out["include_github_prs"] = val if type(val) is bool else "auto"
+
+    if "gh_bin" in raw:
+        val = raw["gh_bin"]
+        need(isinstance(val, str) and val.strip(), f"{prefix}.gh_bin must be a non-empty string")
+        out["gh_bin"] = _resolve_argv([val.strip()], anchor)[0]
+
+    if "git_timeout_s" in raw:
+        val = raw["git_timeout_s"]
+        need(
+            type(val) in (int, float) and math.isfinite(val) and 0.0 < float(val) <= 120.0,
+            f"{prefix}.git_timeout_s must be a finite number in (0, 120]",
+        )
+        out["git_timeout_s"] = float(val)
+
+    for key in ("overlay_tools_dir", "public_modules_dir", "worker_activity_path", "review_ledger_path"):
+        if key in raw:
+            val = raw[key]
+            need(isinstance(val, str) and val.strip(), f"{prefix}.{key} must be a non-empty string")
+            out[key] = _resolve_path(val.strip(), anchor)
+
+    if "profile_cmd" in raw:
+        out["profile_cmd"] = _resolve_argv(str_list(raw["profile_cmd"], f"{prefix}.profile_cmd"), anchor)
+
+    if "permission_check_paths" in raw:
+        out["permission_check_paths"] = tuple(
+            _resolve_path(p, anchor) for p in str_list(raw["permission_check_paths"], f"{prefix}.permission_check_paths")
+        )
+
+    if "check_state_path_permissions" in raw:
+        need(
+            type(raw["check_state_path_permissions"]) is bool,
+            f"{prefix}.check_state_path_permissions must be true or false",
+        )
+        out["check_state_path_permissions"] = raw["check_state_path_permissions"]
+
+    for key in ("dependabot_authors", "leak_exclude_paths", "agent_branch_prefixes", "ai_attribution_markers"):
+        if key in raw:
+            out[key] = tuple(str_list(raw[key], f"{prefix}.{key}"))
+
+    if "leak_patterns" in raw:
+        pats = str_list(raw["leak_patterns"], f"{prefix}.leak_patterns")
+        for pat in pats:
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                raise error_cls(f"{prefix}.leak_patterns: invalid regex {pat!r}: {exc}") from exc
+        out["leak_patterns"] = tuple(pats)
+
+    if "pin_checks" in raw:
+        need(isinstance(raw["pin_checks"], list), f"{prefix}.pin_checks must be a list of tables")
+        parsed_pins: list[dict[str, str]] = []
+        for idx, entry in enumerate(raw["pin_checks"]):
+            ep = f"{prefix}.pin_checks[{idx}]"
+            need(isinstance(entry, dict), f"{ep} must be a table")
+            need(not (set(entry) - _PIN_CHECK_KEYS), f"{ep}: unknown keys {sorted(set(entry) - _PIN_CHECK_KEYS)}")
+            for req in ("source_repo", "pin_file", "target_repo"):
+                need(isinstance(entry.get(req), str) and entry[req].strip(), f"{ep}.{req} must be a non-empty string")
+            item = {
+                "source_repo": _resolve_repo_list([entry["source_repo"].strip()], anchor)[0],
+                "pin_file": entry["pin_file"].strip(),
+                "target_repo": _resolve_repo_list([entry["target_repo"].strip()], anchor)[0],
+                "json_path": "source.revision",
+            }
+            if "json_path" in entry:
+                need(
+                    isinstance(entry["json_path"], str) and entry["json_path"].strip(),
+                    f"{ep}.json_path must be a non-empty string",
+                )
+                item["json_path"] = entry["json_path"].strip()
+            if "name" in entry:
+                need(isinstance(entry["name"], str) and entry["name"].strip(), f"{ep}.name must be a non-empty string")
+                item["name"] = entry["name"].strip()
+            parsed_pins.append(item)
+        out["pin_checks"] = tuple(parsed_pins)
+
+    if "symbol_checks" in raw:
+        need(isinstance(raw["symbol_checks"], list), f"{prefix}.symbol_checks must be a list of tables")
+        parsed_syms: list[dict[str, Any]] = []
+        for idx, entry in enumerate(raw["symbol_checks"]):
+            ep = f"{prefix}.symbol_checks[{idx}]"
+            need(isinstance(entry, dict), f"{ep} must be a table")
+            need(not (set(entry) - _SYMBOL_CHECK_KEYS), f"{ep}: unknown keys {sorted(set(entry) - _SYMBOL_CHECK_KEYS)}")
+            for req in ("repo", "pattern"):
+                need(isinstance(entry.get(req), str) and entry[req].strip(), f"{ep}.{req} must be a non-empty string")
+            item: dict[str, Any] = {
+                "repo": _resolve_repo_list([entry["repo"].strip()], anchor)[0],
+                "pattern": entry["pattern"].strip(),
+                "paths": (),
+            }
+            if "paths" in entry:
+                item["paths"] = tuple(str_list(entry["paths"], f"{ep}.paths"))
+            if "name" in entry:
+                need(isinstance(entry["name"], str) and entry["name"].strip(), f"{ep}.name must be a non-empty string")
+                item["name"] = entry["name"].strip()
+            parsed_syms.append(item)
+        out["symbol_checks"] = tuple(parsed_syms)
+
+    return out
+
+
+# --- internal precheck helpers ----------------------------------------------
+
+
+def _should_query_github(repo: str, local_dir: Path | None, mode: bool | str) -> str | None:
+    if mode is False:
+        return None
+    slug = _repo_display_slug(repo)
+    if not _GITHUB_SLUG_RE.fullmatch(slug):
+        return None
+    if mode is True:
+        return slug
+    # "auto": only query GitHub when a local checkout actually points to github.com
+    if local_dir is not None and "github.com" in _git_origin_url(local_dir).lower():
+        return slug
+    return None
+
+
+def _gh_pr_list(
+    gh_bin: str,
+    slug: str,
+    *,
+    state: str,
+    limit: int,
+    fields: str,
+    timeout_s: float,
+) -> list[dict[str, Any]]:
+    cmd = [gh_bin, "pr", "list", "--repo", slug, "--state", state, "--limit", str(limit), "--json", fields]
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError):
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout_s)
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, list):
+                return [item for item in parsed if isinstance(item, dict)]
+    return []
+
+
+def _recent_commits(repos: tuple[str, ...], *, limit: int, timeout_s: float) -> dict[str, list[str]]:
+    recent: dict[str, list[str]] = {}
+    for repo in repos:
+        local_dir = _is_local_git_repo(repo)
+        if local_dir is None:
+            continue
+        slug = _repo_display_slug(repo)
+        rc, out = _safe_git(local_dir, ["log", "-n", str(limit), "--oneline"], timeout_s=timeout_s)
+        recent[slug] = out.splitlines() if rc == 0 and out else []
+    return recent
+
+
+def _json_lookup(data: Any, dotted_path: str) -> Any:
+    cur = data
+    for key in dotted_path.split("."):
+        if isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+        else:
+            return None
+    return cur
+
+
+def _read_tail_lines(path: Path, max_lines: int, *, max_bytes: int = 262_144) -> list[str]:
+    """Read up to ``max_lines`` non-empty trailing lines in O(1) memory."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                raw = fh.read()
+                nl = raw.find(b"\n")
+                raw = raw[nl + 1 :] if nl != -1 else raw
+            else:
+                raw = fh.read()
+    except OSError:
+        return []
+    lines = [ln.strip() for ln in raw.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    return lines[-max_lines:]
+
+
+def _format_audit_path(path: Path, root: Path | None = None) -> str:
+    try:
+        rel = path.resolve().relative_to(Path.home().resolve())
+        return f"~/{rel.as_posix()}"
+    except (OSError, ValueError):
+        pass
+    if root is not None and path != root:
+        with contextlib.suppress(OSError, ValueError):
+            rel = path.resolve().relative_to(root.resolve())
+            return f"{root.name}/{rel.as_posix()}"
+    return path.name
+
+
+def _audit_permissions(paths: tuple[Path, ...], *, max_depth: int = 3) -> list[str]:
+    """Return regular files under ``paths`` whose POSIX mode is looser than owner-only."""
+    if os.name != "posix":  # pragma: no cover - Windows
+        return []
+    bad: list[str] = []
+    seen: set[Path] = set()
+
+    def _inspect_file(fp: Path, root: Path) -> None:
+        if fp in seen:
+            return
+        seen.add(fp)
+        with contextlib.suppress(OSError):
+            st = os.lstat(fp)
+            if not stat.S_ISREG(st.st_mode):
+                return
+            mode = stat.S_IMODE(st.st_mode)
+            if mode not in (0o600, 0o700, 0o400):
+                bad.append(f"{mode:o} {_format_audit_path(fp, root)}")
+
+    for root in paths:
+        with contextlib.suppress(OSError):
+            st = os.lstat(root)
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISREG(st.st_mode):
+                _inspect_file(root, root)
+            elif stat.S_ISDIR(st.st_mode):
+                base_depth = len(root.parts)
+                for cur, dirs, files in os.walk(root, followlinks=False):
+                    cur_path = Path(cur)
+                    depth = len(cur_path.parts) - base_depth
+                    if depth >= max_depth:
+                        dirs[:] = []
+                    for name in files:
+                        _inspect_file(cur_path / name, root)
+    return sorted(bad)[:25]
+
+
+# --- the four generic council prechecks -------------------------------------
+
+
+def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
+    """Cross-repo pin drift, recent commits, overlay-vs-public inventory, and open PRs."""
+    pc = patrol.precheck_config
+    commit_limit = int(pc.get("commit_limit", 6))
+    pr_limit = int(pc.get("pr_limit", 8))
+    include_gh = pc.get("include_github_prs", "auto")
+    gh_bin = str(pc.get("gh_bin", "gh"))
+    timeout_s = float(pc.get("git_timeout_s", 25.0))
+
+    pin_drift: list[dict[str, Any]] = []
+    for entry in pc.get("pin_checks", ()):
+        src_slug, src_dir = _resolve_repo_ref(entry["source_repo"], patrol.repos)
+        tgt_slug, tgt_dir = _resolve_repo_ref(entry["target_repo"], patrol.repos)
+        pin_rel = entry["pin_file"]
+        json_path = entry.get("json_path", "source.revision")
+        pinned_rev = ""
+        if src_dir is not None:
+            candidate = (src_dir / pin_rel).resolve()
+            with contextlib.suppress(OSError, ValueError):
+                if candidate.is_relative_to(src_dir.resolve()) and candidate.is_file():
+                    val = _json_lookup(json.loads(candidate.read_text(encoding="utf-8")), json_path)
+                    if isinstance(val, str):
+                        pinned_rev = val.strip()
+        tgt_head = ""
+        unpinned: list[str] = []
+        if tgt_dir is not None:
+            rc, out = _safe_git(tgt_dir, ["rev-parse", "HEAD"], timeout_s=timeout_s)
+            if rc == 0:
+                tgt_head = out
+            if pinned_rev and tgt_head and _SAFE_REV_RE.fullmatch(pinned_rev) and _SAFE_REV_RE.fullmatch(tgt_head):
+                rc_log, log_out = _safe_git(tgt_dir, ["log", "--oneline", f"{pinned_rev}..{tgt_head}"], timeout_s=timeout_s)
+                if rc_log == 0 and log_out:
+                    unpinned = log_out.splitlines()[:12]
+        pin_drift.append({
+            "name": entry.get("name") or f"{src_slug}:{pin_rel}->{tgt_slug}",
+            "source_repo": src_slug,
+            "pin_file": pin_rel,
+            "target_repo": tgt_slug,
+            "pinned_revision": pinned_rev[:12],
+            "target_head": tgt_head[:12],
+            "unpinned_commit_count": len(unpinned),
+            "unpinned_commits": unpinned,
+        })
+
+    overlay_tools_dir: Path | None = pc.get("overlay_tools_dir")
+    public_modules_dir: Path | None = pc.get("public_modules_dir")
+    overlay_tools = (
+        sorted(p.name for p in overlay_tools_dir.iterdir() if p.is_file() and p.suffix in (".py", ".sh"))
+        if isinstance(overlay_tools_dir, Path) and overlay_tools_dir.is_dir()
+        else []
+    )
+    public_modules = (
+        sorted(p.name for p in public_modules_dir.glob("*.py") if p.is_file())
+        if isinstance(public_modules_dir, Path) and public_modules_dir.is_dir()
+        else []
+    )
+
+    open_prs: dict[str, list[dict[str, Any]]] = {}
+    for repo in patrol.repos:
+        slug = _should_query_github(repo, _is_local_git_repo(repo), include_gh)
+        if slug and slug not in open_prs:
+            open_prs[slug] = _gh_pr_list(
+                gh_bin, slug, state="open", limit=pr_limit, fields="number,title,createdAt,headRefName", timeout_s=timeout_s
+            )
+
+    return {
+        "precheck": "drift",
+        "pin_drift": pin_drift,
+        "recent_commits": _recent_commits(patrol.repos, limit=commit_limit, timeout_s=timeout_s),
+        "overlay_tools_candidates_for_public_promotion": overlay_tools,
+        "public_modules": public_modules,
+        "open_prs": open_prs,
+    }
+
+
+def run_craft_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
+    """Optional host profiling snapshot, recent commits, symbol checks, and open Dependabot PRs."""
+    pc = patrol.precheck_config
+    commit_limit = int(pc.get("commit_limit", 6))
+    pr_limit = int(pc.get("pr_limit", 10))
+    include_gh = pc.get("include_github_prs", "auto")
+    gh_bin = str(pc.get("gh_bin", "gh"))
+    timeout_s = float(pc.get("git_timeout_s", 25.0))
+    profile_cmd: tuple[str, ...] = pc.get("profile_cmd", ())
+    dependabot_authors: tuple[str, ...] = pc.get("dependabot_authors", ("dependabot",))
+
+    live_profile: dict[str, Any] | None = None
+    if profile_cmd:
+        try:
+            proc = subprocess.run(
+                list(profile_cmd),
+                cwd=str(patrol.workdir),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=min(45.0, patrol.timeout_s),
+            )
+            raw_out = redact((proc.stdout or "").strip())
+            if raw_out:
+                try:
+                    parsed = json.loads(raw_out)
+                    live_profile = parsed if isinstance(parsed, dict) else {"value": parsed}
+                except ValueError:
+                    live_profile = {"raw": raw_out[:500]}
+            elif proc.returncode != 0:
+                live_profile = {"error": f"profile_cmd exited {proc.returncode}: {redact(proc.stderr).strip()[:300]}"}
+            else:
+                live_profile = {}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            live_profile = {"error": f"profile_cmd failed: {type(exc).__name__}"}
+
+    symbol_refs: list[dict[str, Any]] = []
+    for entry in pc.get("symbol_checks", ()):
+        slug, repo_dir = _resolve_repo_ref(entry["repo"], patrol.repos)
+        pattern = entry["pattern"]
+        paths = list(entry.get("paths") or ())
+        matches: list[str] = []
+        if repo_dir is not None:
+            args = ["grep", "-n", "-e", pattern, "--", *paths] if paths else ["grep", "-n", "-e", pattern]
+            rc, out = _safe_git(repo_dir, args, timeout_s=timeout_s)
+            if rc == 0 and out:
+                matches = out.splitlines()[:20]
+        symbol_refs.append({
+            "name": entry.get("name") or pattern,
+            "repo": slug,
+            "pattern": pattern,
+            "matches": matches,
+        })
+
+    dep_prs: dict[str, list[dict[str, Any]]] = {}
+    for repo in patrol.repos:
+        slug = _should_query_github(repo, _is_local_git_repo(repo), include_gh)
+        if slug and slug not in dep_prs:
+            prs = _gh_pr_list(
+                gh_bin, slug, state="open", limit=pr_limit, fields="number,title,author,createdAt", timeout_s=timeout_s
+            )
+            dep_prs[slug] = [
+                {"number": p.get("number"), "title": p.get("title"), "createdAt": p.get("createdAt")}
+                for p in prs
+                if any(
+                    tok.lower() in str((p.get("author") or {}).get("login") or "").lower()
+                    for tok in dependabot_authors
+                )
+            ]
+
+    return {
+        "precheck": "craft",
+        "live_host_profile": live_profile,
+        "recent_commits": _recent_commits(patrol.repos, limit=commit_limit, timeout_s=timeout_s),
+        "symbol_refs": symbol_refs,
+        "open_dependabot_prs": dep_prs,
+    }
+
+
+def run_trace_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
+    """Bounded operational trace summary from worker-activity and review-ledger JSONL logs."""
+    pc = patrol.precheck_config
+    activity_path: Path | None = pc.get("worker_activity_path")
+    ledger_path: Path | None = pc.get("review_ledger_path")
+    activity_window = int(pc.get("activity_window", 20))
+    activity_sample = int(pc.get("activity_sample", 8))
+    ledger_window = int(pc.get("ledger_window", 10))
+    ledger_sample = int(pc.get("ledger_sample", 6))
+
+    worker_events: list[dict[str, Any]] = []
+    if isinstance(activity_path, Path) and activity_path.is_file():
+        for ln in _read_tail_lines(activity_path, activity_window):
+            with contextlib.suppress(ValueError):
+                ev = json.loads(ln)
+                if isinstance(ev, dict):
+                    worker_events.append({
+                        "item_id": ev.get("item_id"),
+                        "route": ev.get("route"),
+                        "outcome": ev.get("outcome"),
+                        "elapsed_s": ev.get("elapsed_s"),
+                        "review_retries": ev.get("review_retries", 0),
+                        "pr_url": ev.get("pr_url"),
+                        "ts": ev.get("ts"),
+                    })
+
+    trials: list[dict[str, Any]] = []
+    if isinstance(ledger_path, Path) and ledger_path.is_file():
+        for ln in _read_tail_lines(ledger_path, ledger_window):
+            with contextlib.suppress(ValueError):
+                t = json.loads(ln)
+                if isinstance(t, dict):
+                    reviewers = t.get("role_reviewers")
+                    verdicts = (
+                        {k: (v.get("verdict") if isinstance(v, dict) else v) for k, v in reviewers.items()}
+                        if isinstance(reviewers, dict)
+                        else {}
+                    )
+                    trials.append({
+                        "trial_id": t.get("trial_id"),
+                        "artifact": t.get("artifact"),
+                        "full_diff_chars": t.get("full_diff_chars"),
+                        "truncated": t.get("truncated"),
+                        "role_verdicts": verdicts,
+                    })
+
+    outcomes = dict(Counter(e["outcome"] for e in worker_events if e.get("outcome") is not None))
+    return {
+        "precheck": "trace",
+        "recent_worker_outcomes": outcomes,
+        "recent_worker_events": worker_events[-activity_sample:],
+        "recent_role_review_trials": trials[-ledger_sample:],
+    }
+
+
+def run_sentinel_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
+    """Security, public/private boundary hygiene, forbidden-repo touch, permission, and AI-PR audit."""
+    pc = patrol.precheck_config
+    commit_limit = int(pc.get("commit_limit", 8))
+    pr_limit = int(pc.get("pr_limit", 6))
+    include_gh = pc.get("include_github_prs", "auto")
+    gh_bin = str(pc.get("gh_bin", "gh"))
+    timeout_s = float(pc.get("git_timeout_s", 25.0))
+    leak_patterns: tuple[str, ...] = pc.get("leak_patterns", ())
+    exclude_paths: tuple[str, ...] = pc.get("leak_exclude_paths", ("tests/",))
+    perm_paths: tuple[Path, ...] = pc.get("permission_check_paths", ())
+    check_state_perms = bool(pc.get("check_state_path_permissions", True))
+    branch_prefixes: tuple[str, ...] = pc.get("agent_branch_prefixes", ("worker/",))
+    attr_markers: tuple[str, ...] = pc.get("ai_attribution_markers", DEFAULT_AI_ATTRIBUTION_MARKERS)
+
+    public_repos = tuple(r for r in patrol.repos if not _is_private_target(r, patrol.private_repos))
+    exclude_specs = [p if p.startswith(":!") else f":!{p}" for p in exclude_paths]
+    fixed_markers = [m for m in patrol.private_markers if len(m) >= 3]
+    compiled_leak_pats = [re.compile(p, re.IGNORECASE) for p in leak_patterns]
+    forbidden_tokens = tuple(
+        dict.fromkeys(
+            tok.lower()
+            for entry in cfg.forbidden_repos
+            for tok in (entry, entry.rsplit("/", 1)[-1])
+            if tok
+        )
+    )
+
+    recent_commits: dict[str, list[str]] = {}
+    private_leaks: dict[str, list[str]] = {}
+    forbidden_touches: dict[str, list[str]] = {}
+    recent_agent_prs: dict[str, list[dict[str, Any]]] = {}
+
+    for repo in public_repos:
+        local_dir = _is_local_git_repo(repo)
+        slug = _repo_display_slug(repo)
+        if local_dir is not None:
+            rc, out = _safe_git(local_dir, ["log", "-n", str(commit_limit), "--oneline"], timeout_s=timeout_s)
+            recent_commits[slug] = out.splitlines() if rc == 0 and out else []
+
+            leak_lines: list[str] = []
+            if fixed_markers:
+                grep_args = ["grep", "-inF"]
+                for marker in fixed_markers:
+                    grep_args.extend(["-e", marker])
+                grep_args.extend(["--", ".", *exclude_specs])
+                rc_f, out_f = _safe_git(local_dir, grep_args, timeout_s=timeout_s)
+                if rc_f == 0 and out_f:
+                    leak_lines.extend(out_f.splitlines())
+            if leak_patterns:
+                grep_args = ["grep", "-inE"]
+                for pat in leak_patterns:
+                    grep_args.extend(["-e", pat])
+                grep_args.extend(["--", ".", *exclude_specs])
+                rc_e, out_e = _safe_git(local_dir, grep_args, timeout_s=timeout_s)
+                if rc_e == 0 and out_e:
+                    leak_lines.extend(out_e.splitlines())
+            sanitized_leaks: list[str] = []
+            for ln in dict.fromkeys(leak_lines):
+                cleaned = _sanitize_public_text(ln, patrol.private_markers)
+                for pat_re in compiled_leak_pats:
+                    cleaned = pat_re.sub("[redacted-private]", cleaned)
+                sanitized_leaks.append(cleaned)
+            private_leaks[slug] = sanitized_leaks[:15]
+
+            rc_t, out_t = _safe_git(local_dir, ["log", "-n", "10", "--name-only", "--pretty=format:"], timeout_s=timeout_s)
+            touches = (
+                sorted({
+                    ln.strip()
+                    for ln in out_t.splitlines()
+                    if ln.strip() and any(tok in ln.lower() for tok in forbidden_tokens)
+                })[:10]
+                if rc_t == 0 and out_t
+                else []
+            )
+            forbidden_touches[slug] = touches
+
+        gh_slug = _should_query_github(repo, local_dir, include_gh)
+        if gh_slug and gh_slug not in recent_agent_prs:
+            prs = _gh_pr_list(
+                gh_bin, gh_slug, state="all", limit=pr_limit, fields="number,state,headRefName,title,body", timeout_s=timeout_s
+            )
+            recent_agent_prs[gh_slug] = [
+                {
+                    "number": p.get("number"),
+                    "state": p.get("state"),
+                    "branch": p.get("headRefName"),
+                    "has_ai_attribution": any(m in (p.get("body") or "") for m in attr_markers),
+                }
+                for p in prs
+                if any(str(p.get("headRefName") or "").startswith(pref) for pref in branch_prefixes)
+            ]
+
+    audit_targets = list(perm_paths)
+    if check_state_perms and cfg.state_path.exists():
+        audit_targets.append(cfg.state_path)
+
+    return {
+        "precheck": "sentinel",
+        "recent_commits": recent_commits,
+        "public_repo_private_leaks": private_leaks,
+        "recent_forbidden_repo_touches": forbidden_touches,
+        "non_0600_config_or_state_files": _audit_permissions(tuple(audit_targets)),
+        "recent_agent_prs": recent_agent_prs,
+    }
+
+
+_PRECHECK_DISPATCH = {
+    "drift": run_drift_precheck,
+    "craft": run_craft_precheck,
+    "trace": run_trace_precheck,
+    "sentinel": run_sentinel_precheck,
+}
+
+
+def run_builtin_precheck(
+    cfg: PatrolConfig,
+    patrol: PatrolSpec,
+    kind: str | None = None,
+) -> dict[str, Any]:
+    """Dispatch one of the built-in council patrol prechecks (drift, craft, trace, sentinel)."""
+    selected = (kind if kind is not None else patrol.precheck).strip()
+    fn = _PRECHECK_DISPATCH.get(selected)
+    if fn is None:
+        raise ValueError(f"unknown built-in precheck {selected!r} (expected one of {sorted(BUILTIN_PRECHECKS)})")
+    return fn(cfg, patrol)

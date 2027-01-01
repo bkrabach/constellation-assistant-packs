@@ -1320,3 +1320,57 @@ def patrol_reset_cmd(base_config: Path, overlay: Path | None, patrol_id: str | N
     else:
         for row in rows:
             click.echo(f"  [RESET] {row['id']:18s} interval={row['current_interval_hours']:g}h")
+
+
+@patrol.command("precheck")
+@click.argument("base_config", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--overlay", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional private/local overlay TOML.")
+@click.option("--patrol", "patrol_id", default=None, help="Run precheck only for this patrol ID.")
+@click.option("--kind", type=click.Choice(["drift", "craft", "trace", "sentinel"]), default=None, help="Override built-in precheck kind.")
+def patrol_precheck_cmd(
+    base_config: Path,
+    overlay: Path | None,
+    patrol_id: str | None,
+    kind: str | None,
+) -> None:
+    """Run read-only council patrol precheck(s) and print structured JSON output."""
+    from .patrols import PatrolConfigError, run_patrol_precheck
+
+    cfg = _load_patrol(base_config, overlay)
+    try:
+        results = run_patrol_precheck(cfg, patrol_id=patrol_id, kind=kind)
+    except PatrolConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+    payload = results[patrol_id] if patrol_id is not None else results
+    click.echo(json.dumps(payload, indent=2))
+
+
+@patrol.command("vigil-run")
+@click.option("--vigil-home", type=click.Path(path_type=Path), required=True, help="Vigil home directory for the target role mind.")
+@click.option("--workdir", type=click.Path(path_type=Path), default=None, help="Working directory passed to Vigil ACP session/new.")
+@click.option("--vigil-bin", default="", help="Optional explicit Vigil CLI executable path.")
+@click.option("--fallback-vigil-bin", default="", help="Optional fallback Vigil executable if <vigil-home>/venv/bin/vigil is absent.")
+@click.option("--timeout", "timeout_s", type=float, default=600.0, show_default=True, help="Maximum seconds for the bounded ACP turn.")
+def patrol_vigil_run_cmd(
+    vigil_home: Path,
+    workdir: Path | None,
+    vigil_bin: str,
+    fallback_vigil_bin: str,
+    timeout_s: float,
+) -> None:
+    """Run one bounded read-only patrol prompt from stdin against a Vigil mind over ACP stdio."""
+    from .patrols import PatrolConfigError, PatrolError, run_vigil_prompt
+
+    prompt = sys.stdin.read()
+    try:
+        reply = run_vigil_prompt(
+            prompt,
+            vigil_home=vigil_home,
+            workdir=workdir,
+            vigil_bin=vigil_bin,
+            fallback_vigil_bin=fallback_vigil_bin,
+            timeout_s=timeout_s,
+        )
+    except (PatrolError, PatrolConfigError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(reply)
