@@ -1315,13 +1315,14 @@ def _commit_exists(repo: str, sha: str) -> bool:
 
 
 def _inspect_remote_refs(
-    repo: str, push_url: str, branch: str, push_env: dict[str, str], custody: subprocess.Popen | None,
+    repo: str, push_url: str, branch: str | None, push_env: dict[str, str], custody: subprocess.Popen | None,
 ) -> tuple[str, str, str]:
     """Return ``(base_branch, remote_base_sha, remote_branch_sha)`` in one ``ls-remote`` lookup."""
-    remote_ref = f"refs/heads/{branch}"
+    remote_ref = f"refs/heads/{branch}" if branch else ""
 
     def query() -> tuple[str, str, str]:
-        argv = _git_prefix("-C", repo, "ls-remote", "--symref", push_url, "HEAD", remote_ref)
+        refs = ("HEAD", remote_ref) if remote_ref else ("HEAD",)
+        argv = _git_prefix("-C", repo, "ls-remote", "--symref", push_url, *refs)
         rc, stdout, stderr = _run_interruptible(
             argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
         )
@@ -1335,7 +1336,7 @@ def _inspect_remote_refs(
                 candidate = line.split("\t", 1)[0].strip()
                 if SHA_RE.fullmatch(candidate):
                     base_sha = candidate
-            elif line.endswith(f"\t{remote_ref}"):
+            elif remote_ref and line.endswith(f"\t{remote_ref}"):
                 candidate = line.split("\t", 1)[0].strip()
                 if SHA_RE.fullmatch(candidate):
                     branch_sha = candidate
@@ -1796,9 +1797,8 @@ def _close_mismatched_pr(
 def _confirmed_pr_mismatch(entry: dict, head: str, check_pr_refs) -> tuple[str, bool]:
     """Return ``(mismatch_reason, indeterminate)`` for an attributed PR entry."""
     head_oid = entry.get("headRefOid")
-    if not isinstance(head_oid, str) or not SHA_RE.fullmatch(head_oid):
-        return "PR metadata is missing a valid headRefOid", True
-    if head_oid != head:
+    missing_head_oid = not isinstance(head_oid, str) or not SHA_RE.fullmatch(head_oid)
+    if not missing_head_oid and head_oid != head:
         return "PR headRefOid did not match reviewed commit", False
     try:
         check_pr_refs()
@@ -1806,6 +1806,8 @@ def _confirmed_pr_mismatch(entry: dict, head: str, check_pr_refs) -> tuple[str, 
         return str(exc), False
     except WorkerError as exc:
         return str(exc), True
+    if missing_head_oid:
+        return "PR metadata is missing a valid headRefOid", True
     return "", False
 
 
@@ -1937,7 +1939,7 @@ def open_pull_request(
         raise WorkerError("origin repository identity changed during worker execution")
 
     push_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    base_branch, remote_base_sha, remote_branch_sha = _inspect_remote_refs(repo, push_url, branch, push_env, custody)
+    base_branch, remote_base_sha, _ = _inspect_remote_refs(repo, push_url, None, push_env, custody)
     if branch == base_branch:
         raise WorkerError(f"refusing to push directly to remote default branch {base_branch}")
     if not _is_ancestor(repo, base, remote_base_sha):
@@ -1947,10 +1949,6 @@ def open_pull_request(
     if _git("-C", repo, "merge-base", "--all", head, remote_base_sha).splitlines() != [base]:
         raise WorkerError(
             f"PR merge-base with remote {base_branch} does not match reviewed base {base[:12]}; refusing to publish unreviewed diff"
-        )
-    if remote_branch_sha and remote_branch_sha != head:
-        raise WorkerError(
-            f"remote branch {branch} already exists at {remote_branch_sha[:12]}; refusing to overwrite"
         )
 
     attempt_marker = f"<!-- agent-pack-pr-attempt: {secrets.token_hex(16)} -->"
@@ -1977,8 +1975,21 @@ def open_pull_request(
     check_pr_refs = lambda: _verify_live_refs(
         repo, push_url, branch, base_branch, base, head, push_env, custody, require_branch=True, check_default_head=False,
     )
-    # Revalidate live base merge-base and canonical identity/visibility immediately before push.
-    _verify_live_refs(repo, push_url, branch, base_branch, base, head, push_env, custody, require_branch=False)
+    # Revalidate live base merge-base, check remote feature branch (only after branch name passes boundary checks),
+    # and revalidate canonical identity/visibility immediately before push.
+    cur_base_branch, cur_base_sha, remote_branch_sha = _inspect_remote_refs(repo, push_url, branch, push_env, custody)
+    if remote_branch_sha and remote_branch_sha != head:
+        raise WorkerError(
+            f"remote branch {branch} already exists at {remote_branch_sha[:12]}; refusing to overwrite"
+        )
+    if (
+        cur_base_branch != base_branch
+        or not _is_ancestor(repo, base, cur_base_sha)
+        or _git("-C", repo, "merge-base", "--all", head, cur_base_sha).splitlines() != [base]
+    ):
+        raise WorkerError(
+            f"PR merge-base with remote {cur_base_branch or base_branch} changed before push; refusing to publish unreviewed diff"
+        )
     _assert_repo_unchanged(cfg, route.repo_path, gh_repo, repo_id, is_private, custody, "before push")
 
     remote_ref = f"refs/heads/{branch}"

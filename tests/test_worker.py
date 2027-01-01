@@ -1302,27 +1302,44 @@ else:
         self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
         self.assertIn("manual reconciliation required", record["pr_error"])
         self.assertEqual(json.loads((self.root / "gh_state.json").read_text()).get("closed_urls", []), [])
-        # 6. Confirmed feature-branch advance post-create closes attributed PR even if base ref is simultaneously missing.
-        created_seen = False
-        def advance_branch_and_drop_base(argv, **kwargs):
-            nonlocal created_seen
-            res = real_run(argv, **kwargs)
-            if len(argv) >= 3 and argv[1:3] == ["pr", "create"]:
-                created_seen = True
-            elif created_seen and argv[0] == "git" and "ls-remote" in argv:
-                branch_ref = next(a for a in argv if a.startswith("refs/heads/worker/"))
-                return (0, f"{'f' * 40}\t{branch_ref}\n", "")
-            return res
-        self.queue({"title": "Confirmed head advance with missing base"})
-        self.behave(shell="echo adv > adv.txt && git add adv.txt && git commit -qm adv", reply="Done.")
-        self.gh_state(create_output="https://github.com/example/project/pull/952\n")
-        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=advance_branch_and_drop_base):
-            record = self.run_once(gh_bin=str(self.gh), route=route)
-        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
-        self.assertEqual(
-            json.loads((self.root / "gh_state.json").read_text()).get("closed_urls", []),
-            ["https://github.com/example/project/pull/952"],
-        )
+        # 6. Confirmed feature-branch advance or merge-base change post-create closes attributed PR
+        #    even if base ref is simultaneously missing OR gh pr view persistently omits headRefOid.
+        for label, view_ov, fake_ls_mode, url_num in (
+            ("confirmed head advance with missing base", {}, "advance_drop_base", 952),
+            ("missing headRefOid + confirmed head advance", {"headRefOid": "$DELETE"}, "advance_head", 953),
+            ("missing headRefOid + confirmed merge-base change", {"headRefOid": "$DELETE"}, "advance_base", 954),
+        ):
+            with self.subTest(label):
+                created_seen = False
+                def mutate_live_refs(argv, **kwargs):
+                    nonlocal created_seen
+                    res = real_run(argv, **kwargs)
+                    if len(argv) >= 3 and argv[1:3] == ["pr", "create"]:
+                        created_seen = True
+                        if fake_ls_mode == "advance_base":
+                            pushed = git(origin, "rev-parse", f"refs/heads/{record_branch[0]}")
+                            git(origin, "update-ref", "refs/heads/main", git(origin, "rev-parse", f"{pushed}^"))
+                    elif argv[0] == "git" and "push" in argv:
+                        ref_arg = next(a for a in argv if ":refs/heads/" in a)
+                        record_branch[0] = ref_arg.split(":refs/heads/", 1)[1]
+                    elif created_seen and argv[0] == "git" and "ls-remote" in argv:
+                        branch_ref = next(a for a in argv if a.startswith("refs/heads/worker/"))
+                        if fake_ls_mode == "advance_drop_base":
+                            return (0, f"{'f' * 40}\t{branch_ref}\n", "")
+                        if fake_ls_mode == "advance_head":
+                            main_sha = git(origin, "rev-parse", "refs/heads/main")
+                            return (0, f"{main_sha}\trefs/heads/main\n{'f' * 40}\t{branch_ref}\n", "")
+                    return res
+                record_branch = [""]
+                self.queue({"title": label})
+                self.behave(shell="echo s1 > s1.txt && git add s1.txt && git commit -qm s1 && echo s2 > s2.txt && git add s2.txt && git commit -qm s2", reply="Done.")
+                pr_url = f"https://github.com/example/project/pull/{url_num}"
+                self.gh_state(create_output=pr_url + "\n", view_override=view_ov, list_created_override=view_ov)
+                with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=mutate_live_refs):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+                self.assertEqual(json.loads((self.root / "gh_state.json").read_text()).get("closed_urls", []), [pr_url])
         # 7. Changing remote HEAD (default branch) after PR create while refs/heads/main is intact does NOT close the valid PR.
         git(origin, "update-ref", "refs/heads/release-next", self.head)
         flipped_head = False
@@ -1505,18 +1522,29 @@ else:
             ("public repo ending in -personal", {"title": "Sync acme/ops-personal"},
              "echo ok > ok.txt && git add ok.txt && git commit -qm ok",
              "github.com/example/ops-personal", {"isPrivate": False}, "private (-personal)"),
+            ("private branch prefix never sent in ls-remote", {"id": "ops-personal", "title": "Clean"},
+             "echo ok > ok.txt && git add ok.txt && git commit -qm ok",
+             "github.com/example/public-repo", {}, "private (-personal)"),
         ):
             with self.subTest(label):
                 self.queue(item)
                 self.behave(shell=shell, reply="Done.")
                 self.gh_state(repo_view=repo_ov)
-                with self.patch_origin_slug(origin, slug):
+                seen_git_argvs: list[list[str]] = []
+                real_run = worker._run_interruptible
+                def spy_run(argv, **kwargs):
+                    if argv and argv[0] == "git":
+                        seen_git_argvs.append(list(argv))
+                    return real_run(argv, **kwargs)
+                with self.patch_origin_slug(origin, slug), mock.patch.object(worker, "_run_interruptible", side_effect=spy_run):
                     record = self.run_once(gh_bin=str(self.gh), route=route)
                 self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
                 self.assertIn(expected_err, record["pr_error"])
                 self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
                 self.assertTrue(git(self.repo, "rev-parse", "--verify", f"refs/heads/{record['branch']}"))
+                if "branch prefix" in label:
+                    self.assertFalse(any("ops-personal" in arg for argv in seen_git_argvs for arg in argv))
         persisted = self.feed.read_text() + (self.root / "tracker.json").read_text()
         self.assertNotIn(secret_tok, persisted)
         self.assert_clean()
