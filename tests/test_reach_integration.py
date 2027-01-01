@@ -588,6 +588,78 @@ class ReachIntegrationTests(unittest.TestCase):
             self.assertIn("reach", state2["managed_services"])
             self.assertTrue((svc_dir / "agent-pack-clu-reach-mcp.service").is_file())
 
+    def test_indeterminate_service_probe_errors_retain_ownership_across_platforms(self) -> None:
+        from subprocess import CompletedProcess
+        from agent_pack.services import ServiceDef, reconcile_services
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sync_def = ServiceDef(
+                name="agent-pack-sync-clu",
+                macos_label="io.constellation.agent-pack-sync.clu",
+                argv=["/usr/bin/true"],
+                workdir=tmp,
+                env={},
+                log_dir=tmp,
+                log_prefix="sync",
+                interval_seconds=1800,
+            )
+            removed = {"reach": {"name": "agent-pack-clu-reach-mcp", "macos_label": "io.constellation.clu-reach-mcp"}}
+
+            # 1. macOS: launchctl bootout fails + launchctl print returns permission error -> retain ownership
+            mac_dir = tmp / "mac"
+            mac_dir.mkdir()
+            plist = mac_dir / "io.constellation.clu-reach-mcp.plist"
+            plist.write_bytes(b"plist")
+            with patch(
+                "agent_pack.services.subprocess.run",
+                return_value=CompletedProcess(args=[], returncode=1, stdout="", stderr="Permission denied"),
+            ):
+                failed = reconcile_services(
+                    "macos", {}, sync_def, set(), mac_dir, True,
+                    lambda p, d, m: False, [], [], [], removed_services=removed,
+                )
+            self.assertIn("reach", failed)
+            self.assertTrue(plist.is_file())
+
+            # 2. Linux: systemctl disable fails + systemctl show returns D-Bus error -> retain ownership
+            lin_dir = tmp / "lin"
+            lin_dir.mkdir()
+            unit = lin_dir / "agent-pack-clu-reach-mcp.service"
+            unit.write_text("[Unit]\n", encoding="utf-8")
+            with (
+                patch("agent_pack.services._systemd_user_available", return_value=True),
+                patch(
+                    "agent_pack.services.subprocess.run",
+                    return_value=CompletedProcess(args=[], returncode=1, stdout="", stderr="Failed to connect to bus"),
+                ),
+            ):
+                failed = reconcile_services(
+                    "linux", {}, sync_def, set(), lin_dir, True,
+                    lambda p, d, m: False, [], [], [], removed_services=removed,
+                )
+            self.assertIn("reach", failed)
+            self.assertTrue(unit.is_file())
+
+            # 3. Windows: schtasks /Delete fails + /Query returns access denied -> retain ownership
+            win_dir = tmp / "win"
+            win_dir.mkdir()
+            cmd = win_dir / "agent-pack-clu-reach-mcp.cmd"
+            cmd.write_text("@echo off\n", encoding="utf-8")
+            with (
+                patch("agent_pack.services.shutil.which", return_value="schtasks"),
+                patch(
+                    "agent_pack.services.subprocess.run",
+                    return_value=CompletedProcess(args=[], returncode=1, stdout="", stderr="ERROR: Access is denied."),
+                ),
+            ):
+                failed = reconcile_services(
+                    "windows", {}, sync_def, set(), win_dir, True,
+                    lambda p, d, m: False, [], [], [], removed_services=removed,
+                )
+            self.assertIn("reach", failed)
+            self.assertTrue(cmd.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -142,20 +142,28 @@ def to_windows_cmd(svc: ServiceDef) -> str:
 
 
 def _unload_launch_agent(label: str, plist_path: Path) -> bool:
-    """Unload a launchd agent and remove its plist. Return True if absent/removed, False if still loaded."""
+    """Unload a launchd agent and remove its plist.
+
+    Return True only on successful bootout or confirmed absence ('Could not find service');
+    indeterminate launchctl errors return False so ownership is retained for retry.
+    """
     uid = os.getuid()
     bootout = subprocess.run(
         ["launchctl", "bootout", f"gui/{uid}/{label}"],
         check=False,
         capture_output=True,
+        text=True,
     )
     if bootout.returncode != 0:
         probe = subprocess.run(
             ["launchctl", "print", f"gui/{uid}/{label}"],
             check=False,
             capture_output=True,
+            text=True,
         )
-        if probe.returncode == 0:
+        probe_msg = f"{probe.stdout}\n{probe.stderr}".lower()
+        confirmed_absent = probe.returncode != 0 and "could not find service" in probe_msg
+        if not confirmed_absent:
             return False
     if plist_path.is_file():
         plist_path.unlink(missing_ok=True)
@@ -235,11 +243,27 @@ def _reconcile_linux(
                 failed_removals.add(sid)
                 notes.append(f"Deferred removal of {unit}: systemd --user is not available.")
                 continue
-            stop = subprocess.run(["systemctl", "--user", "disable", "--now", unit], check=False, capture_output=True)
+            stop = subprocess.run(
+                ["systemctl", "--user", "disable", "--now", unit],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
             if stop.returncode != 0:
-                active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=False, capture_output=True)
-                enabled = subprocess.run(["systemctl", "--user", "is-enabled", "--quiet", unit], check=False, capture_output=True)
-                if active.returncode == 0 or enabled.returncode == 0:
+                show = subprocess.run(
+                    ["systemctl", "--user", "show", "-p", "LoadState", "-p", "ActiveState", "--value", unit],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                lines = [ln.strip().lower() for ln in show.stdout.splitlines() if ln.strip()]
+                confirmed_absent = (
+                    show.returncode == 0
+                    and len(lines) >= 2
+                    and lines[0] == "not-found"
+                    and lines[1] in ("inactive", "failed")
+                )
+                if not confirmed_absent:
                     failed_removals.add(sid)
                     notes.append(f"Failed to stop/disable removed service {unit}; will retry on next sync.")
                     continue
@@ -308,11 +332,25 @@ def _reconcile_windows(
             if not has_schtasks:
                 failed_removals.add(sid)
                 continue
-            subprocess.run(["schtasks", "/End", "/TN", tname], check=False, capture_output=True)
-            deleted = subprocess.run(["schtasks", "/Delete", "/TN", tname, "/F"], check=False, capture_output=True)
+            subprocess.run(["schtasks", "/End", "/TN", tname], check=False, capture_output=True, text=True)
+            deleted = subprocess.run(
+                ["schtasks", "/Delete", "/TN", tname, "/F"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
             if deleted.returncode != 0:
-                query = subprocess.run(["schtasks", "/Query", "/TN", tname], check=False, capture_output=True)
-                if query.returncode == 0:
+                query = subprocess.run(
+                    ["schtasks", "/Query", "/TN", tname],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                qmsg = f"{query.stdout}\n{query.stderr}".lower()
+                confirmed_absent = query.returncode != 0 and (
+                    "cannot find" in qmsg or "does not exist" in qmsg
+                )
+                if not confirmed_absent:
                     failed_removals.add(sid)
                     continue
         if cpath.is_file():
