@@ -1025,6 +1025,65 @@ elif args[0] == "add":
             self.assertEqual(r0.name if r0 else None, "packs")
             self.assertEqual(r1.name if r1 else None, "web")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX file mode semantics")
+    def test_file_lock_enforces_0600_for_new_and_preexisting_permissive_lock_files(self) -> None:
+        from agent_pack import patrols
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old_umask = os.umask(0o002)
+            try:
+                # 1) Direct _file_lock: newly created lock file gets 0600 despite permissive umask
+                new_lock = root / "direct-new.lock"
+                with patrols._file_lock(new_lock, nonblocking=True) as acquired:
+                    self.assertTrue(acquired)
+                    self.assertEqual(stat.S_IMODE(new_lock.stat().st_mode), 0o600)
+                    # Contention check still works while held
+                    with patrols._file_lock(new_lock, nonblocking=True) as second:
+                        self.assertFalse(second)
+                self.assertEqual(stat.S_IMODE(new_lock.stat().st_mode), 0o600)
+
+                # 2) Direct _file_lock: pre-existing 0664 lock file is tightened via fchmod to 0600
+                permissive_lock = root / "direct-existing.lock"
+                permissive_lock.write_bytes(b"")
+                os.chmod(permissive_lock, 0o664)
+                self.assertEqual(stat.S_IMODE(permissive_lock.stat().st_mode), 0o664)
+                with patrols._file_lock(permissive_lock, nonblocking=False) as acquired:
+                    self.assertTrue(acquired)
+                    self.assertEqual(stat.S_IMODE(permissive_lock.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(permissive_lock.stat().st_mode), 0o600)
+
+                # 3) End-to-end run_patrol & _update_patrol_state: newly created run & state locks are 0600
+                overlay, _, _, _, _ = self._setup_env(root)
+                cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+                patrol = next(p for p in cfg.patrols if p.id == "simplifier-craft")
+                state_lock = cfg.state_path.with_suffix(cfg.state_path.suffix + ".lock")
+                run_lock = cfg.state_path.parent / f".{cfg.state_path.name}.{patrol.id}.run.lock"
+
+                rec = patrols.run_patrol(cfg, patrol, force=True)
+                self.assertEqual(rec["outcome"], "completed")
+                self.assertEqual(stat.S_IMODE(run_lock.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(state_lock.stat().st_mode), 0o600)
+
+                # 4) Pre-existing 0664 run & state lock files are tightened to 0600 by run_patrol
+                os.chmod(run_lock, 0o664)
+                os.chmod(state_lock, 0o664)
+                self.assertEqual(stat.S_IMODE(run_lock.stat().st_mode), 0o664)
+                self.assertEqual(stat.S_IMODE(state_lock.stat().st_mode), 0o664)
+
+                rec2 = patrols.run_patrol(cfg, patrol, force=True)
+                self.assertEqual(rec2["outcome"], "completed")
+                self.assertEqual(stat.S_IMODE(run_lock.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(state_lock.stat().st_mode), 0o600)
+
+                # 5) Pre-existing 0664 state lock file is tightened to 0600 by _update_patrol_state directly
+                os.chmod(state_lock, 0o664)
+                self.assertEqual(stat.S_IMODE(state_lock.stat().st_mode), 0o664)
+                patrols._update_patrol_state(cfg, patrol.id, lambda cur: cur)
+                self.assertEqual(stat.S_IMODE(state_lock.stat().st_mode), 0o600)
+            finally:
+                os.umask(old_umask)
+
 
 if __name__ == "__main__":
     unittest.main()
