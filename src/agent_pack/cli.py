@@ -1229,3 +1229,94 @@ def worker_run(config_path: Path, once: bool, max_items: int | None) -> None:
         click.echo(json.dumps(records[0] if records else {"outcome": "idle"}, indent=2))
         if records and not succeeded(records[0]):
             raise click.exceptions.Exit(1)
+
+
+@main.group()
+def patrol() -> None:
+    """Inspect, run, and reset adaptive-backoff proactive council patrols."""
+
+
+def _load_patrol(base_config: Path, overlay: Path | None):
+    from .patrols import PatrolConfigError, load_patrol_config
+
+    try:
+        return load_patrol_config(base_config, overlay)
+    except PatrolConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@patrol.command("status")
+@click.argument("base_config", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--overlay", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional private/local overlay TOML.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON status.")
+def patrol_status_cmd(base_config: Path, overlay: Path | None, as_json: bool) -> None:
+    """Show each patrol's adaptive backoff interval, last run, next due time, and repo change status."""
+    from .patrols import patrol_status
+
+    cfg = _load_patrol(base_config, overlay)
+    rows = patrol_status(cfg)
+    if as_json:
+        click.echo(json.dumps(rows, indent=2))
+        return
+    for row in rows:
+        flag = "DUE" if row["due"] else "WAIT"
+        chg = " repo-changed" if row["repo_changed"] else ""
+        click.echo(
+            f"  [{flag:4s}] {row['id']:18s} interval={row['current_interval_hours']:g}h "
+            f"last={row['last_run_at'] or 'never'} next={row['next_due_at']} ({row['reason']}{chg})"
+        )
+
+
+@patrol.command("run")
+@click.argument("base_config", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--overlay", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional private/local overlay TOML.")
+@click.option("--patrol", "patrol_id", default=None, help="Run only this patrol ID.")
+@click.option("--force", is_flag=True, help="Run even if not yet due according to adaptive backoff.")
+@click.option("--dry-run", is_flag=True, help="Evaluate and invoke runner without filing items, notifying, or mutating state.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON run report.")
+def patrol_run_cmd(
+    base_config: Path,
+    overlay: Path | None,
+    patrol_id: str | None,
+    force: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> None:
+    """Evaluate due patrols and run them with busy-skip, dedup, and boundary guardrails."""
+    from .patrols import PatrolConfigError, run_patrols
+
+    cfg = _load_patrol(base_config, overlay)
+    try:
+        records = run_patrols(cfg, patrol_id=patrol_id, force=force, dry_run=dry_run)
+    except PatrolConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps(records, indent=2))
+    else:
+        for rec in records:
+            extra = f" next={rec['next_interval_hours']:g}h" if "next_interval_hours" in rec else ""
+            err = f" error={rec['error']}" if "error" in rec else ""
+            click.echo(f"  [{rec['outcome']:16s}] {rec['id']:18s} filed={rec.get('filed_count', 0)}{extra}{err}")
+    if any(rec.get("outcome") in ("error", "partial_failure") for rec in records):
+        raise click.exceptions.Exit(1)
+
+
+@patrol.command("reset")
+@click.argument("base_config", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--overlay", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional private/local overlay TOML.")
+@click.option("--patrol", "patrol_id", default=None, help="Reset only this patrol ID.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON result.")
+def patrol_reset_cmd(base_config: Path, overlay: Path | None, patrol_id: str | None, as_json: bool) -> None:
+    """Reset patrol backoff interval back to base_interval_hours."""
+    from .patrols import PatrolConfigError, reset_patrols
+
+    cfg = _load_patrol(base_config, overlay)
+    try:
+        rows = reset_patrols(cfg, patrol_id=patrol_id)
+    except PatrolConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps(rows, indent=2))
+    else:
+        for row in rows:
+            click.echo(f"  [RESET] {row['id']:18s} interval={row['current_interval_hours']:g}h")

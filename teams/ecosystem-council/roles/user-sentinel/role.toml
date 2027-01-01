@@ -5,6 +5,7 @@ mission = "Fight for the human user by watching the other AIs for reward-hacking
 routing_role = "security-audit"
 charter_contracts = [
   "user-first-and-ai-integrity.v1.md",
+  "public-base-private-overlay.v1.md",
 ]
 checked_by = ["intent-steward"]
 powers = [

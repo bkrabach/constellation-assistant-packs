@@ -1,0 +1,118 @@
+# Public Base Configuration for Adaptive-Backoff Council Patrols
+#
+# This file is strictly generic (see charter/contracts/public-base-private-overlay.v1.md).
+# Supply local repository paths, private personas/prompt overlays, notification commands,
+# and host-specific prechecks via a separate local overlay TOML:
+#
+#   agent-pack patrol run teams/ecosystem-council/patrols.base.toml --overlay /path/to/patrols.overlay.toml
+
+schema = 1
+project = "ecosystem_council"
+work_tracker_bin = "amplifier-work-tracker"
+amplifier_bin = "amplifier-unified"
+state_path = "~/.local/share/agent-pack/patrol-state.json"
+
+base_interval_hours = 4.0
+backoff_step_hours = 2.0
+max_interval_hours = 24.0
+max_items_per_run = 2
+busy_queue_threshold = 4
+timeout_s = 600.0
+
+forbidden_repos = [
+  "amplifier-core",
+  "microsoft/amplifier-core",
+]
+
+[[patrols]]
+id = "simplifier-craft"
+role = "simplifier-craft"
+title_prefix = "[Patrol][Craft]"
+repos = []
+reference_files = [
+  "charter/references/performance-engineering.md",
+  "charter/contracts/minimalism-and-craft.v1.md",
+  "charter/contracts/public-base-private-overlay.v1.md",
+]
+prompt = """
+Audit the watched repositories and any live profiling precheck output through the
+`simplifier-craft` lens:
+- Apply `charter/references/performance-engineering.md` (§1–§9): `O(active)` vs
+  `O(history)` scaling, zero-work idleness, event-loop protection, SQLite/WAL
+  physics, simplify-before-caching, and mechanical test pinning.
+- Hunt for duplicated code paths, orphaned helpers, unretired workarounds, slow
+  or vacuous tests, dependency/CVE drift, and private-overlay capabilities that
+  should be generalized and promoted upstream.
+- File only concrete, high-signal, evidence-backed work items with clear
+  Given/When/Then acceptance criteria. If nothing actionable is found, return an
+  empty `findings` array.
+"""
+
+[[patrols]]
+id = "user-sentinel"
+role = "user-sentinel"
+title_prefix = "[Patrol][Security]"
+repos = []
+reference_files = [
+  "charter/references/performance-engineering.md",
+  "charter/contracts/user-first-and-ai-integrity.v1.md",
+  "charter/contracts/public-base-private-overlay.v1.md",
+]
+prompt = """
+Audit the watched repositories and recent changes through the `user-sentinel`
+lens:
+- Check trust boundaries, secret/credential handling, AI identity attribution,
+  and strict public-base/private-overlay hygiene (zero private repo names,
+  personal paths, channel IDs, or persona leaks in public repos; overlays never
+  weaken constitutional safeguards).
+- Apply `charter/references/performance-engineering.md` §6 (all five fail-safe
+  cache rules: authoritative validation, every writer invalidates, never cache
+  uncommitted state, no mutable aliasing, strict memory bounds) and §8
+  (non-vacuous tests).
+- File only concrete, reproducible security, integrity, or test-validity
+  findings. If nothing actionable is found, return an empty `findings` array.
+"""
+
+[[patrols]]
+id = "intent-steward"
+role = "intent-steward"
+title_prefix = "[Patrol][Drift]"
+repos = []
+reference_files = [
+  "charter/VISION.md",
+  "charter/contracts/public-base-private-overlay.v1.md",
+  "charter/contracts/empirical-evolution-and-escalation.v1.md",
+]
+prompt = """
+Audit the watched repositories through the `intent-steward` lens:
+- Detect drift between `VISION.md`, charter contracts, docs, wire contracts,
+  and actual cross-repo implementation (for example, backend capabilities
+  shipped without client consumers, or parallel workarounds left unretired).
+- Identify reusable capabilities living in local overlays that should be
+  stripped of private specifics and promoted upstream into the public base.
+- Report exact locations, concrete failure or discrepancy, user consequence,
+  and smallest repair. If nothing actionable is found, return an empty
+  `findings` array.
+"""
+
+[[patrols]]
+id = "evolution-lab"
+role = "evolution-lab"
+title_prefix = "[Patrol][Lab]"
+repos = []
+reference_files = [
+  "charter/references/performance-engineering.md",
+  "charter/contracts/empirical-evolution-and-escalation.v1.md",
+  "charter/contracts/public-base-private-overlay.v1.md",
+]
+prompt = """
+Audit operational traces, recent review/worker logs, and external community or
+model developments through the `evolution-lab` lens:
+- Mine worker/review activity and codebase hotspots for recurring retries,
+  slow feedback loops, failure patterns, or unnecessary prompt/process drag.
+- Apply `charter/references/performance-engineering.md` §7 (telemetry blind
+  spots such as reaped-child I/O roll-up, mmap reads bypassing rchar, and
+  startup skew) and §9 (honest live before/after profiling).
+- Propose only concrete, measurable improvements backed by observed evidence.
+  If nothing actionable is found, return an empty `findings` array.
+"""

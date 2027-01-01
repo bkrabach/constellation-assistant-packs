@@ -6,6 +6,7 @@ routing_role = "reasoning"
 charter_contracts = [
   "empirical-evolution-and-escalation.v1.md",
   "minimalism-and-craft.v1.md",
+  "public-base-private-overlay.v1.md",
 ]
 checked_by = ["user-sentinel"]
 powers = [
