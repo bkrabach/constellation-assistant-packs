@@ -26,6 +26,7 @@ from .patrol_prechecks import (
     _git_origin_url,
     _is_private_target,
     _repo_display_slug,
+    _repo_private_entries,
     _resolve_argv,
     _resolve_path,
     _resolve_repo_list,
@@ -344,11 +345,17 @@ def load_patrol_config(base_path: str | Path, overlay_path: str | Path | None = 
     # Project-wide union of private markers across all patrols (plus overlay-only forbidden repos)
     top_repos = merged_top.get("repos", ())
     top_priv_repos = tuple(dict.fromkeys((*base_top.get("private_repos", ()), *ov_priv_repos)))
-    all_priv_entries: list[str] = [*top_priv_repos, *overlay_only_forbidden, *(r for r in top_repos if PRIVATE_SUFFIX_RE.search(r))]
+    all_priv_entries: list[str] = [
+        *(e for r in top_priv_repos for e in _repo_private_entries(r, explicit_private=True)),
+        *overlay_only_forbidden,
+        *(e for r in top_repos for e in _repo_private_entries(r)),
+    ]
     all_explicit_markers: list[str] = [*base_top.get("private_markers", ()), *ov_priv_markers]
     for p in merged_patrols.values():
-        all_priv_entries.extend(p.get("private_repos", ()))
-        all_priv_entries.extend(r for r in p.get("repos", ()) if PRIVATE_SUFFIX_RE.search(r))
+        for r in p.get("private_repos", ()):
+            all_priv_entries.extend(_repo_private_entries(r, explicit_private=True))
+        for r in p.get("repos", ()):
+            all_priv_entries.extend(_repo_private_entries(r))
         all_explicit_markers.extend(p.get("private_markers", ()))
     project_private_markers = _derive_private_markers(tuple(dict.fromkeys(all_priv_entries)), tuple(dict.fromkeys(all_explicit_markers)))
 
@@ -362,7 +369,11 @@ def load_patrol_config(base_path: str | Path, overlay_path: str | Path | None = 
         p_workdir = p.get("workdir", default_workdir)
         _check_path_not_in_forbidden_repo(p_workdir, forbidden, f"patrol {pid!r} workdir")
         repos = p["repos"] if "repos" in p else top_repos
-        priv_repos = tuple(dict.fromkeys((*top_priv_repos, *p.get("private_repos", ()), *(r for r in repos if PRIVATE_SUFFIX_RE.search(r)))))
+        priv_repos = tuple(dict.fromkeys((
+            *top_priv_repos,
+            *p.get("private_repos", ()),
+            *(e for r in repos for e in _repo_private_entries(r)),
+        )))
         runner = p.get("runner", merged_top.get("runner", "acp"))
         runner_cmd = p.get("runner_cmd", merged_top.get("runner_cmd", ()))
         raw_vigil_home = p.get("vigil_home", merged_top.get("vigil_home"))
@@ -777,7 +788,6 @@ def _run_acp_exchange(
     cwd: Path,
     prompt: str,
     timeout_s: float,
-    require_read_only_mode: bool,
     label: str = "ACP patrol",
     session_meta: dict[str, Any] | None = None,
 ) -> str:
@@ -845,18 +855,16 @@ def _run_acp_exchange(
             session = call(2, "session/new", session_params)
             session_id = session["sessionId"]
             modes = session.get("modes")
-            if isinstance(modes, dict):
-                current_mode = modes.get("currentModeId")
-                avail = {m.get("id") for m in (modes.get("availableModes") or []) if isinstance(m, dict)}
-                if current_mode != "read_only":
-                    if "read_only" in avail:
-                        set_res = call(3, "session/set_mode", {"sessionId": session_id, "modeId": "read_only"})
-                        if isinstance(set_res, dict) and set_res.get("currentModeId") not in (None, "read_only"):
-                            raise PatrolError(f"{label} server refused read_only mode (got {set_res.get('currentModeId')!r})")
-                    elif require_read_only_mode:
-                        raise PatrolError(f"{label} server does not offer read_only mode; refusing to run patrol")
-            elif require_read_only_mode:
+            if not isinstance(modes, dict):
                 raise PatrolError(f"{label} server offered no session modes; refusing to run without read_only")
+            current_mode = modes.get("currentModeId")
+            avail = {m.get("id") for m in (modes.get("availableModes") or []) if isinstance(m, dict)}
+            if current_mode != "read_only":
+                if "read_only" not in avail:
+                    raise PatrolError(f"{label} server does not offer read_only mode; refusing to run patrol")
+                set_res = call(3, "session/set_mode", {"sessionId": session_id, "modeId": "read_only"})
+                if isinstance(set_res, dict) and set_res.get("currentModeId") not in (None, "read_only"):
+                    raise PatrolError(f"{label} server refused read_only mode (got {set_res.get('currentModeId')!r})")
             call(4, "session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
         except Exception as exc:
             if session_id:
@@ -881,7 +889,6 @@ def _run_acp_prompt(cfg: PatrolConfig, patrol: PatrolSpec, prompt: str) -> str:
         cwd=patrol.workdir,
         prompt=prompt,
         timeout_s=patrol.timeout_s,
-        require_read_only_mode=True,
         label="ACP patrol",
         session_meta={"com.microsoft.amplifier.session": {"agentCreated": True}},
     )
@@ -928,7 +935,6 @@ def run_vigil_prompt(
         cwd=resolved_cwd,
         prompt=prompt,
         timeout_s=timeout_s,
-        require_read_only_mode=False,
         label="Vigil ACP patrol",
         session_meta=None,
     )

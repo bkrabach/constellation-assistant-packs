@@ -415,7 +415,7 @@ agent_branch_prefixes = ["worker/", "team/"]
             tracker = _make_fake_tracker(root / "tracker.py", db_path)
             log_file = root / "vigil-log.json"
 
-            # Fake Vigil ACP server without `modes` (matches minimal Vigil ACP) that also sends a permission request
+            # Fake Vigil ACP server advertising workspace + read_only modes that also sends a permission request
             fake_vigil = _write_script(
                 root / "fake-vigil.py",
                 f"""
@@ -429,9 +429,11 @@ for raw in sys.stdin:
     if method == "initialize":
         print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": 1}}}}), flush=True)
     elif method == "session/new":
-        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"sessionId": "v-sess-1"}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"sessionId": "v-sess-1", "modes": {{"currentModeId": "workspace", "availableModes": [{{"id": "workspace"}}, {{"id": "read_only"}}]}}}}}}), flush=True)
+    elif method == "session/set_mode":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"currentModeId": msg["params"]["modeId"]}}}}), flush=True)
     elif method == "session/prompt":
-        print(json.dumps({{"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {{"options": [{{"optionId": "deny_once", "kind": "reject_once"}}]}}}}) , flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {{"options": [{{"optionId": "deny_once", "kind": "reject_once"}}]}}}}), flush=True)
         perm = json.loads(sys.stdin.readline())
         log["perm_response"] = perm
         reply = json.dumps({{"summary": "Audited via Vigil.", "findings": [{{"title": "Trim duplicate precheck", "repo": "example/watched", "severity": "low", "description": "Found via built-in drift precheck.", "acceptance": "Given drift precheck, when run, then clean."}}]}})
@@ -488,6 +490,8 @@ include_github_prs = false
             self.assertEqual(log["argv"], ["acp", "--home", str(drift_home.resolve())])
             new_ev = next(e for e in log["events"] if e.get("method") == "session/new")
             self.assertEqual(new_ev["params"]["cwd"], str((root / "instances" / "intent-steward" / "workspace").resolve()))
+            set_mode_ev = next(e for e in log["events"] if e.get("method") == "session/set_mode")
+            self.assertEqual(set_mode_ev["params"]["modeId"], "read_only")
             self.assertEqual(log["perm_response"]["result"]["outcome"]["optionId"], "deny_once")
             prompt_ev = next(e for e in log["events"] if e.get("method") == "session/prompt")
             prompt_text = prompt_ev["params"]["prompt"][0]["text"]
@@ -562,6 +566,272 @@ for raw in sys.stdin:
             ov.write_text('[[patrols]]\nid = "user-sentinel"\n[patrols.precheck_config]\nleak_patterns = ["[unclosed"]\n', encoding="utf-8")
             with self.assertRaises(PatrolConfigError):
                 load_patrol_config(BASE_PATROLS_TOML, ov)
+
+    def test_vigil_runner_fails_closed_for_write_only_and_modeless_servers(self) -> None:
+        cases = [
+            ("modeless", '{"sessionId": "s1"}', None),
+            (
+                "write_only",
+                '{"sessionId": "s1", "modes": {"currentModeId": "write", "availableModes": [{"id": "write"}]}}',
+                None,
+            ),
+            (
+                "refused_set_mode",
+                '{"sessionId": "s1", "modes": {"currentModeId": "write", "availableModes": [{"id": "write"}, {"id": "read_only"}]}}',
+                '{"currentModeId": "write"}',
+            ),
+            (
+                "error_set_mode",
+                '{"sessionId": "s1", "modes": {"currentModeId": "write", "availableModes": [{"id": "write"}, {"id": "read_only"}]}}',
+                "ERROR",
+            ),
+        ]
+        for case_name, new_res_json, set_mode_reply in cases:
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                vigil_home = root / "vigil-home"
+                vigil_home.mkdir()
+                prompt_marker = root / "prompted.flag"
+                db_path = root / "tracker.json"
+                tracker = _make_fake_tracker(root / "tracker.py", db_path)
+                fake_vigil = _write_script(
+                    root / "fake-vigil.py",
+                    f"""
+import json, sys
+from pathlib import Path
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {new_res_json}}}), flush=True)
+    elif m == "session/set_mode":
+        if {set_mode_reply!r} == "ERROR":
+            print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "error": {{"code": -32000, "message": "denied"}}}}), flush=True)
+        elif {set_mode_reply!r} is not None:
+            print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": json.loads({set_mode_reply!r})}}), flush=True)
+    elif m == "session/prompt":
+        Path({str(prompt_marker)!r}).write_text("dispatched", encoding="utf-8")
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}}), flush=True)
+""",
+                )
+                with self.assertRaises(PatrolError):
+                    run_vigil_prompt("Audit", vigil_home=vigil_home, workdir=root, vigil_bin=str(fake_vigil))
+                self.assertFalse(prompt_marker.exists(), f"session/prompt was dispatched for {case_name}")
+
+                cli = CliRunner().invoke(
+                    cli_main,
+                    ["patrol", "vigil-run", "--vigil-home", str(vigil_home), "--workdir", str(root), "--vigil-bin", str(fake_vigil)],
+                    input="Audit",
+                )
+                self.assertNotEqual(cli.exit_code, 0)
+                self.assertFalse(prompt_marker.exists(), f"CLI dispatched session/prompt for {case_name}")
+
+                overlay = root / "overlay.toml"
+                overlay.write_text(
+                    f"""
+project = "demo_council"
+work_tracker_bin = {json.dumps(str(tracker))}
+state_path = {json.dumps(str(root / "state.json"))}
+runner = "vigil"
+vigil_home = {json.dumps(str(vigil_home))}
+vigil_bin = {json.dumps(str(fake_vigil))}
+""",
+                    encoding="utf-8",
+                )
+                cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+                rec = run_patrols(cfg, patrol_id="intent-steward", force=True)[0]
+                self.assertEqual(rec["outcome"], "error")
+                self.assertFalse(prompt_marker.exists(), f"run_patrols dispatched session/prompt for {case_name}")
+
+        # Positive check: server already starting in read_only mode succeeds without session/set_mode
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vigil_home = root / "vigil-home"
+            vigil_home.mkdir()
+            readonly_vigil = _write_script(
+                root / "ro-vigil.py",
+                """
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "s1", "modes": {"currentModeId": "read_only", "availableModes": [{"id": "read_only"}]}}}), flush=True)
+    elif m == "session/prompt":
+        reply = json.dumps({"summary": "Already read-only.", "findings": []})
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+""",
+            )
+            out = run_vigil_prompt("Audit", vigil_home=vigil_home, workdir=root, vigil_bin=str(readonly_vigil))
+            self.assertEqual(json.loads(out)["summary"], "Already read-only.")
+
+    def test_sentinel_excludes_neutral_local_checkout_with_personal_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub_repo = root / "public-app"
+            # Neutral local directory names whose Git origins are private
+            neutral_personal = root / "project"
+            neutral_listed = root / "workspace-ops"
+            priv_origin_slug = "example/project" + "-personal"
+            _init_repo(pub_repo, origin="https://github.com/example/public-app.git")
+            _init_repo(neutral_personal, origin=f"https://github.com/{priv_origin_slug}.git")
+            _init_repo(neutral_listed, origin="https://github.com/example/internal-ops.git")
+
+            _commit_file(neutral_personal, "src/notes.py", 'SECRET = "PrivateTokenXYZ"\n', "private commit")
+            _commit_file(neutral_personal, "docs/amplifier-core.md", "private touch\n", "private core note")
+            _commit_file(neutral_listed, "src/ops.py", 'SECRET = "PrivateTokenXYZ"\n', "listed private commit")
+
+            gh_queries = root / "gh-queries.log"
+            fake_gh = _write_script(
+                root / "fake-gh.py",
+                f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+repo = args[args.index("--repo") + 1] if "--repo" in args else ""
+with Path({str(gh_queries)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(repo + "\\n")
+data = {{
+    "example/public-app": [{{"number": 5, "state": "OPEN", "headRefName": "worker/item-5", "title": "Public", "body": "[Agent \\u00b7 AI]"}}],
+    {json.dumps(priv_origin_slug)}: [{{"number": 99, "state": "OPEN", "headRefName": "worker/priv", "title": "Private", "body": "secret"}}],
+    "example/internal-ops": [{{"number": 100, "state": "OPEN", "headRefName": "worker/ops", "title": "Ops", "body": "secret"}}],
+}}
+print(json.dumps(data.get(repo, [])))
+""",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+private_markers = ["PrivateTokenXYZ"]
+
+[[patrols]]
+id = "user-sentinel"
+repos = [{json.dumps(str(pub_repo))}, {json.dumps(str(neutral_personal))}, {json.dumps(str(neutral_listed))}]
+private_repos = ["example/internal-ops"]
+
+[patrols.precheck_config]
+gh_bin = {json.dumps(str(fake_gh))}
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            patrol = next(p for p in cfg.patrols if p.id == "user-sentinel")
+            res = run_sentinel_precheck(cfg, patrol)
+
+            for section in ("recent_commits", "public_repo_private_leaks", "recent_forbidden_repo_touches", "recent_agent_prs"):
+                self.assertEqual(list(res[section].keys()), ["example/public-app"], f"unexpected keys in {section}: {res[section]}")
+            self.assertNotIn(priv_origin_slug, json.dumps(res))
+            self.assertNotIn("example/internal-ops", json.dumps(res))
+            self.assertNotIn("PrivateTokenXYZ", json.dumps(res))
+
+            queried = [ln.strip() for ln in gh_queries.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(queried, ["example/public-app"])
+
+    def test_sentinel_cli_anchored_leak_pattern_never_discloses_matched_value(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub_repo = root / "public-app"
+            _init_repo(pub_repo, origin="https://github.com/example/public-app.git")
+            secret_url = "https://corp.internal/private/alpha_secret_99"
+            secret_num = "847291"
+            _commit_file(
+                pub_repo,
+                "src/config.py",
+                f"SECRET_ENDPOINT={secret_url}\nTOKEN_ID={secret_num}\nCLEAN_LINE=ok\n",
+                "add config",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+
+[[patrols]]
+id = "user-sentinel"
+repos = [{json.dumps(str(pub_repo))}]
+
+[patrols.precheck_config]
+include_github_prs = false
+leak_patterns = [
+  "^SECRET_ENDPOINT=https://[a-z0-9.-]+/private/[a-z0-9_]+$",
+  "^TOKEN_ID=\\\\d{{6}}$",
+]
+""",
+                encoding="utf-8",
+            )
+            cli = CliRunner().invoke(
+                cli_main,
+                ["patrol", "precheck", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "user-sentinel"],
+            )
+            self.assertEqual(cli.exit_code, 0, cli.output)
+            payload = json.loads(cli.output)
+            leaks = payload["public_repo_private_leaks"]["example/public-app"]
+            self.assertEqual(len(leaks), 2)
+            self.assertTrue(leaks[0].startswith("src/config.py:1:"))
+            self.assertTrue(leaks[1].startswith("src/config.py:2:"))
+            self.assertNotIn("alpha_secret_99", cli.output)
+            self.assertNotIn("corp.internal", cli.output)
+            self.assertNotIn(secret_num, cli.output)
+
+    def test_sentinel_detects_mandatory_personal_suffix_without_overlay_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub_repo = root / "public-app"
+            _init_repo(pub_repo, origin="https://github.com/example/public-app.git")
+            private_ref_dash = "alpha-vault" + "-personal"
+            private_ref_under = "beta_notes" + "_personal"
+            _commit_file(
+                pub_repo,
+                "src/links.py",
+                f'UPSTREAM = "https://github.com/example/{private_ref_dash}"\n'
+                'LABEL = "personalized greeting"\n'
+                f'MIRROR = "{private_ref_under}/docs"\n',
+                "add repo links",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+
+[[patrols]]
+id = "user-sentinel"
+repos = [{json.dumps(str(pub_repo))}]
+
+[patrols.precheck_config]
+include_github_prs = false
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            patrol = next(p for p in cfg.patrols if p.id == "user-sentinel")
+            self.assertEqual(patrol.private_markers, ())
+            self.assertNotIn("leak_patterns", patrol.precheck_config)
+
+            res = run_sentinel_precheck(cfg, patrol)
+            leaks = res["public_repo_private_leaks"]["example/public-app"]
+            self.assertEqual(len(leaks), 2)
+            self.assertTrue(leaks[0].startswith("src/links.py:1:"))
+            self.assertTrue(leaks[1].startswith("src/links.py:3:"))
+            self.assertNotIn(private_ref_dash, json.dumps(res))
+            self.assertNotIn(private_ref_under, json.dumps(res))
+
+            cli = CliRunner().invoke(
+                cli_main,
+                ["patrol", "precheck", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "user-sentinel"],
+            )
+            self.assertEqual(cli.exit_code, 0, cli.output)
+            self.assertEqual(len(json.loads(cli.output)["public_repo_private_leaks"]["example/public-app"]), 2)
+            self.assertNotIn(private_ref_dash, cli.output)
+            self.assertNotIn(private_ref_under, cli.output)
 
     def test_precheck_precedence_and_overlay_override_or_disable(self) -> None:
         with tempfile.TemporaryDirectory() as td:
