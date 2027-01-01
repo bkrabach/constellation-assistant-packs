@@ -76,6 +76,7 @@ def _write_local_toml(path: Path, data: dict) -> None:
         f'microsoft_personal = {"true" if integ.get("microsoft_personal") else "false"}',
         f'dev_relay = {"true" if integ.get("dev_relay") else "false"}',
         f'workiq = {"true" if integ["workiq"] else "false"}',
+        f'reach = {"true" if integ.get("reach") else "false"}',
         f'reach_browser = {"true" if integ["reach_browser"] else "false"}',
         f'team_pulse = {"true" if integ["team_pulse"] else "false"}',
         f'ado = {"true" if integ["ado"] else "false"}',
@@ -638,7 +639,8 @@ def microsoft_setup(
 @click.option("--google-workspace/--no-google-workspace", "google_workspace", default=None, help="Enable Google Workspace / Gmail.")
 @click.option("--microsoft-personal/--no-microsoft-personal", "microsoft_personal", default=None, help="Enable Personal Microsoft (consumers).")
 @click.option("--dev-relay/--no-dev-relay", "dev_relay", default=None, help="Enable Bot-to-Dev Worker Relay MCP.")
-@click.option("--reach/--no-reach", default=None, help="Enable guarded browser integration.")
+@click.option("--reach/--no-reach", default=None, help="Enable guarded browser integration (reach_browser).")
+@click.option("--full-reach/--no-full-reach", "full_reach", default=None, help="Enable full Amplifier Reach MCP integration (reach).")
 @click.option("--github/--no-github", default=None, help="Enable read-only GitHub integration.")
 @click.option("--approval-policy", type=click.Choice(["ask", "auto"]), default="ask", show_default=True, help="Tool write approval policy.")
 @click.option("--overwrite-config", is_flag=True, help="Overwrite an existing local.toml.")
@@ -663,6 +665,7 @@ def bootstrap(
     microsoft_personal: bool | None,
     dev_relay: bool | None,
     reach: bool | None,
+    full_reach: bool | None,
     github: bool | None,
     approval_policy: str,
     overwrite_config: bool,
@@ -680,6 +683,7 @@ def bootstrap(
             ("microsoft_personal", microsoft_personal),
             ("dev_relay", dev_relay),
             ("reach_browser", reach),
+            ("reach", full_reach),
             ("github", github),
         )
         if v is not None

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ipaddress
+import json
 from pathlib import Path
 import re
 import tomllib
@@ -372,6 +374,171 @@ def substitute_vars(text: str, variables: dict[str, str]) -> str:
 
 
 VALID_APPROVAL_POLICIES = ("auto", "ask")
+VALID_REACH_MODES = ("auto", "direct", "http-adapter")
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _is_loopback_http_url(raw_url: str) -> bool:
+    """Return True iff raw_url is a clean literal loopback HTTP URL accepted by AgentInstance."""
+    if _has_control_chars(raw_url) or any(ch.isspace() for ch in raw_url.strip()):
+        return False
+    parsed = urlparse(raw_url.strip())
+    if parsed.scheme != "http":
+        return False
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # Match Rust IpAddr::is_loopback(): IPv4 127.0.0.0/8 or IPv6 ::1 (reject IPv4-mapped ::ffff:127.0.0.1).
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip != ipaddress.IPv6Address("::1"):
+            return False
+    elif not ip.is_loopback:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port is None or (1 <= port <= 65535)
+
+
+def _redact_url_for_error(raw_url: str) -> str:
+    """Return a safe scheme/host summary without credentials, query strings, or token paths."""
+    parsed = urlparse(raw_url.strip())
+    if not parsed.scheme and not parsed.hostname:
+        return "<unparseable URL>"
+    host = parsed.hostname or "<no-host>"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return f"{parsed.scheme or '<no-scheme>'}://{host}{port}"
+
+
+def _is_absolute_link_path(raw: str) -> bool:
+    stripped = raw.strip()
+    if stripped.startswith(("~/", "~\\")):
+        return True
+    p = Path(stripped)
+    return p.is_absolute() or bool(re.match(r"^[A-Za-z]:[\\/]", stripped))
+
+
+def read_reach_link_file(link_path: Path) -> tuple[str, str]:
+    """Read and validate ``(url, token)`` from a Reach connection JSON file."""
+    try:
+        raw = json.loads(link_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"[integrations.reach_config] cannot read link_file {link_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"[integrations.reach_config] link_file {link_path} must contain a JSON object.")
+    raw_url = raw.get("url")
+    raw_token = raw.get("token")
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError(f"[integrations.reach_config] link_file {link_path} is missing a non-empty string 'url'.")
+    if not isinstance(raw_token, str) or not raw_token.strip():
+        raise ValueError(f"[integrations.reach_config] link_file {link_path} is missing a non-empty string 'token'.")
+    url = raw_url.strip()
+    token = raw_token.strip()
+    if _has_control_chars(url):
+        raise ValueError(f"[integrations.reach_config] link_file {link_path} contains control characters in 'url'.")
+    if _has_control_chars(token):
+        raise ValueError(f"[integrations.reach_config] link_file {link_path} contains control characters in 'token'.")
+    if len(f"Bearer {token}".encode("utf-8")) > 8192:
+        raise ValueError(f"[integrations.reach_config] token in {link_path} exceeds the 8 KiB header limit.")
+    return url, token
+
+
+def _reach_direct_mcp_url(base_url: str) -> str:
+    parsed = urlparse(base_url.strip())
+    host = parsed.hostname or ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    port_fmt = f":{parsed.port}" if parsed.port is not None else ""
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/mcp"):
+        path = f"{path}/mcp"
+    return f"{parsed.scheme}://{host_fmt}{port_fmt}{path}"
+
+
+def resolve_reach_spec(spec: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Resolve effective mode, endpoint URL, and validated settings for `[integrations] reach = true`."""
+    raw_mode = cfg.get("mode")
+    if raw_mode is not None and not isinstance(raw_mode, str):
+        raise ValueError(
+            f"Invalid [integrations.reach_config] mode {raw_mode!r}; expected one of: {', '.join(VALID_REACH_MODES)}."
+        )
+    mode = "auto" if raw_mode is None else raw_mode.strip().lower()
+    if mode not in VALID_REACH_MODES:
+        raise ValueError(
+            f"Invalid [integrations.reach_config] mode {raw_mode!r}; expected one of: {', '.join(VALID_REACH_MODES)}."
+        )
+
+    raw_port = cfg.get("port")
+    if isinstance(raw_port, bool):
+        raise ValueError(f"Invalid [integrations.reach_config] port {raw_port!r}; expected integer 1..65535.")
+    try:
+        port = int(spec.get("default_port") or 7335) if raw_port is None else int(raw_port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid [integrations.reach_config] port {raw_port!r}; expected integer 1..65535.") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid [integrations.reach_config] port {raw_port!r}; expected integer 1..65535.")
+
+    raw_link_val = cfg.get("link_file")
+    if raw_link_val is not None and not isinstance(raw_link_val, str):
+        raise ValueError("[integrations.reach_config] link_file must be a path string.")
+    raw_link = (raw_link_val or "").strip()
+    if not raw_link:
+        raise ValueError("[integrations.reach_config] link_file is required when reach = true.")
+    if _has_control_chars(raw_link):
+        raise ValueError("[integrations.reach_config] link_file must not contain control characters.")
+    if not _is_absolute_link_path(raw_link):
+        raise ValueError(
+            f"[integrations.reach_config] link_file must be an absolute path (or start with '~/'): {raw_link!r}"
+        )
+    link_path = Path(raw_link).expanduser()
+
+    link_url = ""
+    if link_path.is_dir():
+        raise ValueError(f"[integrations.reach_config] link_file must be a file, not a directory: {link_path}")
+    if link_path.is_file():
+        link_url, _ = read_reach_link_file(link_path)
+
+    if mode == "direct":
+        if not link_path.is_file():
+            raise ValueError(
+                f"[integrations.reach_config] mode = 'direct' requires an existing link_file ({link_path})."
+            )
+        if not _is_loopback_http_url(link_url):
+            raise ValueError(
+                f"[integrations.reach_config] mode = 'direct' requires a literal loopback http:// URL in {link_path} "
+                f"(got {_redact_url_for_error(link_url)}); use mode = 'auto' or 'http-adapter' for remote/TLS Reach links."
+            )
+        reach_mode = "direct"
+        endpoint_url = _reach_direct_mcp_url(link_url)
+    elif mode == "http-adapter":
+        reach_mode = "http-adapter"
+        endpoint_url = f"http://127.0.0.1:{port}/mcp"
+    else:
+        if link_url and _is_loopback_http_url(link_url):
+            reach_mode = "direct"
+            endpoint_url = _reach_direct_mcp_url(link_url)
+        else:
+            reach_mode = "http-adapter"
+            endpoint_url = f"http://127.0.0.1:{port}/mcp"
+
+    return {
+        **spec,
+        "connection_name": str(cfg.get("connection_name") or spec["connection_name"]),
+        "port": port,
+        "url": endpoint_url,
+        "reach_mode": reach_mode,
+        "link_file": str(link_path),
+        "user_config": cfg,
+    }
 
 
 def _validate_approval_policy(value: Any) -> str:
@@ -469,14 +636,17 @@ def render_pack(pack: LoadedPack, local: LocalConfig) -> RenderedPack:
     for sid, spec in pack.sidecars.items():
         if local.integration_enabled(sid):
             cfg = local.integration_config(sid)
-            port = int(cfg.get("port") or spec.get("default_port") or 0)
-            enabled_sidecars[sid] = {
-                **spec,
-                "connection_name": str(cfg.get("connection_name") or spec["connection_name"]),
-                "port": port,
-                "url": f"http://127.0.0.1:{port}/mcp",
-                "user_config": cfg,
-            }
+            if sid == "reach":
+                enabled_sidecars[sid] = resolve_reach_spec(spec, cfg)
+            else:
+                port = int(cfg.get("port") or spec.get("default_port") or 0)
+                enabled_sidecars[sid] = {
+                    **spec,
+                    "connection_name": str(cfg.get("connection_name") or spec["connection_name"]),
+                    "port": port,
+                    "url": f"http://127.0.0.1:{port}/mcp",
+                    "user_config": cfg,
+                }
 
     effective_policy, allowed_mcp_mutations, managed_sidecar_mutations = _resolve_policy_mutations(
         pack.policy, local.policy, enabled_sidecars
