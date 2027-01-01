@@ -1794,6 +1794,84 @@ else:
         with self.assertRaisesRegex(WorkerError, "secret material"):
             check("worker/interm-mod", step2_sha)
 
+    def test_auto_pr_modified_file_diff_personal_ref_scan(self) -> None:
+        # Commit a base file containing pre-existing synthetic -personal test fixtures (like unit test files).
+        base_fixture = (
+            "def test_private_boundary():\n"
+            "    slug = 'org/project-personal'\n"
+            "    alt = 'team_personal'\n"
+            "    # header marker\n"
+            "    return slug, alt\n"
+        )
+        (self.repo / "tests_private_fixture.py").write_text(base_fixture, encoding="utf-8")
+        git(self.repo, "add", "tests_private_fixture.py")
+        git(self.repo, "commit", "--quiet", "-m", "add pre-existing fixture")
+        base_sha = git(self.repo, "rev-parse", "HEAD")
+
+        def check(branch: str, head: str) -> None:
+            worker._check_publication_boundaries(
+                str(self.repo), "github.com/example/public-repo", is_private=False,
+                base=base_sha, head=head, item_id="demo-1", branch_prefix="worker/",
+                branch=branch, pr_title="Clean update", pr_body="Clean body",
+            )
+
+        def commit_on(branch: str, updates: dict[str, bytes], *, base: str = base_sha, msg: str = "edit") -> str:
+            git(self.repo, "checkout", "--quiet", "-B", branch, base)
+            for rel, raw in updates.items():
+                target = self.repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+                git(self.repo, "add", rel)
+            git(self.repo, "commit", "--quiet", "-m", msg)
+            sha = git(self.repo, "rev-parse", "HEAD")
+            git(self.repo, "checkout", "--quiet", "main")
+            return sha
+
+        # 1. Clean edits to an existing file with untouched synthetic -personal fixtures pass.
+        clean_edit = (
+            "# top clean comment\n"
+            + base_fixture.replace("    # header marker\n", "    # updated clean marker\n")
+            + "\ndef test_more_clean():\n    assert True\n"
+        )
+        clean_sha = commit_on("worker/personal-mod-clean", {"tests_private_fixture.py": clean_edit.encode("utf-8")})
+        check("worker/personal-mod-clean", clean_sha)
+
+        # 2. Introducing a new -personal reference in modified/new files, duplicating a line,
+        # rewriting as UTF-16LE, or naming it in commit message / file path are ALL still blocked.
+        cases = (
+            ("added personal line", {"tests_private_fixture.py": (base_fixture + "new = 'org/other-personal'\n").encode("utf-8")}, "edit"),
+            ("edited line to personal", {"tests_private_fixture.py": base_fixture.replace("# header marker", "x = 'ops_personal'").encode("utf-8")}, "edit"),
+            ("duplicated pre-existing personal line", {
+                "tests_private_fixture.py": base_fixture.replace(
+                    "    slug = 'org/project-personal'\n",
+                    "    slug = 'org/project-personal'\n    slug = 'org/project-personal'\n",
+                ).encode("utf-8"),
+            }, "edit"),
+            ("brand-new file with personal ref", {"new_file.py": base_fixture.encode("utf-8")}, "edit"),
+            ("modified file rewritten as utf16le", {"tests_private_fixture.py": base_fixture.encode("utf-16-le")}, "edit"),
+            ("commit message with personal ref", {"tests_private_fixture.py": clean_edit.encode("utf-8")}, "touch org/project-personal"),
+            ("file path with personal ref", {"docs/app-personal.txt": b"clean\n"}, "edit"),
+        )
+        for label, updates, msg in cases:
+            branch = f"worker/block-pers-{label.replace(' ', '-')}"
+            sha = commit_on(branch, updates, msg=msg)
+            with self.subTest(label), self.assertRaisesRegex(WorkerError, r"private \(-personal\)"):
+                check(branch, sha)
+
+        # 3. Copying an already-scanned modified blob into a brand-new file in a later commit must NOT bypass via cache.
+        copy_sha = commit_on("worker/personal-copy-after-mod", {"copied_fixture.py": clean_edit.encode("utf-8")}, base=clean_sha)
+        with self.assertRaisesRegex(WorkerError, r"private \(-personal\)"):
+            check("worker/personal-copy-after-mod", copy_sha)
+
+        # 4. Introducing -personal in an intermediate commit and removing it later is still caught.
+        step1_sha = commit_on(
+            "worker/personal-interm-mod",
+            {"tests_private_fixture.py": (base_fixture + "leak = 'org/temp-personal'\n").encode("utf-8")},
+        )
+        step2_sha = commit_on("worker/personal-interm-mod", {"tests_private_fixture.py": clean_edit.encode("utf-8")}, base=step1_sha)
+        with self.assertRaisesRegex(WorkerError, r"private \(-personal\)"):
+            check("worker/personal-interm-mod", step2_sha)
+
     def test_auto_pr_built_frontend_assets_and_opaque_blob_boundaries(self) -> None:
         def commit_branch(name: str, files: dict[str, bytes]) -> str:
             git(self.repo, "checkout", "--quiet", "-B", name, self.head)
