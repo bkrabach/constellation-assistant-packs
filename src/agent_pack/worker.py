@@ -35,6 +35,7 @@ data outside the runtime's sandboxed workspace, so the agent cannot use Git in i
 from __future__ import annotations
 
 import contextlib
+import difflib
 import json
 import logging
 import os
@@ -70,6 +71,11 @@ MAX_REVIEW_RETRIES = 10
 RECOMMENDED_MAX_REVIEW_RETRIES = 3
 MAX_REVIEW_FEEDBACK_CHARS = 8_000
 MAX_PUBLIC_BLOB_BYTES = 20_000_000
+MAX_DIFF_SECRET_SCAN_LINES = 20_000
+REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+FRONTEND_TEXT_ASSET_EXTS = frozenset({".js", ".mjs", ".cjs", ".css", ".map", ".json", ".svg"})
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+MAX_FRONTEND_CONTROL_CHAR_DENOM = 200  # <= 0.5% sparse C0/C1 controls in valid UTF-8 built text assets
 TRACKER_TIMEOUT_S = 120
 PR_TIMEOUT_S = 120
 PROJECT_RE = re.compile(r"[a-z][a-z0-9_]{1,30}")
@@ -1484,8 +1490,113 @@ def _is_lfs_pointer(data: bytes) -> bool:
     return fields.get("version", "").startswith(LFS_VERSION_PREFIXES) and fields.get("oid", "").startswith("sha256:")
 
 
-def _is_inspectable_public_blob(data: bytes) -> bool:
-    """True only for printable UTF-8 or BOM-marked UTF-16/UTF-32 text (blocks opaque/compressed blobs)."""
+def _is_frontend_text_asset(rel_path: str) -> bool:
+    return bool(rel_path) and Path(rel_path).suffix.lower() in FRONTEND_TEXT_ASSET_EXTS
+
+
+def _split_lf_lines(text: str) -> list[str]:
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def _text_introduces_secret(old_text: str, new_text: str) -> bool:
+    """True if ``new_text`` has any ``SECRET_RE`` match not inside a single untouched line block from ``old_text``."""
+    matches = [match.span() for match in SECRET_RE.finditer(new_text)]
+    if not matches or old_text == new_text:
+        return False
+    old_lines = _split_lf_lines(old_text)
+    new_lines = _split_lf_lines(new_text)
+    min_len = min(len(old_lines), len(new_lines))
+    prefix = 0
+    while prefix < min_len and old_lines[prefix] == new_lines[prefix]:
+        prefix += 1
+    suffix = 0
+    while suffix < min_len - prefix and old_lines[-1 - suffix] == new_lines[-1 - suffix]:
+        suffix += 1
+    offsets = [0] * (len(new_lines) + 1)
+    pos = 0
+    for idx, line in enumerate(new_lines):
+        pos += len(line)
+        offsets[idx + 1] = pos
+    prefix_end = offsets[prefix]
+    suffix_start = offsets[len(new_lines) - suffix]
+    # Keep prefix and suffix as separate equal blocks (never merge across an edit/deletion boundary).
+    remaining = [
+        (start, end)
+        for start, end in matches
+        if not ((prefix > 0 and end <= prefix_end) or (suffix > 0 and start >= suffix_start))
+    ]
+    if not remaining:
+        return False
+    mid_old = old_lines[prefix : len(old_lines) - suffix]
+    mid_new = new_lines[prefix : len(new_lines) - suffix]
+    if not mid_old or not mid_new or len(mid_old) + len(mid_new) > MAX_DIFF_SECRET_SCAN_LINES:
+        return True
+    equal_spans: list[tuple[int, int]] = []
+    for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, mid_old, mid_new, autojunk=False).get_opcodes():
+        if tag == "equal" and j2 > j1:
+            equal_spans.append((offsets[prefix + j1], offsets[prefix + j2]))
+    span_idx = 0
+    for start, end in remaining:
+        while span_idx < len(equal_spans) and equal_spans[span_idx][1] <= start:
+            span_idx += 1
+        if span_idx >= len(equal_spans):
+            return True
+        eq_start, eq_end = equal_spans[span_idx]
+        if not (eq_start <= start and end <= eq_end):
+            return True
+    return False
+
+
+def _blob_introduces_secret(
+    repo: str,
+    *,
+    old_mode: str,
+    new_mode: str,
+    old_sha: str,
+    new_sha: str,
+    status: str,
+    new_blob: bytes,
+) -> bool:
+    """True if ``new_blob`` introduces a secret (full scan for new/non-UTF-8 files; diff scan for modified UTF-8 text)."""
+    if not _blob_matches(new_blob, _has_secret):
+        return False
+    is_modified_regular = (
+        status == "M"
+        and old_mode in REGULAR_FILE_MODES
+        and new_mode in REGULAR_FILE_MODES
+        and bool(old_sha.strip("0"))
+        and bool(SHA_RE.fullmatch(old_sha))
+    )
+    if not is_modified_regular:
+        return True
+    if old_sha == new_sha:
+        return False
+    if b"\0" in new_blob:
+        return True
+    try:
+        new_text = new_blob.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    if not _has_secret(new_text):
+        return True
+    old_blob = _read_git_object(repo, "blob", old_sha)
+    if b"\0" in old_blob:
+        return True
+    try:
+        old_text = old_blob.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return _text_introduces_secret(old_text, new_text)
+
+
+def _is_inspectable_public_blob(data: bytes, *, allow_sparse_controls: bool = False) -> bool:
+    """True for inspectable UTF-8 or BOM-marked UTF-16/UTF-32 text (blocks opaque/compressed blobs)."""
     if not data:
         return True
     if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
@@ -1500,7 +1611,17 @@ def _is_inspectable_public_blob(data: bytes) -> bool:
         text = data.decode(enc)
     except UnicodeDecodeError:
         return False
-    return "\0" not in text and all(ch in "\t\n\r" or (ord(ch) >= 0x20 and not 0x7F <= ord(ch) <= 0x9F) for ch in text)
+    if "\0" in text:
+        return False
+    if allow_sparse_controls and enc == "utf-8":
+        max_controls = len(text) // MAX_FRONTEND_CONTROL_CHAR_DENOM
+        count = 0
+        for _ in CONTROL_CHAR_RE.finditer(text):
+            count += 1
+            if count > max_controls:
+                return False
+        return True
+    return CONTROL_CHAR_RE.search(text) is None
 
 
 def _gh_json(
@@ -1595,7 +1716,7 @@ def _check_publication_boundaries(
     for label, content in (("branch name", branch), ("PR title", pr_title), ("PR body", pr_body)):
         check_text(label, content)
 
-    seen_blobs: set[str] = set()
+    seen_entries: set[tuple[str, str, str, str, str, bool]] = set()
     for commit in commits:
         _check_active(custody)
         raw_commit = _read_git_object(repo, "commit", commit)
@@ -1614,22 +1735,34 @@ def _check_publication_boundaries(
             fields = meta.lstrip(":").split()
             if len(fields) < 5:
                 raise WorkerError("could not inspect commit tree entries for publication boundary check")
-            new_mode, new_sha = fields[1], fields[3]
-            if new_mode in ("040000", "160000") or new_sha == "0" * 40 or new_sha in seen_blobs:
+            old_mode, new_mode, old_sha, new_sha, status = fields[0], fields[1], fields[2], fields[3], fields[4]
+            if new_mode in ("040000", "160000") or not new_sha.strip("0"):
                 continue
-            seen_blobs.add(new_sha)
+            allow_sparse_controls = new_mode in REGULAR_FILE_MODES and _is_frontend_text_asset(rel_path)
+            entry_key = (old_mode, new_mode, old_sha, new_sha, status, allow_sparse_controls)
+            if entry_key in seen_entries:
+                continue
+            seen_entries.add(entry_key)
             _check_active(custody)
             blob = _read_git_object(repo, "blob", new_sha)
             if _is_lfs_pointer(blob):
                 raise WorkerError("refusing to publish Git LFS pointer without verified LFS object upload")
-            if _blob_matches(blob, _has_secret):
+            if _blob_introduces_secret(
+                repo,
+                old_mode=old_mode,
+                new_mode=new_mode,
+                old_sha=old_sha,
+                new_sha=new_sha,
+                status=status,
+                new_blob=blob,
+            ):
                 raise WorkerError("refusing to publish secret material in blob content")
             if check_private:
                 if _blob_matches(blob, _has_private_repo_ref):
                     raise WorkerError(
                         f"refusing to publish private (-personal) reference in blob content to public repository {gh_repo}"
                     )
-                if not _is_inspectable_public_blob(blob):
+                if not _is_inspectable_public_blob(blob, allow_sparse_controls=allow_sparse_controls):
                     raise WorkerError(
                         f"refusing to auto-publish opaque or unsupported-encoding blob ({rel_path}) to public repository {gh_repo}"
                     )
