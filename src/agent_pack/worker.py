@@ -485,19 +485,31 @@ def _norm_repo(value: str) -> str:
     return cleaned.removesuffix(".git")
 
 
+def _is_private_repo_ref(value: str) -> bool:
+    norm = _norm_repo(value)
+    return bool(norm) and norm.endswith("-personal")
+
+
 def _description_repos(item: dict) -> list[str]:
     """Extract structured `Repo: <slug>` metadata from the leading header block (before the first blank line)."""
     desc = str(item.get("description") or "")
     if not desc:
         return []
     found: list[str] = []
-    for line in desc.splitlines()[:6]:
-        if not line.strip():
-            break
+    started = False
+    for raw_line in desc.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if started:
+                break
+            continue
+        started = True
         for m in _DESC_REPO_RE.finditer(line):
             val = m.group(1).strip()
             if val and val.lower() not in {"unspecified", "none", "n/a", "unknown"}:
                 found.append(val)
+        if len(found) >= 6:
+            break
     return found
 
 
@@ -532,23 +544,36 @@ def _bound(value: object, limit: int = 1000) -> str:
 
 def select_route(cfg: WorkerConfig, item: dict) -> Route | None:
     title = item["title"].strip().lower()
-    # 1. Explicit title prefix match across all routes.
+    tracker_repos = [r for r in (item.get("repos") or []) if str(r).strip()]
+    desc_repos = [_norm_repo(r) for r in _description_repos(item)]
+    unique_desc = list(dict.fromkeys(r for r in desc_repos if r))
+    explicit_all = [*tracker_repos, *unique_desc]
+    has_private_meta = any(_is_private_repo_ref(r) for r in explicit_all)
+
+    # Reject mixed public+private visibility in tracker_repos immediately.
+    if tracker_repos and any(_is_private_repo_ref(r) for r in tracker_repos) and any(
+        not _is_private_repo_ref(r) for r in tracker_repos
+    ):
+        return None
+
+    # 1. Explicit title prefix match across all routes (never route a private-tagged item to a public prefix route).
     for route in cfg.routes:
         if any(title.startswith(prefix.lower()) for prefix in route.match_prefixes):
+            if has_private_meta and not _is_private_repo_ref(route.match_repo):
+                return None
             return route
     # 2. Authoritative tracker item["repos"] match (exact, then unique basename; fails closed on ambiguity or unmatched private target).
-    tracker_repos = [r for r in (item.get("repos") or []) if str(r).strip()]
     if tracker_repos:
         decided, matched = _match_routes_by_repos(cfg, tracker_repos)
         if decided:
+            if matched and has_private_meta and not _is_private_repo_ref(matched.match_repo):
+                return None
             return matched
-        if any(_norm_repo(r).endswith("-personal") for r in tracker_repos):
+        if any(_is_private_repo_ref(r) for r in tracker_repos):
             return None
     else:
         # 2b. Structured leading `Repo:` header fallback ONLY when tracker item["repos"] is absent.
         # Fails closed on conflicting OR unmatched explicit `Repo:` headers so items never misroute into default_route.
-        desc_repos = [_norm_repo(r) for r in _description_repos(item)]
-        unique_desc = list(dict.fromkeys(r for r in desc_repos if r))
         if len(unique_desc) > 1:
             return None
         if unique_desc:
@@ -557,8 +582,13 @@ def select_route(cfg: WorkerConfig, item: dict) -> Route | None:
     # 3. Loose title repo-mention fallback across all routes.
     for route in cfg.routes:
         if route.match_repo and mentioned_repo(title, (route.match_repo,)):
+            if has_private_meta and not _is_private_repo_ref(route.match_repo):
+                return None
             return route
-    return next((route for route in cfg.routes if route.name == cfg.default_route), None)
+    default = next((route for route in cfg.routes if route.name == cfg.default_route), None)
+    if default and has_private_meta and not _is_private_repo_ref(default.match_repo):
+        return None
+    return default
 
 
 def build_prompt(cfg: WorkerConfig, route: Route, item: dict) -> str:

@@ -1142,6 +1142,19 @@ class WorkerTests(unittest.TestCase):
                 {"title": "Private tracker item", "repos": ["org/project-personal"], "description": ""},
             )
         )
+        # Private metadata blocks public prefix routing, mixed public+private tracker repos, and indented headers.
+        self.assertIsNone(
+            worker.select_route(
+                patrol_cfg,
+                {"title": "[Security] Private leak check", "repos": [], "description": "\n  Repo: org/project-personal\nSeverity: high"},
+            )
+        )
+        self.assertIsNone(
+            worker.select_route(
+                patrol_cfg,
+                {"title": "Mixed visibility", "repos": ["org/assistant-packs", "org/project-personal"], "description": ""},
+            )
+        )
 
     def test_review_retry_and_auto_pr_config_validation(self) -> None:
         cfg = load_worker_config(self.config(
