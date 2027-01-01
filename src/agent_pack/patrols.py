@@ -558,7 +558,7 @@ def _safe_exc(label: str, exc: Exception) -> str:
 def _list_beads_items(cfg: PatrolConfig) -> list[dict[str, Any]]:
     cmd = [cfg.work_tracker_bin, "list", "--project", cfg.project, "--limit", "500", "--json"]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=TRACKER_TIMEOUT_S)
+        proc = subprocess.run(cmd, cwd=str(cfg.workdir), capture_output=True, text=True, errors="replace", timeout=TRACKER_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PatrolError(_safe_exc("work tracker list", exc)) from exc
     if proc.returncode != 0:
@@ -576,7 +576,7 @@ def _list_beads_items(cfg: PatrolConfig) -> list[dict[str, Any]]:
 def _add_beads_item(cfg: PatrolConfig, *, title: str, description: str, acceptance: str) -> str:
     cmd = [cfg.work_tracker_bin, "add", "--project", cfg.project, "--description", description, "--acceptance", acceptance, title]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=TRACKER_TIMEOUT_S)
+        proc = subprocess.run(cmd, cwd=str(cfg.workdir), capture_output=True, text=True, errors="replace", timeout=TRACKER_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PatrolError(_safe_exc("work tracker add", exc)) from exc
     if proc.returncode != 0:
@@ -645,13 +645,19 @@ def _sanitize_public_text(text: str, private_markers: tuple[str, ...]) -> str:
     return cleaned
 
 
+_CONTROL_ENUM_KEYS = frozenset({"outcome", "reason", "status", "patrol_id", "id", "role"})
+
+
 def _sanitize_value(val: Any, *, public: bool, private_markers: tuple[str, ...]) -> Any:
     if isinstance(val, str):
         return _sanitize_public_text(val, private_markers) if public else redact(val)
     if isinstance(val, list):
         return [_sanitize_value(x, public=public, private_markers=private_markers) for x in val]
     if isinstance(val, dict):
-        return {k: _sanitize_value(v, public=public, private_markers=private_markers) for k, v in val.items()}
+        return {
+            k: (v if k in _CONTROL_ENUM_KEYS and isinstance(v, str) else _sanitize_value(v, public=public, private_markers=private_markers))
+            for k, v in val.items()
+        }
     return val
 
 
@@ -698,10 +704,10 @@ def _build_prompt(cfg: PatrolConfig, patrol: PatrolSpec, *, active_titles: list[
         f'Return ONLY one strict JSON object: {{"summary": "1-2 sentence summary", "findings": ['
         f'{{"title": "concise title without [Patrol] prefix", "repo": "repo slug", '
         f'"severity": "high|medium|low", "description": "concrete evidence & impact", '
-        f'"acceptance": "Given/When/Then criteria"}}]}}.\n'
+        f'"acceptance": "Given/When/Then criteria"}}]}}\n'
         f"Return at most {patrol.max_items_per_run} findings. Never file follow-ups on existing [Patrol] or [Ops] items."
     )
-    return "\n\n".join(parts)
+    return redact("\n\n".join(parts))
 
 
 def _run_precheck(patrol: PatrolSpec) -> str:
