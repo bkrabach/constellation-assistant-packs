@@ -1711,6 +1711,170 @@ else:
         self.assertNotIn(secret_tok, persisted)
         self.assert_clean()
 
+    def test_auto_pr_modified_file_diff_secret_scan(self) -> None:
+        # Commit a base file containing pre-existing synthetic test fixtures (like unit test files).
+        base_fixture = (
+            "def test_redaction():\n"
+            "    tok = 'ghp_preexisting1234567890abcdef'\n"
+            "    other = 'sk-preexisting1234567890abcdef'\n"
+            "    # header marker\n"
+            "    Bearer\n"
+            "    separator_line\n"
+            "    abcdefghij1234567890\n"
+            "    return tok, other\n"
+        )
+        (self.repo / "tests_fixture.py").write_text(base_fixture, encoding="utf-8")
+        git(self.repo, "add", "tests_fixture.py")
+        git(self.repo, "commit", "--quiet", "-m", "add pre-existing fixture")
+        base_sha = git(self.repo, "rev-parse", "HEAD")
+
+        def check(branch: str, head: str) -> None:
+            worker._check_publication_boundaries(
+                str(self.repo), "github.com/example/public-repo", is_private=False,
+                base=base_sha, head=head, item_id="demo-1", branch_prefix="worker/",
+                branch=branch, pr_title="Clean update", pr_body="Clean body",
+            )
+
+        def commit_on(branch: str, updates: dict[str, bytes], *, base: str = base_sha, msg: str = "edit") -> str:
+            git(self.repo, "checkout", "--quiet", "-B", branch, base)
+            for rel, raw in updates.items():
+                target = self.repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+                git(self.repo, "add", rel)
+            git(self.repo, "commit", "--quiet", "-m", msg)
+            sha = git(self.repo, "rev-parse", "HEAD")
+            git(self.repo, "checkout", "--quiet", "main")
+            return sha
+
+        # 1. Modifying an existing file with clean edits (top, middle, bottom) passes despite untouched synthetic tokens.
+        clean_edit = (
+            "# top clean comment\n"
+            + base_fixture.replace("    # header marker\n", "    # updated clean marker\n")
+            + "\ndef test_more_clean():\n    assert True\n"
+        )
+        clean_sha = commit_on("worker/mod-clean", {"tests_fixture.py": clean_edit.encode("utf-8")})
+        check("worker/mod-clean", clean_sha)
+
+        # 2. Adding a secret in a new line, editing a line into a secret, duplicating a pre-existing secret line,
+        # deleting a line that joins Bearer + token across a newline, adding a brand-new file with the same secret,
+        # or writing a UTF-16LE secret into a modified file are ALL still blocked.
+        cases = (
+            ("added secret line", {"tests_fixture.py": (base_fixture + "new = 'ghp_addedsecret1234567890abcd'\n").encode("utf-8")}),
+            ("edited line to secret", {"tests_fixture.py": base_fixture.replace("# header marker", "x = 'AIzaSyAddedSecret1234567890'").encode("utf-8")}),
+            ("duplicated pre-existing secret line", {
+                "tests_fixture.py": base_fixture.replace(
+                    "    tok = 'ghp_preexisting1234567890abcdef'\n",
+                    "    tok = 'ghp_preexisting1234567890abcdef'\n    tok = 'ghp_preexisting1234567890abcdef'\n",
+                ).encode("utf-8"),
+            }),
+            ("deletion joining multiline bearer secret", {
+                "tests_fixture.py": base_fixture.replace("    separator_line\n", "").encode("utf-8"),
+            }),
+            ("brand-new file with secret", {"new_file.py": base_fixture.encode("utf-8")}),
+            ("modified file rewritten as utf16le", {"tests_fixture.py": base_fixture.encode("utf-16-le")}),
+        )
+        for label, updates in cases:
+            branch = f"worker/block-{label.replace(' ', '-')}"
+            sha = commit_on(branch, updates)
+            with self.subTest(label), self.assertRaisesRegex(WorkerError, "secret material"):
+                check(branch, sha)
+
+        # 3. Copying an already-scanned modified blob into a brand-new file in a later commit must NOT bypass via cache.
+        copy_sha = commit_on("worker/copy-after-mod", {"copied_fixture.py": clean_edit.encode("utf-8")}, base=clean_sha)
+        with self.assertRaisesRegex(WorkerError, "secret material"):
+            check("worker/copy-after-mod", copy_sha)
+
+        # 4. Introducing a secret in an intermediate commit on a modified file and removing it later is still caught.
+        step1_sha = commit_on(
+            "worker/interm-mod",
+            {"tests_fixture.py": (base_fixture + "leak = 'ghp_intermediate1234567890ab'\n").encode("utf-8")},
+        )
+        step2_sha = commit_on("worker/interm-mod", {"tests_fixture.py": clean_edit.encode("utf-8")}, base=step1_sha)
+        with self.assertRaisesRegex(WorkerError, "secret material"):
+            check("worker/interm-mod", step2_sha)
+
+    def test_auto_pr_built_frontend_assets_and_opaque_blob_boundaries(self) -> None:
+        def commit_branch(name: str, files: dict[str, bytes]) -> str:
+            git(self.repo, "checkout", "--quiet", "-B", name, self.head)
+            for rel, raw in files.items():
+                target = self.repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+                git(self.repo, "add", rel)
+            git(self.repo, "commit", "--quiet", "-m", f"add {name}")
+            sha = git(self.repo, "rev-parse", "HEAD")
+            git(self.repo, "checkout", "--quiet", "main")
+            return sha
+
+        def check(branch: str, head: str) -> None:
+            worker._check_publication_boundaries(
+                str(self.repo), "github.com/example/public-repo", is_private=False,
+                base=self.head, head=head, item_id="demo-1", branch_prefix="worker/",
+                branch=branch, pr_title="Update web bundle", pr_body="Clean body",
+            )
+
+        # Large valid UTF-8 minified JS bundle with sparse C0/C1 control chars (matching Vite/esbuild app-*.js).
+        minified_js = (
+            "var t='a'.repeat(10);const sep=\"\x01\";"
+            + ("function f(x){return x+1;}" * 4000)
+            + 'const entities="\u0200aglq\t\x15\x18\x0f\x12\x7f\x84\x8b\x90\x9d";\n'
+        ).encode("utf-8")
+        # Valid UTF-8 built frontend text assets across supported extensions pass.
+        assets = {
+            "static/assets/app-BrGFvYB3.js": minified_js,
+            "static/assets/worker.mjs": minified_js,
+            "static/assets/chunk.cjs": minified_js,
+            "static/assets/app.css": (".a{color:#fff}" * 40 + '/*\x01*/\n').encode("utf-8"),
+            "static/assets/app.js.map": ('{"version":3,"sources":["a.js"],"mappings":"' + ("AAAA;" * 60) + '"\x01}\n').encode("utf-8"),
+            "static/assets/manifest.json": ('{"name":"app","data":"' + ("x" * 250) + '\x01"}\n').encode("utf-8"),
+            "static/assets/icon.svg": ('<svg xmlns="http://www.w3.org/2000/svg"><!-- ' + ("a" * 250) + '\x01 --></svg>\n').encode("utf-8"),
+        }
+        sha_ok = commit_branch("worker/frontend-ok", assets)
+        check("worker/frontend-ok", sha_ok)
+
+        # Secrets and -personal leaks inside minified JS bundles are still blocked.
+        sha_sec = commit_branch("worker/frontend-sec", {"static/assets/app-sec.js": minified_js + b"const k='ghp_1234567890abcdef1234';\n"})
+        with self.assertRaisesRegex(WorkerError, "secret material"):
+            check("worker/frontend-sec", sha_sec)
+        sha_priv = commit_branch("worker/frontend-priv", {"static/assets/app-priv.js": minified_js + b"const r='org/ops-personal';\n"})
+        with self.assertRaisesRegex(WorkerError, "private \\(-personal\\)"):
+            check("worker/frontend-priv", sha_priv)
+
+        # Genuine binary / NUL / invalid UTF-8 / compressed / high-density control-char blobs renamed .js are blocked.
+        opaque_cases = (
+            ("nul byte in js", {"static/assets/bad.js": minified_js + b"\x00"}),
+            ("invalid utf8 in js", {"static/assets/bad.js": b"const x = 1;\xff\xfe\x80\x81"}),
+            ("gzip renamed js", {"static/assets/bad.js": gzip.compress(b"org/ops-personal")}),
+            ("png renamed js", {"static/assets/bad.js": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"}),
+            ("high-density control chars in js", {"static/assets/wasm-inline.js": b"const w='" + (b"\x01\x02\x03\x04\x7f" * 50) + b"';\n"}),
+            ("non-frontend txt with control char", {"notes.txt": ("clean text " * 100 + "\x01\n").encode("utf-8")}),
+            ("same blob sha accepted as js but also added as txt", {
+                "static/assets/dup.js": minified_js,
+                "static/assets/dup.txt": minified_js,
+            }),
+        )
+        for label, files in opaque_cases:
+            branch = f"worker/opaque-{label.replace(' ', '-')}"
+            sha = commit_branch(branch, files)
+            with self.subTest(label), self.assertRaisesRegex(WorkerError, "opaque or unsupported-encoding"):
+                check(branch, sha)
+
+        # A symlink named *.js whose target contains control chars must NOT get frontend-asset allowance.
+        git(self.repo, "checkout", "--quiet", "-B", "worker/symlink-js", self.head)
+        blob_sha = subprocess.run(
+            ["git", "-C", str(self.repo), "hash-object", "-w", "--stdin"],
+            input=("a" * 300 + "\x01").encode("utf-8"),
+            capture_output=True,
+            check=True,
+        ).stdout.decode("utf-8").strip()
+        git(self.repo, "update-index", "--add", "--cacheinfo", f"120000,{blob_sha},static/link.js")
+        git(self.repo, "commit", "--quiet", "-m", "add symlink")
+        symlink_sha = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "--quiet", "main")
+        with self.assertRaisesRegex(WorkerError, "opaque or unsupported-encoding"):
+            check("worker/symlink-js", symlink_sha)
+
     def test_auto_pr_remote_base_ancestry_and_branch_collisions(self) -> None:
         origin = self.add_bare_origin()
         route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
