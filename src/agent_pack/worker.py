@@ -1750,11 +1750,8 @@ def _verify_live_refs(
             )
             if rc != 0 or not _commit_exists(repo, cur_base_sha):
                 raise WorkerError(f"remote base commit {cur_base_sha[:12]} is unavailable locally after fetch")
-    if require_branch:
-        if not cur_branch_sha:
-            raise WorkerError(f"remote branch {branch} could not be resolved")
-        if cur_branch_sha != head:
-            raise _ConfirmedMismatch("remote branch head moved away from the reviewed commit")
+    if require_branch and cur_branch_sha and cur_branch_sha != head:
+        raise _ConfirmedMismatch("remote branch head moved away from the reviewed commit")
     if (
         not _is_ancestor(repo, base, cur_base_sha)
         or _git("-C", repo, "merge-base", "--all", head, cur_base_sha).splitlines() != [base]
@@ -1762,6 +1759,8 @@ def _verify_live_refs(
         raise _ConfirmedMismatch(
             f"PR merge-base with remote {base_branch} changed; refusing to publish unreviewed diff"
         )
+    if require_branch and not cur_branch_sha:
+        raise WorkerError(f"remote branch {branch} could not be resolved")
 
 
 def _is_attributed_open_pr(entry: object, gh_repo: str, branch: str, base_branch: str, attempt_marker: str) -> str | None:

@@ -1308,6 +1308,7 @@ else:
             ("confirmed head advance with missing base", {}, "advance_drop_base", 952),
             ("missing headRefOid + confirmed head advance", {"headRefOid": "$DELETE"}, "advance_head", 953),
             ("missing headRefOid + confirmed merge-base change", {"headRefOid": "$DELETE"}, "advance_base", 954),
+            ("missing feature ref + confirmed merge-base change", {}, "advance_base_drop_branch", 955),
         ):
             with self.subTest(label):
                 created_seen = False
@@ -1316,7 +1317,7 @@ else:
                     res = real_run(argv, **kwargs)
                     if len(argv) >= 3 and argv[1:3] == ["pr", "create"]:
                         created_seen = True
-                        if fake_ls_mode == "advance_base":
+                        if fake_ls_mode in ("advance_base", "advance_base_drop_branch"):
                             pushed = git(origin, "rev-parse", f"refs/heads/{record_branch[0]}")
                             git(origin, "update-ref", "refs/heads/main", git(origin, "rev-parse", f"{pushed}^"))
                     elif argv[0] == "git" and "push" in argv:
@@ -1329,6 +1330,9 @@ else:
                         if fake_ls_mode == "advance_head":
                             main_sha = git(origin, "rev-parse", "refs/heads/main")
                             return (0, f"{main_sha}\trefs/heads/main\n{'f' * 40}\t{branch_ref}\n", "")
+                        if fake_ls_mode == "advance_base_drop_branch":
+                            main_sha = git(origin, "rev-parse", "refs/heads/main")
+                            return (0, f"{main_sha}\trefs/heads/main\n", "")
                     return res
                 record_branch = [""]
                 self.queue({"title": label})
