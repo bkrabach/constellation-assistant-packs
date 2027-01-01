@@ -136,7 +136,7 @@ mode = "workspace"                                # workspace (sandbox writes) |
 | Amplifier turn whose end is not confirmed, or that ends with a tool call still running | blocked as `NEEDS_HUMAN`, never re-run automatically; the checkout is left untouched in `worktree_root` |
 | Amplifier session someone stopped | blocked as `NEEDS_HUMAN`, never re-run automatically |
 
-Requeue a blocked item with `amplifier-work-tracker block --clear`. Failures back off exponentially. The activity feed records `outcome`, `settled` (the tracker confirmed it) and `item_state`; `--once` exits nonzero when the item was not settled or the turn failed.
+Requeue a blocked item with `amplifier-work-tracker block --clear`. Failures back off exponentially. The activity feed records `outcome`, `settled` (the tracker confirmed it), `item_state`, `elapsed_s`, and per-phase durations (`initial_turn_s`, `review_gate_s`, `retry_turns_s`, `pr_step_s`); `--once` exits nonzero when the item was not settled or the turn failed.
 
 ### Independent review
 
@@ -146,7 +146,7 @@ Requeue a blocked item with `amplifier-work-tracker block --clear`. Failures bac
 {"reviews": [{"reviewer": "a", "family": "vendor-a", "head_sha": "<REVIEW_HEAD_SHA>", "verdict": "approve"}]}
 ```
 
-The gate passes only when `review_families` distinct families approve that exact commit, each through a different `reviewer`, and no review of it says anything else. Output over 1 MB fails the gate. Prose and verdicts for other commits never count. The activity feed records `head_sha`, `review`, `review_retries`, and per-round `review_rounds` telemetry, so a later merge can require the same commit (`gh pr merge --match-head-commit`). The hook is trusted operator code: keep it outside the repository and `worktree_root`.
+The gate passes only when `review_families` distinct families approve that exact commit, each through a different `reviewer`, and no review of it says anything else. Output over 1 MB fails the gate. Prose and verdicts for other commits never count. The activity feed records `head_sha`, `review`, `review_retries`, and per-round `review_rounds` telemetry (`round`, `head_sha`, `passed`, `verdict`, `approvals`, `rejected`, `elapsed_s`), so a later merge can require the same commit (`gh pr merge --match-head-commit`). The hook is trusted operator code: keep it outside the repository and `worktree_root`.
 
 ### Boundaries
 

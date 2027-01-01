@@ -1161,7 +1161,7 @@ def review_gate(
     through a different reviewer, and no review of ``head`` says anything else.
     Prose is never interpreted.
     """
-    gate = {"passed": False, "head_sha": head, "approvals": [], "detail": ""}
+    gate = {"passed": False, "verdict": "error", "head_sha": head, "approvals": [], "detail": ""}
     env = dict(
         os.environ, REVIEW_REPO=str(route.repo_path), REVIEW_BRANCH=branch,
         REVIEW_BASE_SHA=base, REVIEW_HEAD_SHA=head, REVIEW_ITEM_ID=item_id,
@@ -1190,6 +1190,7 @@ def review_gate(
                 if _custody_lost(custody):
                     raise CustodyLost
                 if time.monotonic() >= deadline:
+                    gate["verdict"] = "timeout"
                     gate["detail"] = f"review command exceeded {cfg.review_timeout_s:g}s"
                     return gate
                 time.sleep(0.05)
@@ -1237,6 +1238,7 @@ def review_gate(
     if branch_moved:
         gate["detail"] = "the branch moved during review"
     elif rejected:
+        gate["verdict"] = "rejected"
         gate["detail"] = f"not approved by {', '.join(rejected)}"
         if retryable_rejection:
             gate["rejected"] = rejected
@@ -1246,9 +1248,11 @@ def review_gate(
     elif doubled:
         gate["detail"] = f"one reviewer claims several model families: {', '.join(doubled)}"
     elif len(families) < route.review_families:
+        gate["verdict"] = "incomplete"
         gate["detail"] = f"{len(families)} of {route.review_families} model families approved {head}"
     else:
         gate["passed"] = True
+        gate["verdict"] = "approved"
     return gate
 
 
@@ -2416,13 +2420,24 @@ def _maybe_open_pr(
 
 
 def _work_item(
-    cfg: WorkerConfig, route: Route, item: dict, record: dict, custody: subprocess.Popen
+    cfg: WorkerConfig,
+    route: Route,
+    item: dict,
+    record: dict,
+    custody: subprocess.Popen,
+    phases: dict[str, float] | None = None,
 ) -> tuple[str, str]:
     """Run the turn in a fresh clone, optionally retry review findings, save and open a PR."""
+    if phases is None:
+        phases = {"initial_turn_s": 0.0, "review_gate_s": 0.0, "retry_turns_s": 0.0, "pr_step_s": 0.0}
     record["backend"] = route.backend
     expected_target: tuple[str, str, str, bool] | None = None
     if route.auto_pr:
-        expected_target = _preflight_auto_pr(cfg, route, custody)
+        preflight_started = time.monotonic()
+        try:
+            expected_target = _preflight_auto_pr(cfg, route, custody)
+        finally:
+            phases["pr_step_s"] += max(0.0, time.monotonic() - preflight_started)
 
     item_id, nonce = item["id"], uuid.uuid4().hex[:8]
     branch = f"{route.branch_prefix}{item_id}-{nonce}"
@@ -2528,13 +2543,18 @@ def _work_item(
     saved: str | None = None
     reply = ""
     early: tuple[str, str] | None = None
+    active_turn_phase = "initial_turn_s"
 
     try:
-        base = prepare_checkout(cfg, route, checkout)
-        turn = run_turn(build_prompt(cfg, route, item))
-        saved, _, initial_head = save_checkout()
-        reply = turn["reply"]
-        early = turn_stop_outcome(turn, saved)
+        initial_started = time.monotonic()
+        try:
+            base = prepare_checkout(cfg, route, checkout)
+            turn = run_turn(build_prompt(cfg, route, item))
+            saved, _, initial_head = save_checkout()
+            reply = turn["reply"]
+            early = turn_stop_outcome(turn, saved)
+        finally:
+            phases["initial_turn_s"] += max(0.0, time.monotonic() - initial_started)
         if early is None and route.review_cmd and saved:
             assert initial_head is not None
             repo = str(route.repo_path)
@@ -2542,21 +2562,56 @@ def _work_item(
             early = branch_moved(repo, saved, head)
             if early is None:
                 state = _commit_state(repo, head, item_id)
-                review_rounds: list[dict] = []
+                review_rounds: list[dict] = record.setdefault("review_rounds", [])
 
                 def evaluate_review(review_head: str, round_num: int) -> dict:
                     round_started = time.monotonic()
-                    result = review_gate(cfg, route, item_id, base, review_head, saved, custody)
-                    review_rounds.append({
-                        "round": round_num,
-                        "head_sha": review_head,
-                        "passed": result["passed"],
-                        "approvals": list(result["approvals"]),
-                        "rejected": list(result.get("rejected", ())),
-                        "elapsed_s": round(time.monotonic() - round_started, 1),
-                    })
-                    record.update(head_sha=review_head, review=result, review_rounds=review_rounds)
-                    return result
+                    result: dict | None = None
+                    abort_verdict: str | None = None
+                    try:
+                        result = review_gate(cfg, route, item_id, base, review_head, saved, custody)
+                        return result
+                    except Stopped:
+                        abort_verdict = "interrupted"
+                        raise
+                    except CustodyLost:
+                        abort_verdict = "custody_lost"
+                        raise
+                    except Exception:
+                        abort_verdict = "error"
+                        raise
+                    finally:
+                        round_elapsed = max(0.0, time.monotonic() - round_started)
+                        phases["review_gate_s"] += round_elapsed
+                        if result is not None:
+                            verdict = result.get("verdict")
+                            if not isinstance(verdict, str) or not verdict:
+                                verdict = (
+                                    "approved"
+                                    if result["passed"]
+                                    else ("rejected" if result.get("rejected") else "error")
+                                )
+                            review_rounds.append({
+                                "round": round_num,
+                                "head_sha": review_head,
+                                "passed": result["passed"],
+                                "verdict": verdict,
+                                "approvals": list(result["approvals"]),
+                                "rejected": list(result.get("rejected", ())),
+                                "elapsed_s": round(round_elapsed, 3),
+                            })
+                            record.update(head_sha=review_head, review=result, review_rounds=review_rounds)
+                        elif abort_verdict is not None:
+                            review_rounds.append({
+                                "round": round_num,
+                                "head_sha": review_head,
+                                "passed": False,
+                                "verdict": abort_verdict,
+                                "approvals": [],
+                                "rejected": [],
+                                "elapsed_s": round(round_elapsed, 3),
+                            })
+                            record["review_rounds"] = review_rounds
 
                 retries_used = 0
                 record["review_retries"] = 0
@@ -2564,48 +2619,57 @@ def _work_item(
                 while not gate["passed"] and gate.get("rejected") and retries_used < route.max_review_retries:
                     retries_used += 1
                     record["review_retries"] = retries_used
-                    if state[2]:
-                        _sync_checkout_to_commit(cfg, route, checkout, head)
-                    retry_prompt = build_review_fix_prompt(
-                        cfg, route, item, saved, head, gate, retries_used, route.max_review_retries
-                    )
-                    turn = run_turn(retry_prompt)
-                    retry_saved, _, retry_head = save_checkout()
-                    reply = turn["reply"]
-                    early = turn_stop_outcome(turn, retry_saved or saved)
-                    if early is not None:
-                        break
-                    if not retry_saved:
-                        rec_note = (
-                            f"; retry commits saved to {record['retry_recovery_branch']}"
-                            if record.get("retry_recovery_branch")
-                            else ""
+                    active_turn_phase = "retry_turns_s"
+                    retry_started = time.monotonic()
+                    try:
+                        if state[2]:
+                            _sync_checkout_to_commit(cfg, route, checkout, head)
+                        retry_prompt = build_review_fix_prompt(
+                            cfg, route, item, saved, head, gate, retries_used, route.max_review_retries
                         )
-                        early = (
-                            "needs_review",
-                            f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} reverted all changes; retained previous revision{rec_note}): {gate['detail']}",
-                        )
-                        break
-                    assert retry_head is not None
-                    saved = retry_saved
-                    early = branch_moved(repo, saved, retry_head)
-                    if early is not None:
-                        break
-                    new_state = _commit_state(repo, retry_head, item_id)
-                    if new_state[0] == state[0]:
-                        early = (
-                            "needs_review",
-                            f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} produced no new commit): {gate['detail']}",
-                        )
-                        break
-                    state = new_state
-                    head = retry_head
+                        turn = run_turn(retry_prompt)
+                        retry_saved, _, retry_head = save_checkout()
+                        reply = turn["reply"]
+                        early = turn_stop_outcome(turn, retry_saved or saved)
+                        if early is not None:
+                            break
+                        if not retry_saved:
+                            rec_note = (
+                                f"; retry commits saved to {record['retry_recovery_branch']}"
+                                if record.get("retry_recovery_branch")
+                                else ""
+                            )
+                            early = (
+                                "needs_review",
+                                f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} reverted all changes; retained previous revision{rec_note}): {gate['detail']}",
+                            )
+                            break
+                        assert retry_head is not None
+                        saved = retry_saved
+                        early = branch_moved(repo, saved, retry_head)
+                        if early is not None:
+                            break
+                        new_state = _commit_state(repo, retry_head, item_id)
+                        if new_state[0] == state[0]:
+                            early = (
+                                "needs_review",
+                                f"REVIEW_FAILED: {saved} at {head} (retry {retries_used} produced no new commit): {gate['detail']}",
+                            )
+                            break
+                        state = new_state
+                        head = retry_head
+                    finally:
+                        phases["retry_turns_s"] += max(0.0, time.monotonic() - retry_started)
                     gate = evaluate_review(head, retries_used + 1)
     finally:
         try:
             # Also on failure, stop or lost custody: partial work is kept for review.
             if turn_prompted and not saved_for_turn and not live:
-                save_checkout()
+                fallback_save_started = time.monotonic()
+                try:
+                    save_checkout()
+                finally:
+                    phases[active_turn_phase] += max(0.0, time.monotonic() - fallback_save_started)
         finally:
             if not keep and not live:
                 remove_checkout(checkout)
@@ -2629,9 +2693,16 @@ def _work_item(
     moved = branch_moved(str(route.repo_path), saved, head)
     if moved is not None:
         return moved
-    pr_url, pr_failure = _maybe_open_pr(
-        cfg, route, item, record, saved, custody, base=base, head=head, gate=gate, expected_target=expected_target,
-    )
+    if route.auto_pr:
+        pr_started = time.monotonic()
+        try:
+            pr_url, pr_failure = _maybe_open_pr(
+                cfg, route, item, record, saved, custody, base=base, head=head, gate=gate, expected_target=expected_target,
+            )
+        finally:
+            phases["pr_step_s"] += max(0.0, time.monotonic() - pr_started)
+    else:
+        pr_url, pr_failure = None, None
     if pr_failure is not None:
         return pr_failure
     verdict = f"Approved at {head} by {', '.join(gate['approvals'])}."
@@ -2666,9 +2737,16 @@ def run_claimed_item(cfg: WorkerConfig, item: dict, failures: dict[str, int] | N
     """Execute one claimed item, clean up, settle it, and record the outcome."""
     failures = {} if failures is None else failures
     item_id, started = item["id"], time.monotonic()
+    phases: dict[str, float] = {
+        "initial_turn_s": 0.0,
+        "review_gate_s": 0.0,
+        "retry_turns_s": 0.0,
+        "pr_step_s": 0.0,
+    }
     record: dict = {
         "item_id": item_id, "project": cfg.project, "actor": cfg.actor,
         "title": redact(item["title"])[:200], "prompted": False,
+        "review_rounds": [],
     }
     outcome, reason, custody, key = "failed", "", None, ""
     try:
@@ -2690,7 +2768,7 @@ def run_claimed_item(cfg: WorkerConfig, item: dict, failures: dict[str, int] | N
                 reason = f"targets forbidden repository {forbidden}" if forbidden else "no route matches this item"
             else:
                 record["route"] = route.name
-                outcome, reason = _work_item(cfg, route, item, record, custody)
+                outcome, reason = _work_item(cfg, route, item, record, custody, phases)
     except Refused as exc:
         outcome, reason = "refused", str(exc)
     except SaveFailed as exc:
@@ -2731,7 +2809,11 @@ def run_claimed_item(cfg: WorkerConfig, item: dict, failures: dict[str, int] | N
             settled=settled,
             item_state=state,
             reason=reason,
-            elapsed_s=round(time.monotonic() - started, 1),
+            elapsed_s=round(max(0.0, time.monotonic() - started), 3),
+            initial_turn_s=round(phases["initial_turn_s"], 3),
+            review_gate_s=round(phases["review_gate_s"], 3),
+            retry_turns_s=round(phases["retry_turns_s"], 3),
+            pr_step_s=round(phases["pr_step_s"], 3),
         )
         record = {name: _clean(value, key) for name, value in record.items()}
         log.info("%s: %s (settled=%s, item %s)", item_id, outcome, settled, state)
