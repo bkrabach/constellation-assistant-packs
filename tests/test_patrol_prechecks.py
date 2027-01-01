@@ -198,12 +198,14 @@ pin_checks = [
             self.assertEqual(pin_ok["target_repo"], "example/web")
             self.assertEqual(pin_ok["pinned_revision"], rev1[:12])
             self.assertEqual(pin_ok["target_head"], rev3[:12])
+            self.assertEqual(pin_ok["status"], "lagging")
             self.assertEqual(pin_ok["unpinned_commit_count"], 2)
             self.assertTrue(any("debounce search" in c for c in pin_ok["unpinned_commits"]))
 
             # Path traversal pin_file must not read ../escape.json
             pin_blocked = res["pin_drift"][1]
             self.assertEqual(pin_blocked["pinned_revision"], "")
+            self.assertEqual(pin_blocked["status"], "pin_missing")
             self.assertEqual(pin_blocked["unpinned_commit_count"], 0)
 
             self.assertEqual(res["overlay_tools_candidates_for_public_promotion"], ["helper_a.py", "probe.sh"])
@@ -218,7 +220,169 @@ pin_checks = [
             )
             self.assertEqual(cli.exit_code, 0, cli.output)
             cli_payload = json.loads(cli.output)
+            self.assertEqual(cli_payload["pin_drift"][0]["status"], "lagging")
             self.assertEqual(cli_payload["pin_drift"][0]["unpinned_commit_count"], 2)
+
+    def test_drift_precheck_pin_status_covers_sync_lagging_stale_unknown_missing_and_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = root / "backend"
+            _init_repo(backend, origin="https://github.com/example/backend.git")
+
+            # Target repo at commit B (ahead of A)
+            target_ahead = root / "target-ahead"
+            ahead_a = _init_repo(target_ahead, origin="https://github.com/example/target-ahead.git")
+            ahead_b = _commit_file(target_ahead, "app.js", "v2\n", "feat: next commit")
+
+            # Target repo checked out at older commit A while newer commit B exists in its object DB
+            target_behind = root / "target-behind"
+            behind_a = _init_repo(target_behind, origin="https://github.com/example/target-behind.git")
+            behind_b = _commit_file(target_behind, "app.js", "v2\n", "feat: pinned newer commit")
+            subprocess.run(["git", "checkout", "-q", behind_a], cwd=target_behind, check=True, env=_git_env())
+
+            # Target repo at commit A without commit B in its object DB (un-fetched stale checkout)
+            target_stale = root / "target-stale"
+            stale_a = _init_repo(target_stale, origin="https://github.com/example/target-stale.git")
+            remote_only = root / "remote-only"
+            _init_repo(remote_only)
+            unknown_b = _commit_file(remote_only, "app.js", "v2\n", "feat: only on remote")
+
+            _commit_file(backend, "pins/in-sync-full.json", json.dumps({"source": {"revision": ahead_b}}), "pin full sync")
+            _commit_file(backend, "pins/in-sync-short.json", json.dumps({"source": {"revision": ahead_b[:12]}}), "pin short sync")
+            _commit_file(backend, "pins/lagging.json", json.dumps({"source": {"revision": ahead_a}}), "pin lagging")
+            _commit_file(backend, "pins/behind-full.json", json.dumps({"source": {"revision": behind_b}}), "pin behind full")
+            _commit_file(backend, "pins/behind-short.json", json.dumps({"source": {"revision": behind_b[:12]}}), "pin behind short")
+            _commit_file(backend, "pins/unknown.json", json.dumps({"source": {"revision": unknown_b}}), "pin unknown rev")
+            _commit_file(backend, "pins/empty-field.json", json.dumps({"source": {}}), "pin missing field")
+
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+
+[[patrols]]
+id = "intent-steward"
+repos = [
+  {json.dumps(str(backend))},
+  {json.dumps(str(target_ahead))},
+  {json.dumps(str(target_behind))},
+  {json.dumps(str(target_stale))},
+]
+
+[patrols.precheck_config]
+include_github_prs = false
+pin_checks = [
+  {{ source_repo = "example/backend", pin_file = "pins/in-sync-full.json", target_repo = "example/target-ahead", name = "in-sync-full" }},
+  {{ source_repo = "example/backend", pin_file = "pins/in-sync-short.json", target_repo = "example/target-ahead", name = "in-sync-short" }},
+  {{ source_repo = "example/backend", pin_file = "pins/lagging.json", target_repo = "example/target-ahead", name = "lagging" }},
+  {{ source_repo = "example/backend", pin_file = "pins/behind-full.json", target_repo = "example/target-behind", name = "behind-full" }},
+  {{ source_repo = "example/backend", pin_file = "pins/behind-short.json", target_repo = "example/target-behind", name = "behind-short" }},
+  {{ source_repo = "example/backend", pin_file = "pins/unknown.json", target_repo = "example/target-stale", name = "unknown-rev" }},
+  {{ source_repo = "example/backend", pin_file = "pins/empty-field.json", target_repo = "example/target-ahead", name = "missing-field" }},
+  {{ source_repo = "example/backend", pin_file = "pins/in-sync-full.json", target_repo = "example/not-checked-out", name = "missing-target-checkout" }},
+  {{ source_repo = "example/not-checked-out", pin_file = "pins/in-sync-full.json", target_repo = "example/target-ahead", name = "missing-source-checkout" }},
+]
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            patrol = next(p for p in cfg.patrols if p.id == "intent-steward")
+            res = run_drift_precheck(cfg, patrol)
+            by_name = {item["name"]: item for item in res["pin_drift"]}
+
+            self.assertEqual(by_name["in-sync-full"]["status"], "in_sync")
+            self.assertEqual(by_name["in-sync-full"]["unpinned_commit_count"], 0)
+            self.assertEqual(by_name["in-sync-short"]["status"], "in_sync")
+            self.assertEqual(by_name["in-sync-short"]["unpinned_commit_count"], 0)
+
+            self.assertEqual(by_name["lagging"]["status"], "lagging")
+            self.assertEqual(by_name["lagging"]["unpinned_commit_count"], 1)
+            self.assertTrue(any("next commit" in c for c in by_name["lagging"]["unpinned_commits"]))
+
+            self.assertEqual(by_name["behind-full"]["status"], "target_behind_pin")
+            self.assertEqual(by_name["behind-full"]["target_head"], behind_a[:12])
+            self.assertEqual(by_name["behind-full"]["pinned_revision"], behind_b[:12])
+            self.assertEqual(by_name["behind-full"]["unpinned_commit_count"], 0)
+            self.assertEqual(by_name["behind-short"]["status"], "target_behind_pin")
+            self.assertEqual(by_name["behind-short"]["unpinned_commit_count"], 0)
+
+            self.assertEqual(by_name["unknown-rev"]["status"], "pinned_revision_unknown")
+            self.assertEqual(by_name["unknown-rev"]["target_head"], stale_a[:12])
+            self.assertEqual(by_name["unknown-rev"]["pinned_revision"], unknown_b[:12])
+            self.assertEqual(by_name["unknown-rev"]["unpinned_commit_count"], 0)
+
+            self.assertEqual(by_name["missing-field"]["status"], "pin_missing")
+            self.assertEqual(by_name["missing-field"]["pinned_revision"], "")
+            self.assertEqual(by_name["missing-target-checkout"]["status"], "checkout_unavailable")
+            self.assertEqual(by_name["missing-source-checkout"]["status"], "checkout_unavailable")
+
+    def test_drift_precheck_pin_status_surfaces_git_error_on_unborn_head_and_git_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = root / "backend"
+            _init_repo(backend, origin="https://github.com/example/backend.git")
+
+            target_behind = root / "target-behind"
+            behind_a = _init_repo(target_behind, origin="https://github.com/example/target-behind.git")
+            behind_b = _commit_file(target_behind, "app.js", "v2\n", "feat: newer commit")
+            subprocess.run(["git", "checkout", "-q", behind_a], cwd=target_behind, check=True, env=_git_env())
+
+            target_unborn = root / "target-unborn"
+            target_unborn.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=target_unborn, check=True, env=_git_env())
+            subprocess.run(
+                ["git", "remote", "add", "origin", "https://github.com/example/target-unborn.git"],
+                cwd=target_unborn,
+                check=True,
+                env=_git_env(),
+            )
+
+            _commit_file(backend, "pins/pin.json", json.dumps({"source": {"revision": behind_b}}), "pin newer commit")
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+
+[[patrols]]
+id = "intent-steward"
+repos = [{json.dumps(str(backend))}, {json.dumps(str(target_behind))}, {json.dumps(str(target_unborn))}]
+
+[patrols.precheck_config]
+include_github_prs = false
+pin_checks = [
+  {{ source_repo = "example/backend", pin_file = "pins/pin.json", target_repo = "example/target-behind", name = "behind" }},
+  {{ source_repo = "example/backend", pin_file = "pins/pin.json", target_repo = "example/target-unborn", name = "unborn" }},
+]
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            patrol = next(p for p in cfg.patrols if p.id == "intent-steward")
+
+            baseline = {item["name"]: item for item in run_drift_precheck(cfg, patrol)["pin_drift"]}
+            self.assertEqual(baseline["behind"]["status"], "target_behind_pin")
+            self.assertEqual(baseline["unborn"]["status"], "git_error")
+
+            real_safe_git = patrol_prechecks_mod._safe_git
+
+            for failing_subcmd, fail_rc in (("cat-file", -1), ("log", 128), ("merge-base", 128)):
+                def _fail(
+                    repo_dir: Path,
+                    args: list[str],
+                    *,
+                    timeout_s: float = 25.0,
+                    _sub: str = failing_subcmd,
+                    _rc: int = fail_rc,
+                ) -> tuple[int, str]:
+                    if args and args[0] == _sub and (_sub != "log" or ".." in args[-1]):
+                        return _rc, ""
+                    return real_safe_git(repo_dir, args, timeout_s=timeout_s)
+
+                with mock.patch.object(patrol_prechecks_mod, "_safe_git", side_effect=_fail):
+                    by_name = {item["name"]: item for item in run_drift_precheck(cfg, patrol)["pin_drift"]}
+                self.assertEqual(by_name["behind"]["status"], "git_error", f"expected git_error on {failing_subcmd} rc={fail_rc}")
 
     def test_craft_precheck_profile_cmd_symbol_checks_and_dependabot_prs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1862,6 +2026,7 @@ pin_checks = [
             self.assertEqual(cli_pre.exit_code, 0, cli_pre.output)
             parsed = json.loads(cli_pre.output)
             self.assertEqual(parsed["pin_drift"][0]["pinned_revision"], "[invalid-revision]")
+            self.assertEqual(parsed["pin_drift"][0]["status"], "pinned_revision_unknown")
             self.assertNotIn("acme-project", cli_pre.output)
 
             cli_run = runner.invoke(
