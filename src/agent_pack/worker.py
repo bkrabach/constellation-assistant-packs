@@ -71,7 +71,7 @@ MAX_REVIEW_RETRIES = 10
 RECOMMENDED_MAX_REVIEW_RETRIES = 3
 MAX_REVIEW_FEEDBACK_CHARS = 8_000
 MAX_PUBLIC_BLOB_BYTES = 20_000_000
-MAX_DIFF_SECRET_SCAN_LINES = 20_000
+MAX_DIFF_SCAN_LINES = 20_000
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 FRONTEND_TEXT_ASSET_EXTS = frozenset({".js", ".mjs", ".cjs", ".css", ".map", ".json", ".svg"})
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -1504,9 +1504,9 @@ def _split_lf_lines(text: str) -> list[str]:
     return lines
 
 
-def _text_introduces_secret(old_text: str, new_text: str) -> bool:
-    """True if ``new_text`` has any ``SECRET_RE`` match not inside a single untouched line block from ``old_text``."""
-    matches = [match.span() for match in SECRET_RE.finditer(new_text)]
+def _text_introduces_pattern(old_text: str, new_text: str, pattern: re.Pattern[str]) -> bool:
+    """True if ``new_text`` has any ``pattern`` match not inside a single untouched line block from ``old_text``."""
+    matches = [match.span() for match in pattern.finditer(new_text)]
     if not matches or old_text == new_text:
         return False
     old_lines = _split_lf_lines(old_text)
@@ -1535,7 +1535,7 @@ def _text_introduces_secret(old_text: str, new_text: str) -> bool:
         return False
     mid_old = old_lines[prefix : len(old_lines) - suffix]
     mid_new = new_lines[prefix : len(new_lines) - suffix]
-    if not mid_old or not mid_new or len(mid_old) + len(mid_new) > MAX_DIFF_SECRET_SCAN_LINES:
+    if not mid_old or not mid_new or len(mid_old) + len(mid_new) > MAX_DIFF_SCAN_LINES:
         return True
     equal_spans: list[tuple[int, int]] = []
     for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, mid_old, mid_new, autojunk=False).get_opcodes():
@@ -1553,9 +1553,10 @@ def _text_introduces_secret(old_text: str, new_text: str) -> bool:
     return False
 
 
-def _blob_introduces_secret(
+def _blob_introduces_pattern(
     repo: str,
     *,
+    pattern: re.Pattern[str],
     old_mode: str,
     new_mode: str,
     old_sha: str,
@@ -1563,8 +1564,8 @@ def _blob_introduces_secret(
     status: str,
     new_blob: bytes,
 ) -> bool:
-    """True if ``new_blob`` introduces a secret (full scan for new/non-UTF-8 files; diff scan for modified UTF-8 text)."""
-    if not _blob_matches(new_blob, _has_secret):
+    """True if ``new_blob`` introduces a ``pattern`` match (full scan for new/non-UTF-8 files; diff scan for modified UTF-8 text)."""
+    if not _blob_matches(new_blob, pattern.search):
         return False
     is_modified_regular = (
         status == "M"
@@ -1583,7 +1584,7 @@ def _blob_introduces_secret(
         new_text = new_blob.decode("utf-8")
     except UnicodeDecodeError:
         return True
-    if not _has_secret(new_text):
+    if not pattern.search(new_text):
         return True
     old_blob = _read_git_object(repo, "blob", old_sha)
     if b"\0" in old_blob:
@@ -1592,7 +1593,7 @@ def _blob_introduces_secret(
         old_text = old_blob.decode("utf-8")
     except UnicodeDecodeError:
         return True
-    return _text_introduces_secret(old_text, new_text)
+    return _text_introduces_pattern(old_text, new_text, pattern)
 
 
 def _is_inspectable_public_blob(data: bytes, *, allow_sparse_controls: bool = False) -> bool:
@@ -1747,8 +1748,9 @@ def _check_publication_boundaries(
             blob = _read_git_object(repo, "blob", new_sha)
             if _is_lfs_pointer(blob):
                 raise WorkerError("refusing to publish Git LFS pointer without verified LFS object upload")
-            if _blob_introduces_secret(
+            if _blob_introduces_pattern(
                 repo,
+                pattern=SECRET_RE,
                 old_mode=old_mode,
                 new_mode=new_mode,
                 old_sha=old_sha,
@@ -1758,7 +1760,16 @@ def _check_publication_boundaries(
             ):
                 raise WorkerError("refusing to publish secret material in blob content")
             if check_private:
-                if _blob_matches(blob, _has_private_repo_ref):
+                if _blob_introduces_pattern(
+                    repo,
+                    pattern=PRIVATE_SUFFIX_RE,
+                    old_mode=old_mode,
+                    new_mode=new_mode,
+                    old_sha=old_sha,
+                    new_sha=new_sha,
+                    status=status,
+                    new_blob=blob,
+                ):
                     raise WorkerError(
                         f"refusing to publish private (-personal) reference in blob content to public repository {gh_repo}"
                     )
