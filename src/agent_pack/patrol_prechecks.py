@@ -668,6 +668,40 @@ def _audit_permissions(paths: tuple[Path, ...], *, max_depth: int = 3) -> list[s
 # --- the four generic council prechecks -------------------------------------
 
 
+def _classify_pin_drift(
+    src_dir: Path | None,
+    tgt_dir: Path | None,
+    pinned_rev: str,
+    tgt_head: str,
+    rc_head: int,
+    *,
+    timeout_s: float,
+) -> tuple[str, list[str]]:
+    """Classify pin drift between source pin revision and local target HEAD."""
+    if src_dir is None or tgt_dir is None:
+        return "checkout_unavailable", []
+    if not pinned_rev:
+        return "pin_missing", []
+    if not _SAFE_REV_RE.fullmatch(pinned_rev):
+        return "pinned_revision_unknown", []
+    if rc_head != 0 or not tgt_head or not _SAFE_REV_RE.fullmatch(tgt_head):
+        return "git_error", []
+    rc_cat, _ = _safe_git(tgt_dir, ["cat-file", "-e", f"{pinned_rev}^{{commit}}"], timeout_s=timeout_s)
+    if rc_cat == -1:
+        return "git_error", []
+    if rc_cat != 0:
+        return "pinned_revision_unknown", []
+    rc_log, log_out = _safe_git(tgt_dir, ["log", "--oneline", f"{pinned_rev}..{tgt_head}"], timeout_s=timeout_s)
+    if rc_log != 0:
+        return "git_error", []
+    if log_out:
+        return "lagging", log_out.splitlines()[:12]
+    if tgt_head.lower().startswith(pinned_rev.lower()):
+        return "in_sync", []
+    rc_anc, _ = _safe_git(tgt_dir, ["merge-base", "--is-ancestor", tgt_head, pinned_rev], timeout_s=timeout_s)
+    return ("target_behind_pin" if rc_anc == 0 else "git_error"), []
+
+
 def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     """Cross-repo pin drift, recent commits, overlay-vs-public inventory, and open PRs."""
     pc = patrol.precheck_config
@@ -704,15 +738,14 @@ def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
                     if isinstance(val, str):
                         pinned_rev = val.strip()
         tgt_head = ""
-        unpinned: list[str] = []
+        rc_head = -1
         if tgt_dir is not None:
-            rc, out = _safe_git(tgt_dir, ["rev-parse", "HEAD"], timeout_s=timeout_s)
-            if rc == 0:
+            rc_head, out = _safe_git(tgt_dir, ["rev-parse", "HEAD"], timeout_s=timeout_s)
+            if rc_head == 0:
                 tgt_head = out
-            if pinned_rev and tgt_head and _SAFE_REV_RE.fullmatch(pinned_rev) and _SAFE_REV_RE.fullmatch(tgt_head):
-                rc_log, log_out = _safe_git(tgt_dir, ["log", "--oneline", f"{pinned_rev}..{tgt_head}"], timeout_s=timeout_s)
-                if rc_log == 0 and log_out:
-                    unpinned = log_out.splitlines()[:12]
+        status, unpinned = _classify_pin_drift(
+            src_dir, tgt_dir, pinned_rev, tgt_head, rc_head, timeout_s=timeout_s
+        )
         out_src = _sanitize_path_text(src_slug, patrol.private_markers, compiled_leak_pats) if is_public else src_slug
         out_tgt = _sanitize_path_text(tgt_slug, patrol.private_markers, compiled_leak_pats) if is_public else tgt_slug
         out_pin = _sanitize_path_text(pin_rel, patrol.private_markers, compiled_leak_pats) if is_public else pin_rel
@@ -737,6 +770,7 @@ def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
             "target_repo": out_tgt,
             "pinned_revision": safe_pinned,
             "target_head": safe_head,
+            "status": status,
             "unpinned_commit_count": len(unpinned),
             "unpinned_commits": unpinned,
         })
