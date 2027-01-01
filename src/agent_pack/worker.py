@@ -40,6 +40,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -89,6 +90,11 @@ PR_JSON_FIELDS = (
     "body",
 )
 REJECTION_VERDICTS = frozenset({"request_changes", "reject", "rejected", "changes_requested"})
+LFS_VERSION_PREFIXES = (
+    "https://git-lfs.github.com/spec/",
+    "https://hawser.github.com/spec/",
+    "https://git-media.io/v/",
+)
 BACKENDS = ("amplifier", "agent-runtime")
 CANCEL_WAIT_S = 30.0
 BLOCKED_RE = re.compile(r"^[\s>#*_`-]*(BLOCKED|NEEDS_HUMAN)\b[*_`]*\s*:", re.MULTILINE)
@@ -140,6 +146,10 @@ class Unconfirmed(Exception):
 
 class _InvalidPushTarget(WorkerError):
     """The configured auto-PR target is invalid, forbidden, or redirected."""
+
+
+class _ConfirmedMismatch(WorkerError):
+    """Live remote refs or PR metadata confirmed a head/base mismatch with the reviewed commit."""
 
 
 # Set by SIGTERM/SIGINT. Only the model turn and the idle wait react to it, so cleanup is never cut off.
@@ -1351,11 +1361,47 @@ def _has_secret(text: str) -> bool:
     return bool(SECRET_RE.search(text))
 
 
-def _blob_texts(data: bytes) -> tuple[str, ...]:
-    texts = [data.decode("utf-8", errors="replace")]
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        texts.append(data.decode("utf-16", errors="replace"))
-    return tuple(texts)
+def _blob_matches(data: bytes, predicate) -> bool:
+    """Check raw bytes as UTF-8 and all byte alignments of UTF-16LE/BE and UTF-32LE/BE."""
+    if predicate(data.decode("utf-8", errors="replace")):
+        return True
+    for width, enc in ((2, "utf-16-le"), (2, "utf-16-be"), (4, "utf-32-le"), (4, "utf-32-be")):
+        for offset in range(width):
+            chunk = data[offset:]
+            usable = len(chunk) - (len(chunk) % width)
+            if usable >= width and predicate(chunk[:usable].decode(enc, errors="replace")):
+                return True
+    return False
+
+
+def _is_lfs_pointer(data: bytes) -> bool:
+    if len(data) > 4096 or b"\0" in data:
+        return False
+    fields: dict[str, str] = {}
+    for line in data.removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="ignore").splitlines():
+        if " " in line:
+            key, val = line.split(" ", 1)
+            fields.setdefault(key, val.strip())
+    return fields.get("version", "").startswith(LFS_VERSION_PREFIXES) and fields.get("oid", "").startswith("sha256:")
+
+
+def _is_inspectable_public_blob(data: bytes) -> bool:
+    """True only for printable UTF-8 or BOM-marked UTF-16/UTF-32 text (blocks opaque/compressed blobs)."""
+    if not data:
+        return True
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        enc = "utf-32"
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        enc = "utf-16"
+    elif b"\0" in data:
+        return False
+    else:
+        enc = "utf-8"
+    try:
+        text = data.decode(enc)
+    except UnicodeDecodeError:
+        return False
+    return "\0" not in text and all(ch in "\t\n\r" or (ord(ch) >= 0x20 and not 0x7F <= ord(ch) <= 0x9F) for ch in text)
 
 
 def _gh_json(
@@ -1453,8 +1499,13 @@ def _check_publication_boundaries(
     seen_blobs: set[str] = set()
     for commit in commits:
         _check_active(custody)
-        for text in _blob_texts(_read_git_object(repo, "commit", commit)):
-            check_text("commit object", text)
+        raw_commit = _read_git_object(repo, "commit", commit)
+        if _blob_matches(raw_commit, _has_secret):
+            raise WorkerError("refusing to publish secret material in commit object")
+        if check_private and _blob_matches(raw_commit, _has_private_repo_ref):
+            raise WorkerError(
+                f"refusing to publish private (-personal) reference in commit object to public repository {gh_repo}"
+            )
         raw = _git("-C", repo, "diff-tree", "--no-commit-id", "--root", "-r", "-t", "-m", "-z", "--no-renames", commit)
         parts = [p for p in raw.split("\0") if p] if raw else []
         if len(parts) % 2 != 0:
@@ -1469,8 +1520,20 @@ def _check_publication_boundaries(
                 continue
             seen_blobs.add(new_sha)
             _check_active(custody)
-            for text in _blob_texts(_read_git_object(repo, "blob", new_sha)):
-                check_text("blob content", text)
+            blob = _read_git_object(repo, "blob", new_sha)
+            if _is_lfs_pointer(blob):
+                raise WorkerError("refusing to publish Git LFS pointer without verified LFS object upload")
+            if _blob_matches(blob, _has_secret):
+                raise WorkerError("refusing to publish secret material in blob content")
+            if check_private:
+                if _blob_matches(blob, _has_private_repo_ref):
+                    raise WorkerError(
+                        f"refusing to publish private (-personal) reference in blob content to public repository {gh_repo}"
+                    )
+                if not _is_inspectable_public_blob(blob):
+                    raise WorkerError(
+                        f"refusing to auto-publish opaque or unsupported-encoding blob ({rel_path}) to public repository {gh_repo}"
+                    )
 
 
 def _preflight_auto_pr(
@@ -1574,7 +1637,15 @@ def _extract_pr_url(text: str) -> str | None:
 
 
 def _build_pr_metadata(
-    cfg: WorkerConfig, item: dict, branch: str, base_branch: str, gh_repo: str, push_url: str, head: str, gate: dict,
+    cfg: WorkerConfig,
+    item: dict,
+    branch: str,
+    base_branch: str,
+    gh_repo: str,
+    push_url: str,
+    head: str,
+    gate: dict,
+    attempt_marker: str,
 ) -> tuple[str, str]:
     raw_approvals = [str(entry) for entry in gate.get("approvals", ())]
     if any(
@@ -1595,10 +1666,161 @@ def _build_pr_metadata(
     ]
     if approvals:
         body_lines.append(f"- Independent review approvals: {', '.join(approvals)}")
+    body_lines.append(attempt_marker)
     pr_body = "\n".join(body_lines)
     if "\0" in pr_title or "\0" in pr_body or len(pr_body) > 4000:
         raise WorkerError("refusing to open PR with invalid or oversized PR body")
     return pr_title, pr_body
+
+
+def _assert_repo_unchanged(
+    cfg: WorkerConfig,
+    repo: Path,
+    gh_repo: str,
+    expected_id: str,
+    expected_private: bool,
+    custody: subprocess.Popen | None,
+    stage: str,
+) -> None:
+    repo_id, is_private = _verify_canonical_repo(cfg, repo, gh_repo, custody)
+    if is_private != expected_private:
+        raise WorkerError(f"origin repository visibility changed {stage}")
+    if repo_id != expected_id:
+        raise WorkerError(f"origin repository identity changed {stage}")
+
+
+def _verify_live_refs(
+    repo: str,
+    push_url: str,
+    branch: str,
+    base_branch: str,
+    base: str,
+    head: str,
+    push_env: dict[str, str],
+    custody: subprocess.Popen | None,
+    *,
+    require_branch: bool = True,
+) -> None:
+    """Revalidate remote default branch, reviewed merge-base, and (optionally) feature branch SHA via Git."""
+    cur_base_branch, cur_base_sha, cur_branch_sha = _inspect_remote_refs(repo, push_url, branch, push_env, custody)
+    if require_branch and cur_branch_sha != head:
+        raise _ConfirmedMismatch("remote branch head moved away from the reviewed commit")
+    if (
+        cur_base_branch != base_branch
+        or not _is_ancestor(repo, base, cur_base_sha)
+        or _git("-C", repo, "merge-base", "--all", head, cur_base_sha).splitlines() != [base]
+    ):
+        raise _ConfirmedMismatch(
+            f"PR merge-base with remote {cur_base_branch or base_branch} changed; refusing to publish unreviewed diff"
+        )
+
+
+def _is_attributed_open_pr(entry: object, gh_repo: str, branch: str, base_branch: str, attempt_marker: str) -> str | None:
+    if not isinstance(entry, dict):
+        return None
+    url = entry.get("url")
+    if not isinstance(url, str) or not _pr_url_in_repo(url.strip(), gh_repo):
+        return None
+    if str(entry.get("state") or "").upper() != "OPEN":
+        return None
+    if entry.get("headRefName") != branch or entry.get("baseRefName") != base_branch:
+        return None
+    if not _pr_head_repo_matches(entry, gh_repo):
+        return None
+    body = entry.get("body")
+    return url.strip() if isinstance(body, str) and attempt_marker in body else None
+
+
+def _close_mismatched_pr(
+    cfg: WorkerConfig, repo: Path, gh_repo: str, url: str, custody: subprocess.Popen | None,
+) -> str:
+    if not _pr_url_in_repo(url, gh_repo):
+        return "not closed (URL did not match target repository)"
+    rc, stdout, stderr = _gh(
+        cfg, repo, custody, "pr", "close", url, f"--repo={gh_repo}",
+        "--comment=Closed automatically: PR head/base no longer matches the independently reviewed commit.",
+    )
+    if rc == 0:
+        return f"closed mismatched PR {url}"
+    return f"failed to close mismatched PR {url} (exit {rc}): {redact((stderr or stdout).strip())[:200]}"
+
+
+def _verify_created_pr_or_close(
+    cfg: WorkerConfig,
+    repo: Path,
+    gh_repo: str,
+    raw_url: str,
+    branch: str,
+    head: str,
+    base_branch: str,
+    attempt_marker: str,
+    custody: subprocess.Popen | None,
+    check_live_refs,
+) -> str:
+    req_norm = _normalize_pr_url(raw_url)
+    entry = _view_pr(cfg, repo, gh_repo, raw_url, custody)
+    entry_url = entry.get("url") if isinstance(entry.get("url"), str) else ""
+    if req_norm is None or _normalize_pr_url(entry_url) != req_norm:
+        raise WorkerError(
+            f"viewed PR URL disagreed with requested PR URL ({raw_url}); refusing to accept or close automatically"
+        )
+    attributed = _is_attributed_open_pr(entry, gh_repo, branch, base_branch, attempt_marker)
+    head_oid = entry.get("headRefOid")
+    if attributed:
+        if not isinstance(head_oid, str) or not SHA_RE.fullmatch(head_oid):
+            raise WorkerError(f"PR metadata is missing a valid headRefOid ({attributed}; manual reconciliation required)")
+        mismatch_reason = "PR headRefOid did not match reviewed commit" if head_oid != head else ""
+        if not mismatch_reason:
+            try:
+                check_live_refs()
+            except _ConfirmedMismatch as exc:
+                mismatch_reason = str(exc)
+        if not mismatch_reason:
+            return attributed
+        close_note = _close_mismatched_pr(cfg, repo, gh_repo, attributed, custody)
+        raise WorkerError(f"created PR failed head/base/repository verification: {mismatch_reason} ({close_note})")
+    matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
+    if matched:
+        check_live_refs()
+        return matched
+    raise WorkerError(
+        f"created PR failed head/base/repository verification (not closed: PR {raw_url} was not positively attributed)"
+    )
+
+
+def _reconcile_ambiguous_create(
+    cfg: WorkerConfig,
+    repo: Path,
+    gh_repo: str,
+    branch: str,
+    head: str,
+    base_branch: str,
+    attempt_marker: str,
+    pre_existing_urls: set[str],
+    custody: subprocess.Popen | None,
+    check_live_refs,
+    *,
+    create_error: str | None = None,
+) -> str:
+    """Single bounded lookup for a newly created attributed PR after an ambiguous ``gh pr create`` outcome."""
+    _check_active(custody)
+    try:
+        entries = _list_open_prs(cfg, repo, gh_repo, branch, custody)
+    except WorkerError as exc:
+        prefix = f"{create_error}; " if create_error else ""
+        raise WorkerError(f"{prefix}reconciliation failed ({exc}); manual reconciliation required") from exc
+    attributed = [
+        url for entry in entries
+        if (url := _is_attributed_open_pr(entry, gh_repo, branch, base_branch, attempt_marker))
+        and url not in pre_existing_urls
+    ]
+    if len(attributed) == 1:
+        return _verify_created_pr_or_close(
+            cfg, repo, gh_repo, attributed[0], branch, head, base_branch, attempt_marker, custody, check_live_refs,
+        )
+    prefix = f"{create_error}; " if create_error else "gh pr create did not return a PR URL; "
+    detail = "multiple attributed PRs found" if len(attributed) > 1 else "no attributed PR found"
+    raise WorkerError(f"{prefix}{detail} during reconciliation (manual reconciliation required)")
 
 
 def open_pull_request(
@@ -1648,7 +1870,10 @@ def open_pull_request(
             f"remote branch {branch} already exists at {remote_branch_sha[:12]}; refusing to overwrite"
         )
 
-    pr_title, pr_body = _build_pr_metadata(cfg, item, branch, base_branch, gh_repo, push_url, head, gate)
+    attempt_marker = f"<!-- agent-pack-pr-attempt: {secrets.token_hex(16)} -->"
+    pr_title, pr_body = _build_pr_metadata(
+        cfg, item, branch, base_branch, gh_repo, push_url, head, gate, attempt_marker,
+    )
     _check_publication_boundaries(
         repo,
         gh_repo,
@@ -1662,6 +1887,13 @@ def open_pull_request(
         pr_body=pr_body,
         custody=custody,
     )
+
+    check_live_refs = lambda: _verify_live_refs(
+        repo, push_url, branch, base_branch, base, head, push_env, custody, require_branch=True,
+    )
+    # Revalidate live base merge-base and canonical identity/visibility immediately before push.
+    _verify_live_refs(repo, push_url, branch, base_branch, base, head, push_env, custody, require_branch=False)
+    _assert_repo_unchanged(cfg, route.repo_path, gh_repo, repo_id, is_private, custody, "before push")
 
     remote_ref = f"refs/heads/{branch}"
     if not remote_branch_sha:
@@ -1677,10 +1909,27 @@ def open_pull_request(
         if rc != 0:
             raise WorkerError(f"git push failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
 
-    for entry in _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody):
-        existing = _pr_matches(entry, gh_repo, branch, head, base_branch)
-        if existing:
-            return existing
+    check_live_refs()
+    pre_entries = _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody)
+    pre_existing_urls = {
+        entry["url"].strip()
+        for entry in pre_entries
+        if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].strip()
+    }
+    existing = next(
+        (matched for entry in pre_entries if (matched := _pr_matches(entry, gh_repo, branch, head, base_branch))),
+        None,
+    )
+    # Revalidate live remote refs and canonical identity/visibility right before PR reuse or creation.
+    check_live_refs()
+    _assert_repo_unchanged(cfg, route.repo_path, gh_repo, repo_id, is_private, custody, "before PR creation")
+    if existing:
+        entry = _view_pr(cfg, route.repo_path, gh_repo, existing, custody)
+        matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
+        if not matched or _normalize_pr_url(matched) != _normalize_pr_url(existing):
+            raise WorkerError("existing PR failed head/base/repository verification")
+        check_live_refs()
+        return matched
 
     argv = [
         "pr", "create",
@@ -1692,18 +1941,28 @@ def open_pull_request(
     ]
     if route.auto_pr_draft:
         argv.append("--draft")
-    rc, stdout, stderr = _gh(cfg, route.repo_path, custody, *argv)
+    try:
+        rc, stdout, stderr = _gh(cfg, route.repo_path, custody, *argv)
+    except WorkerError as exc:
+        return _reconcile_ambiguous_create(
+            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
+            pre_existing_urls, custody, check_live_refs, create_error=str(exc),
+        )
     if rc != 0:
-        raise WorkerError(f"gh pr create failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+        err = f"gh pr create failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}"
+        return _reconcile_ambiguous_create(
+            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
+            pre_existing_urls, custody, check_live_refs, create_error=err,
+        )
     raw_url = _extract_pr_url(stdout)
     if not raw_url:
-        raise WorkerError("gh pr create did not return a PR URL")
-    entry = _view_pr(cfg, route.repo_path, gh_repo, raw_url, custody)
-    matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
-    req_norm = _normalize_pr_url(raw_url)
-    if not matched or req_norm is None or _normalize_pr_url(matched) != req_norm:
-        raise WorkerError("created PR failed head/base/repository verification")
-    return matched
+        return _reconcile_ambiguous_create(
+            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
+            pre_existing_urls, custody, check_live_refs,
+        )
+    return _verify_created_pr_or_close(
+        cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, attempt_marker, custody, check_live_refs,
+    )
 
 
 # --- settlement -------------------------------------------------------------

@@ -1,6 +1,7 @@
 """Scoped autonomous Beads worker: config safety, settlement honesty, and cleanup."""
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -248,12 +250,16 @@ if args[:2] == ["pr", "list"]:
     state["last_list_branch"] = branch
     state_path.write_text(json.dumps(state))
     entries = [expand_entry(e, branch, repo_slug) for e in state.get("existing", [])]
+    created = state.get("created")
+    if isinstance(created, dict) and str(created.get("state") or "").upper() == "OPEN" and created.get("headRefName") == branch:
+        if not any(e.get("url") == created.get("url") for e in entries):
+            entries.append(dict(created))
     print(json.dumps(entries))
     sys.exit(0)
 if args[:2] == ["pr", "create"]:
     branch, base, repo_slug, body = opt("--head="), opt("--base=") or "main", opt("--repo="), opt("--body=")
     url = (state.get("created_url") or state.get("create_output", "https://github.com/example/project/pull/42")).strip()
-    if not state.get("fail_create"):
+    if state.get("persist_on_fail_create") or not state.get("fail_create"):
         state["created"] = {
             "number": 42,
             "url": url,
@@ -275,13 +281,26 @@ if args[:2] == ["pr", "view"]:
     if state.get("fail_view"):
         sys.stderr.write(state["fail_view"])
         sys.exit(1)
+    view_url, repo_slug = (args[2] if len(args) > 2 else ""), opt("--repo=")
     view_payload = dict(state.get("created") or {})
+    if not view_payload:
+        for entry in state.get("existing", []):
+            if entry.get("url") == view_url:
+                view_payload = expand_entry(entry, state.get("last_list_branch", ""), repo_slug)
+                break
     for k, v in (state.get("view_override") or {}).items():
         if v == "$DELETE":
             view_payload.pop(k, None)
         else:
             view_payload[k] = v
     print(json.dumps(view_payload))
+    sys.exit(0)
+if args[:2] == ["pr", "close"]:
+    close_url = args[2] if len(args) > 2 else ""
+    state["closed_urls"] = [*list(state.get("closed_urls") or []), close_url]
+    if isinstance(state.get("created"), dict) and state["created"].get("url") == close_url:
+        state["created"]["state"] = "CLOSED"
+    state_path.write_text(json.dumps(state))
     sys.exit(0)
 sys.stderr.write(f"unexpected gh args: {args}")
 sys.exit(2)
@@ -1140,12 +1159,12 @@ else:
         raw_calls = self.gh_raw_calls()
         self.assertEqual(
             [c["args"][:2] for c in raw_calls],
-            [["repo", "view"], ["repo", "view"], ["pr", "list"], ["pr", "create"], ["pr", "view"]],
+            [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "create"], ["pr", "view"]],
         )
         for call in raw_calls:
             self.assertIsNone(call["gh_repo_env"])
             self.assertIsNone(call["gh_host_env"])
-        create_args = raw_calls[3]["args"]
+        create_args = raw_calls[5]["args"]
         self.assertIn("--draft", create_args)
         self.assertIn("--title=[Fix] Add validation", create_args)
         body_arg = next(a for a in create_args if a.startswith("--body="))
@@ -1161,11 +1180,11 @@ else:
             record = self.run_once(gh_bin=str(self.gh), route="auto_pr = true\n" + self.reviewer(APPROVE_ALL))
         self.assertEqual((record["outcome"], record["item_state"], record["pr_url"]),
                          ("needs_review", "blocked", "https://github.com/example/project/pull/102"))
-        self.assertNotIn("--draft", self.gh_calls()[3])
+        self.assertNotIn("--draft", self.gh_calls()[5])
         self.assertIn("https://github.com/example/project/pull/102", self.tracker_state()[0][0]["block_reason"])
         self.assert_clean()
 
-    def test_auto_pr_reuses_matching_pr_and_rejects_mismatched_prs(self) -> None:
+    def test_auto_pr_reuses_matching_pr_closes_attributed_mismatch_and_reconciles_create(self) -> None:
         origin = self.add_bare_origin()
         route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
         # 1. Exact matching OPEN PR (real gh headRepository + headRepositoryOwner shape) is reused idempotently.
@@ -1178,7 +1197,10 @@ else:
         with self.patch_origin_slug(origin):
             record = self.run_once(gh_bin=str(self.gh), route=route)
         self.assertEqual((record["outcome"], record["pr_url"]), ("resolved", "https://github.com/example/project/pull/77"))
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["pr", "list"]])
+        self.assertEqual(
+            [c[:2] for c in self.gh_calls()],
+            [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "view"]],
+        )
         # 2. Direct unit verification of _pr_matches against all mismatch variants.
         valid = {
             "url": "https://github.com/example/project/pull/88", "state": "OPEN",
@@ -1192,17 +1214,38 @@ else:
             {"url": "https://github.com/example/project/pull/88?x=1"}, {"state": "CLOSED"}, {"state": "MERGED"},
         ):
             self.assertIsNone(worker._pr_matches({**valid, **bad}, "github.com/example/project", "worker/demo-1", "a" * 40, "main"))
-        # 3. Post-create gh pr view mismatch fails closed without resolving.
-        self.queue({"title": "Post-create mismatch"})
-        self.behave(shell="echo ok2 > ok2.txt && git add ok2.txt && git commit -qm ok2", reply="Done.")
-        self.gh_state(create_output="https://github.com/example/project/pull/89\n", view_override={"headRefOid": "0" * 40})
-        with self.patch_origin_slug(origin):
-            record = self.run_once(gh_bin=str(self.gh), route=route)
-        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
-        self.assertNotIn("pr_url", record)
+        # 3. Post-create confirmed headRefOid mismatch on attributed PR auto-closes it; unattributed PR is never closed.
+        for label, ov, expect_closed in (
+            ("attributed head mismatch", {"headRefOid": "0" * 40}, ["https://github.com/example/project/pull/89"]),
+            ("missing headRefOid indeterminate", {"headRefOid": "$DELETE"}, []),
+            ("unattributed body", {"headRefOid": "0" * 40, "body": "manual PR"}, []),
+        ):
+            with self.subTest(label):
+                self.queue({"title": f"Post-create {label}"})
+                self.behave(shell="echo ok2 > ok2.txt && git add ok2.txt && git commit -qm ok2", reply="Done.")
+                self.gh_state(create_output="https://github.com/example/project/pull/89\n", view_override=ov)
+                with self.patch_origin_slug(origin):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+                self.assertNotIn("pr_url", record)
+                gh_state = json.loads((self.root / "gh_state.json").read_text())
+                self.assertEqual(gh_state.get("closed_urls", []), expect_closed)
+        # 4. Ambiguous gh pr create (exits nonzero or omits URL after creating PR) reconciles via attempt marker.
+        for label, gh_kw in (
+            ("create fails after persisting", {"fail_create": "timeout", "persist_on_fail_create": True,
+                                               "created_url": "https://github.com/example/project/pull/91"}),
+            ("create omits URL", {"create_output": "", "created_url": "https://github.com/example/project/pull/92"}),
+        ):
+            with self.subTest(label):
+                self.queue({"title": f"Reconcile {label}"})
+                self.behave(shell="echo r > r.txt && git add r.txt && git commit -qm r", reply="Done.")
+                self.gh_state(**gh_kw)
+                with self.patch_origin_slug(origin):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["pr_url"]), ("resolved", gh_kw["created_url"]))
         self.assert_clean()
 
-    def test_auto_pr_push_target_and_canonical_repo_validation(self) -> None:
+    def test_auto_pr_push_target_canonical_repo_and_visibility_guards(self) -> None:
         self.assertEqual(worker._github_repo_slug("https://github.com/org/repo.git"), "github.com/org/repo")
         self.assertEqual(worker._github_repo_slug("git@github.com:org/repo.git"), "github.com/org/repo")
         self.assertEqual(worker._github_repo_slug("ssh://git@github.com/org/repo"), "github.com/org/repo")
@@ -1213,10 +1256,16 @@ else:
             self.assertIsNone(worker._github_repo_slug(bad_url), bad_url)
         origin = self.add_bare_origin()
         cfg = load_worker_config(self.config(gh_bin=str(self.gh)))
-        # Embedded credentials, multiple push URLs, and insteadOf rewrites are rejected.
-        git(self.repo, "remote", "set-url", "origin", "https://user:pass@github.com/example/project.git")
-        with self.assertRaisesRegex(worker._InvalidPushTarget, "embed credentials"):
-            worker._resolve_push_target(cfg, cfg.routes[0])
+        # Embedded credentials, plaintext http, non-GitHub path, forbidden pushurl, multiple push URLs, insteadOf rewrites.
+        for bad_remote, regex in (
+            ("https://user:pass@github.com/example/project.git", "embed credentials"),
+            ("http://github.com/example/project.git", "unambiguous GitHub"),
+            ("/tmp/local-non-github.git", "unambiguous GitHub"),
+            ("https://github.com/microsoft/amplifier-core.git", "forbidden repository"),
+        ):
+            git(self.repo, "remote", "set-url", "origin", bad_remote)
+            with self.subTest(bad_remote), self.assertRaisesRegex(worker._InvalidPushTarget, regex):
+                worker._resolve_push_target(cfg, cfg.routes[0])
         git(self.repo, "remote", "set-url", "origin", "https://github.com/example/project.git")
         git(self.repo, "remote", "set-url", "--add", "--push", "origin", "https://github.com/example/mirror.git")
         with self.assertRaisesRegex(worker._InvalidPushTarget, "different repositories"):
@@ -1230,24 +1279,32 @@ else:
         with self.assertRaisesRegex(worker._InvalidPushTarget, "URL rewriting"):
             worker._resolve_push_target(cfg, cfg.routes[0])
         git(self.repo, "config", "--unset", "url.https://evil.example/.pushInsteadOf")
-        # Redirected / forbidden canonical repo fails at preflight; mid-turn visibility flip fails pre-push.
+
+        # Preflight canonical redirect to forbidden repo, mid-scan visibility flip, and post-push transfer to forbidden repo.
         route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
         self.queue({"title": "Canonical redirect"})
         self.gh_state(repo_view={"nameWithOwner": "microsoft/amplifier-core", "url": "https://github.com/microsoft/amplifier-core"})
         with self.patch_origin_slug(origin):
             record = self.run_once(gh_bin=str(self.gh), route=route)
         self.assertEqual((record["outcome"], record["prompted"]), ("refused", False))
-        self.queue({"title": "Visibility flip mid-turn"})
-        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
-        self.gh_state(repo_view_seq=[{"isPrivate": True}, {"isPrivate": False}])
-        with self.patch_origin_slug(origin, "github.com/example/ops-personal"):
-            record = self.run_once(gh_bin=str(self.gh), route=route)
-        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
-        self.assertIn("identity changed", record["pr_error"])
+        for label, seq, slug, expected in (
+            ("visibility flip during scan", [{"isPrivate": True}, {"isPrivate": True}, {"isPrivate": False}],
+             "github.com/example/ops-personal", "visibility changed before push"),
+            ("transfer to forbidden post-push", [{}, {}, {}, {"nameWithOwner": "microsoft/amplifier-core",
+                                                              "url": "https://github.com/microsoft/amplifier-core"}],
+             "github.com/example/project", "canonical GitHub repository"),
+        ):
+            with self.subTest(label):
+                self.queue({"title": label})
+                self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+                self.gh_state(repo_view_seq=seq)
+                with self.patch_origin_slug(origin, slug):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+                self.assertIn(expected, record["pr_error"])
         self.assert_clean()
 
-    def test_auto_pr_publication_boundaries_secrets_and_personal_guard(self) -> None:
-        # Fast direct commit/blob boundary checks on self.repo.
+    def test_auto_pr_publication_boundaries_encodings_lfs_and_secrets(self) -> None:
         def commit_branch(name: str, files: dict[str, bytes], msg: str = "change") -> str:
             git(self.repo, "checkout", "--quiet", "-B", name, self.head)
             for rel, raw in files.items():
@@ -1267,39 +1324,78 @@ else:
                 item_id=item_id, branch_prefix="worker/", branch=branch, pr_title=pr_title, pr_body=pr_body,
             )
 
-        clean_sha = commit_branch("worker/clean", {"ok.txt": b"clean\n", "icon.png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"})
-        check("worker/clean", clean_sha)  # legitimate binary assets allowed on public repos
-        # Secrets blocked on both public and private repos.
-        secret_sha = commit_branch("worker/secret", {"cfg.txt": b"token=ghp_1234567890abcdef1234\n"})
-        for is_private, slug in ((False, "github.com/example/public-repo"), (True, "github.com/example/ops-personal")):
-            with self.assertRaisesRegex(WorkerError, "secret material"):
-                check("worker/secret", secret_sha, gh_repo=slug, is_private=is_private)
-        # Private -personal references blocked on public repos (metadata, commit msg, path, blob, UTF-16 BOM).
+        clean_sha = commit_branch("worker/clean", {"ok.txt": b"clean\n"})
+        check("worker/clean", clean_sha)
+        # Multi-encoding secrets (UTF-8, non-BOM UTF-16LE/BE, UTF-32LE/BE, intermediate commit, commit header) blocked everywhere.
+        for label, raw in (
+            ("utf8", b"token=ghp_1234567890abcdef1234\n"),
+            ("utf16le", "token=ghp_1234567890abcdef1234".encode("utf-16-le")),
+            ("utf16be", "token=ghp_1234567890abcdef1234".encode("utf-16-be")),
+            ("utf32le", "token=ghp_1234567890abcdef1234".encode("utf-32-le")),
+            ("utf32be", "token=ghp_1234567890abcdef1234".encode("utf-32-be")),
+        ):
+            sha = commit_branch(f"worker/sec-{label}", {"s.txt": raw})
+            for is_priv, slug in ((False, "github.com/example/public-repo"), (True, "github.com/example/ops-personal")):
+                with self.subTest((label, is_priv)), self.assertRaisesRegex(WorkerError, "secret material"):
+                    check(f"worker/sec-{label}", sha, gh_repo=slug, is_private=is_priv)
+        # Secret removed in a later commit + secret in raw commit header are both caught.
+        git(self.repo, "checkout", "--quiet", "-B", "worker/interm", self.head)
+        (self.repo / "s.txt").write_text("ghp_1234567890abcdef1234\n")
+        git(self.repo, "add", "s.txt")
+        git(self.repo, "commit", "--quiet", "-m", "step1")
+        (self.repo / "s.txt").unlink()
+        (self.repo / "ok.txt").write_text("clean\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "--quiet", "-m", "step2")
+        interm_sha = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "--quiet", "main")
+        with self.assertRaisesRegex(WorkerError, "secret material"):
+            check("worker/interm", interm_sha)
+        hdr_sha = commit_branch("worker/hdr-sec", {"ok.txt": b"clean\n"}, msg="uses Bearer abcdefghij1234567890")
+        with self.assertRaisesRegex(WorkerError, "secret material"):
+            check("worker/hdr-sec", hdr_sha)
+
+        # Git LFS pointers (canonical, legacy hawser, git-media) blocked on both public & private repos.
+        for label, ptr in (
+            ("lfs-spec", b"version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 123\n"),
+            ("hawser", b"version https://hawser.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 123\n"),
+            ("git-media", b"version https://git-media.io/v/2\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 123\n"),
+        ):
+            sha = commit_branch(f"worker/lfs-{label}", {"asset.bin": ptr})
+            with self.subTest(label), self.assertRaisesRegex(WorkerError, "Git LFS pointer"):
+                check(f"worker/lfs-{label}", sha)
+
+        # Private -personal references (metadata, commit msg, path, UTF-8/UTF-16/UTF-32) + opaque/compressed blobs blocked on public repos.
         with self.assertRaisesRegex(WorkerError, "private \\(-personal\\)"):
             check("worker/clean", clean_sha, pr_title="Sync acme/ops-personal")
         for label, files, msg in (
             ("commit msg", {"a.txt": b"ok\n"}, "from acme/ops-personal"),
             ("path", {"ops-personal/note.txt": b"ok\n"}, "add file"),
             ("utf8 blob", {"note.txt": b"see org/ops-personal\n"}, "add note"),
-            ("utf16 bom blob", {"note.txt": "org/ops-personal".encode("utf-16")}, "add u16"),
+            ("utf16le blob", {"note.txt": "org/ops-personal".encode("utf-16-le")}, "add u16"),
+            ("utf32be blob", {"note.txt": "org/ops-personal".encode("utf-32-be")}, "add u32"),
         ):
             sha = commit_branch(f"worker/leak-{label.replace(' ', '-')}", files, msg=msg)
             with self.subTest(label), self.assertRaisesRegex(WorkerError, "private \\(-personal\\)"):
                 check(f"worker/leak-{label.replace(' ', '-')}", sha)
-            # Allowed on a private -personal repo.
             check(f"worker/leak-{label.replace(' ', '-')}", sha, gh_repo="github.com/example/ops-personal", is_private=True)
-        # End-to-end: secret in commit blocks before git push.
-        origin = self.add_bare_origin()
-        self.queue({"title": "Leak test"})
-        self.behave(shell="echo 'ghp_abcdefghijklmnopqrstuvwxyz' > s.txt && git add s.txt && git commit -qm s", reply="Done.")
-        self.gh_state()
-        with self.patch_origin_slug(origin):
-            record = self.run_once(gh_bin=str(self.gh), route="resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL))
-        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
-        self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+        zip_path = self.root / "sample.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("a.txt", "org/ops-personal")
+        for label, raw in (("gzip", gzip.compress(b"org/ops-personal")), ("zip", zip_path.read_bytes()),
+                           ("opaque", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")):
+            sha = commit_branch(f"worker/bin-{label}", {f"blob.{label}": raw})
+            with self.subTest(label), self.assertRaisesRegex(WorkerError, "opaque or unsupported-encoding"):
+                check(f"worker/bin-{label}", sha)
+        # NUL & oversized reviewer metadata rejected before PR create.
+        cfg = load_worker_config(self.config(gh_bin=str(self.gh)))
+        with self.assertRaisesRegex(WorkerError, "embedded NUL"):
+            worker._build_pr_metadata(cfg, {"id": "demo-1", "title": "bad\0title"}, "b", "main", "github.com/a/b", "u", "a" * 40, {}, "m")
+        with self.assertRaisesRegex(WorkerError, "oversized reviewer"):
+            worker._build_pr_metadata(cfg, {"id": "demo-1", "title": "ok"}, "b", "main", "github.com/a/b", "u", "a" * 40, {"approvals": ["x" * 201]}, "m")
         self.assert_clean()
 
-    def test_auto_pr_remote_base_ancestry_immutable_push_and_safe_flags(self) -> None:
+    def test_auto_pr_remote_base_ancestry_and_branch_collisions(self) -> None:
         origin = self.add_bare_origin()
         route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
         # 1. Unpushed local commit on main is refused before push.
@@ -1315,8 +1411,65 @@ else:
         self.assertIn("not reachable from remote main", record["pr_error"])
         git(self.repo, "reset", "--hard", "--quiet", self.head)
 
-        # 2. Remote main advances ahead (not fetched locally): fetches without clobbering FETCH_HEAD and succeeds,
-        #    passes --no-follow-tags / --recurse-submodules=no, and pushes exact reviewed SHA even if local branch moves.
+        # 2. Default-branch collision, existing remote branch collision, and concurrent lease race are all refused.
+        u1, u2, u3 = (worker.uuid.UUID(int=v << 96) for v in (0x5678, 0x6789, 0x789A))
+        b1, b2, b3 = (f"worker/demo-1-{u.hex[:8]}" for u in (u1, u2, u3))
+        git(origin, "update-ref", f"refs/heads/{b1}", self.head)
+        git(origin, "symbolic-ref", "HEAD", f"refs/heads/{b1}")
+        self.queue({"title": "Default branch collision"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state()
+        with self.patch_origin_slug(origin), mock.patch.object(worker.uuid, "uuid4", return_value=u1):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.assertIn("remote default branch", record["pr_error"])
+
+        git(origin, "update-ref", f"refs/heads/{b2}", self.head)
+        self.queue({"title": "Existing branch collision"})
+        self.gh_state()
+        with self.patch_origin_slug(origin), mock.patch.object(worker.uuid, "uuid4", return_value=u2):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertIn("already exists", record["pr_error"])
+
+        real_run = worker._run_interruptible
+        def race_create_branch(argv, **kwargs):
+            if argv[0] == "git" and "push" in argv:
+                git(origin, "update-ref", f"refs/heads/{b3}", self.head)
+            return real_run(argv, **kwargs)
+        self.queue({"title": "Lease race"})
+        self.gh_state()
+        with self.patch_origin_slug(origin), mock.patch.object(worker.uuid, "uuid4", return_value=u3), \
+             mock.patch.object(worker, "_run_interruptible", side_effect=race_create_branch):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertIn("git push failed", record["pr_error"])
+        self.assert_clean()
+
+    def test_auto_pr_merge_base_race_immutable_push_and_safe_flags(self) -> None:
+        origin = self.add_bare_origin()
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        real_run = worker._run_interruptible
+        # 1. Remote main advancing to an intermediate commit of the reviewed branch fails merge-base check.
+        self.queue({"title": "Base advances onto intermediate commit"})
+        self.behave(shell="echo s1 > s1.txt && git add s1.txt && git commit -qm s1 && echo s2 > s2.txt && git add s2.txt && git commit -qm s2", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/65\n")
+        advanced = False
+        def advance_base_to_parent(argv, **kwargs):
+            nonlocal advanced
+            res = real_run(argv, **kwargs)
+            if not advanced and argv[0] == "git" and "push" in argv:
+                advanced = True
+                ref_arg = next(a for a in argv if ":refs/heads/" in a)
+                pushed_sha = ref_arg.split(":", 1)[0]
+                git(origin, "update-ref", "refs/heads/main", git(origin, "rev-parse", f"{pushed_sha}^"))
+            return res
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=advance_base_to_parent):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        git(origin, "update-ref", "refs/heads/main", self.head)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertIn("merge-base", record["pr_error"])
+
+        # 2. Unrelated remote main advance preserves merge-base, keeps FETCH_HEAD intact, disables tags/submodules, pushes immutable SHA.
         other = self.root / "other-clone"
         subprocess.run(["git", "clone", "--quiet", str(origin), str(other)], check=True)
         (other / "upstream.txt").write_text("upstream\n")
@@ -1331,7 +1484,6 @@ else:
         self.queue({"title": "Remote ahead + immutable push"})
         self.behave(shell="echo ok2 > ok2.txt && git add ok2.txt && git commit -qm ok2", reply="Done.")
         self.gh_state(create_output="https://github.com/example/project/pull/66\n")
-        real_run = worker._run_interruptible
         push_argvs: list[list[str]] = []
 
         def intercept_push(argv, **kwargs):
@@ -1354,6 +1506,51 @@ else:
         self.assertEqual(git(origin, "tag"), "")
         self.assert_clean()
 
+    def test_preserve_work_edge_cases_and_retry_guardrails(self) -> None:
+        # 1. Whitespace-only filename preserved on save, and concurrent branch move triggers CONCURRENT_UPDATE.
+        self.queue({"title": "Whitespace + concurrent move"})
+        self.behave(shell="printf 'v1\\n' > '   ' && git add '   ' && git commit -qm 'ws'", reply="Done.")
+        record = self.run_once()
+        self.assertIn("   ", record["changed_files"])
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:   "), "v1")
+        # 2. Initial no-net-change commits preserved on a recovery branch; cancelled Amplifier retry parks safely.
+        self.queue({"title": "No-net-change recovery"})
+        self.behave(shell="echo x > t.txt && git add t.txt && git commit -qm c1 && git rm -q t.txt && git commit -qm c2", reply="Done.")
+        record = self.run_once()
+        self.assertIsNone(record["branch"])
+        self.assertTrue(record.get("recovery_branch"))
+        reject_body = REVIEWS % '[("rev-a", "fam-a", head, "request_changes"), ("rev-b", "fam-b", head, "approve")]'
+        self.queue({"title": "Cancelled Amplifier retry"})
+        self.behave(turns=[
+            {"no_modes": True, "shell": "echo v1 > f.txt && git add f.txt && git commit -qm v1", "reply": "v1"},
+            {"no_modes": True, "stop_reason": "cancelled", "reply": ""},
+        ])
+        record = self.amplifier_once("resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(reject_body))
+        self.assertEqual((record["outcome"], record["item_state"]), ("blocked", "blocked"))
+        # 3. Non-retryable verdicts (unknown verdict, 1 family) do not burn retries; concurrent branch move blocks review.
+        for label, rows in (
+            ("unknown verdict", '[("a", "x", head, "error"), ("b", "y", head, "approve")]'),
+            ("one family", '[("a", "x", head, "approve"), ("b", "x", head, "approve")]'),
+        ):
+            with self.subTest(label):
+                self.queue({})
+                self.behave(shell="echo v1 > f.txt && git add f.txt && git commit -qm v1", reply="v1")
+                record = self.run_once(route="resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(REVIEWS % rows))
+                self.assertEqual(record["review_retries"], 0)
+        real_preserve = worker.preserve_work
+        def tamper_branch(*args, **kwargs):
+            saved, files, sha = real_preserve(*args, **kwargs)
+            if saved:
+                extra = git(self.repo, "commit-tree", f"{sha}^{{tree}}", "-p", sha, "-m", "concurrent")
+                git(self.repo, "update-ref", f"refs/heads/{saved}", extra)
+            return saved, files, sha
+        self.queue({})
+        self.behave(shell="echo v1 > f.txt && git add f.txt && git commit -qm v1", reply="v1")
+        with mock.patch.object(worker, "preserve_work", side_effect=tamper_branch):
+            record = self.run_once(route="resolve_on_complete = true\n" + self.reviewer(APPROVE_ALL))
+        self.assertIn("CONCURRENT_UPDATE:", record["reason"])
+        self.assert_clean()
+
     def test_auto_pr_custody_loss_and_failure_settlement(self) -> None:
         route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
         # 1. Missing origin refused at preflight without touching an existing checkout path.
@@ -1368,17 +1565,32 @@ else:
         self.assertEqual((preexisting / "sentinel.txt").read_text(), "keep\n")
         worker.remove_checkout(preexisting)
 
-        # 2. Custody loss during gh pr list stops gh pr create and leaves item untouched.
+        # 2. Custody loss during git push or gh pr list stops subsequent mutations and leaves item untouched.
         origin = self.add_bare_origin()
         lose_flag = self.root / "lose_custody"
-        self.queue({"title": "Lose custody"})
+        real_run = worker._run_interruptible
+        def lose_on_push(argv, **kwargs):
+            if argv[0] == "git" and "push" in argv:
+                lose_flag.touch()
+                time.sleep(0.2)
+            return real_run(argv, **kwargs)
+        self.queue({"title": "Lose custody during push"})
         self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state()
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=lose_on_push):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        lose_flag.unlink(missing_ok=True)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("custody_lost", False, "untouched"))
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["repo", "view"]])
+
+        self.queue({"title": "Lose custody during pr list"})
+        self.behave(shell="echo ok2 > ok2.txt && git add ok2.txt && git commit -qm ok2", reply="Done.")
         self.gh_state(touch_on_list=str(lose_flag))
         with self.patch_origin_slug(origin):
             record = self.run_once(gh_bin=str(self.gh), route=route)
         lose_flag.unlink(missing_ok=True)
         self.assertEqual((record["outcome"], record["settled"], record["item_state"]), ("custody_lost", False, "untouched"))
-        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["pr", "list"]])
+        self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"]])
 
         # 3. Push hook rejection & gh pr create failure settle as pr_failed (blocked), keeping local branch intact.
         reject_hook = origin / "hooks" / "pre-receive"
@@ -1395,13 +1607,13 @@ else:
         self.assertEqual(git(self.repo, "show", f"{record['branch']}:rej.txt"), "rej")
 
         self.queue({"title": "gh create failed"})
-        self.behave(shell="echo ok2 > ok2.txt && git add ok2.txt && git commit -qm ok2", reply="Done.")
+        self.behave(shell="echo ok3 > ok3.txt && git add ok3.txt && git commit -qm ok3", reply="Done.")
         self.gh_state(fail_create="HTTP 403: forbidden")
         with self.patch_origin_slug(origin):
             record = self.run_once(gh_bin=str(self.gh), route=route)
         self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
         self.assertIn("HTTP 403", record["pr_error"])
-        self.assertEqual(git(self.repo, "show", f"{record['branch']}:ok2.txt"), "ok2")
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:ok3.txt"), "ok3")
         self.assertNotIn("resolve", self.tracker_state()[1])
         self.assert_clean()
 
