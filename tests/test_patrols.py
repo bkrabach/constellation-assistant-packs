@@ -729,6 +729,236 @@ elif args[0] == "add":
             self.assertEqual(rec3["filed_count"], 1)
             self.assertIn("Second actionable fix", rec3["filed"][0]["title"])
 
+    def test_watched_local_repo_under_home_dir_relativizes_cleanly_without_false_private_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            watched_home_repo = "/home/alice/repos/demo-app"
+            reply = {
+                "summary": "Checked demo-app.",
+                "findings": [
+                    {
+                        "title": "Eliminate idle poll in demo-app",
+                        "repo": watched_home_repo,
+                        "severity": "high",
+                        "description": f"Timer runs every 2s in {watched_home_repo}/src/loop.py",
+                        "acceptance": f"Zero DB opens in {watched_home_repo}/tests/test_loop.py",
+                    },
+                    {
+                        "title": "Unrelated home path leak",
+                        "repo": watched_home_repo,
+                        "severity": "low",
+                        "description": "Saw /home/alice/other-secret/notes.txt",
+                        "acceptance": "ok",
+                    },
+                ],
+            }
+            overlay, _, db_path, _, notify_capture = self._setup_env(root, runner_reply=reply)
+            overlay.write_text(
+                overlay.read_text(encoding="utf-8").replace(
+                    f"repos = [{json.dumps(str(root / 'watched-repo'))}]",
+                    f"repos = [{json.dumps(watched_home_repo)}]",
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            rec = run_patrols(cfg, patrol_id="simplifier-craft", force=True)[0]
+            self.assertEqual(rec["outcome"], "completed")
+            self.assertEqual(rec["filed_count"], 1)
+            self.assertEqual(rec["filed"][0]["repo"], "demo-app")
+            self.assertEqual([r["reason"] for r in rec["rejected"]], ["private_leak"])
+
+            beads_text = db_path.read_text(encoding="utf-8")
+            self.assertIn("demo-app/src/loop.py", beads_text)
+            self.assertNotIn("/home/alice/", beads_text)
+            self.assertNotIn("/home/alice/", notify_capture.read_text(encoding="utf-8"))
+
+    def test_overlay_metadata_validated_against_private_and_forbidden_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            reply = {
+                "summary": "Found one issue.",
+                "findings": [
+                    {"title": "Tighten query plan", "repo": "example/public-app", "severity": "medium", "description": "clean", "acceptance": "ok"},
+                ],
+            }
+            overlay, _, db_path, _, _ = self._setup_env(root, runner_reply=reply)
+            # 1) Private persona/marker smuggled via overlay title_prefix
+            ov_priv = root / "ov-priv.toml"
+            ov_priv.write_text(
+                overlay.read_text(encoding="utf-8")
+                + '\nprivate_markers = ["SecretPersona"]\n\n[[patrols]]\nid = "custom-p"\nrole = "SecretPersona"\ntitle_prefix = "[SecretPersona]"\nprompt = "Audit."\n',
+                encoding="utf-8",
+            )
+            cfg_priv = load_patrol_config(BASE_PATROLS_TOML, ov_priv)
+            rec_priv = run_patrols(cfg_priv, patrol_id="custom-p", force=True)[0]
+            self.assertEqual(rec_priv["filed_count"], 0)
+            self.assertEqual(rec_priv["rejected"][0]["reason"], "private_leak")
+            self.assertEqual(json.loads(db_path.read_text(encoding="utf-8"))["items"], [])
+
+            # 2) Forbidden repo smuggled via overlay title_prefix
+            ov_forb = root / "ov-forb.toml"
+            ov_forb.write_text(
+                overlay.read_text(encoding="utf-8")
+                + '\n[[patrols]]\nid = "custom-f"\nrole = "craft"\ntitle_prefix = "[amplifier-core]"\nprompt = "Audit."\n',
+                encoding="utf-8",
+            )
+            cfg_forb = load_patrol_config(BASE_PATROLS_TOML, ov_forb)
+            rec_forb = run_patrols(cfg_forb, patrol_id="custom-f", force=True)[0]
+            self.assertEqual(rec_forb["filed_count"], 0)
+            self.assertEqual(rec_forb["rejected"][0]["reason"], "forbidden_repo")
+
+    def test_two_patrol_shared_privacy_boundary_prevents_cross_patrol_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            priv_repo = "org/lab" + "_" + "personal"
+            reply_priv = {
+                "summary": "Filed private work.",
+                "findings": [
+                    {"title": "Refactor ProjectNebula runner", "repo": priv_repo, "severity": "medium", "description": "private work", "acceptance": "ok"},
+                ],
+            }
+            overlay, _, _, reply_file, _ = self._setup_env(root, runner_reply=reply_priv)
+            overlay.write_text(
+                overlay.read_text(encoding="utf-8")
+                + f"""
+[[patrols]]
+id = "evolution-lab"
+repos = [{json.dumps(priv_repo)}]
+private_repos = [{json.dumps(priv_repo)}]
+private_markers = ["ProjectNebula"]
+
+[[patrols]]
+id = "user-sentinel"
+repos = ["example/public-app"]
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            # Patrol 1 files legitimate private finding
+            rec_a = run_patrols(cfg, patrol_id="evolution-lab", force=True)[0]
+            self.assertEqual(rec_a["filed_count"], 1)
+
+            # Patrol 2 (public) runs next and tries to echo ProjectNebula into a public repo
+            reply_file.write_text(
+                json.dumps({
+                    "summary": "Saw ProjectNebula",
+                    "findings": [
+                        {"title": "Expose ProjectNebula detail", "repo": "example/public-app", "severity": "low", "description": "echo", "acceptance": "ok"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rec_b = run_patrols(cfg, patrol_id="user-sentinel", force=True)[0]
+            self.assertEqual(rec_b["filed_count"], 0)
+            self.assertEqual(rec_b["rejected"][0]["reason"], "private_leak")
+            # Shared active titles passed into Patrol 2's prompt were also sanitized
+            prompt_b = (root / "prompt.txt").read_text(encoding="utf-8")
+            self.assertNotIn("ProjectNebula", prompt_b)
+            self.assertNotIn("ProjectNebula", json.dumps(rec_b))
+
+    def test_error_paths_forbidden_match_and_unchecked_tracker_id_are_sanitized(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tok = "ghp_abcdefghijklmnopqrstuvwxyz123456"
+            reply = {
+                "summary": "ok",
+                "findings": [
+                    {"title": "Block overlay forbidden repo", "repo": "org/secret-core", "severity": "high", "description": "no", "acceptance": "no"},
+                    {"title": "Valid public finding", "repo": "example/public-app", "severity": "medium", "description": "ok", "acceptance": "ok"},
+                ],
+            }
+            overlay, _, db_path, _, notify_capture = self._setup_env(root, runner_reply=reply)
+            overlay.write_text(
+                'forbidden_repos = ["org/secret-core"]\nprivate_markers = ["SecretCodename"]\nnotify_visibility = "public"\n'
+                + overlay.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            # 1) Tracker returns noisy stdout with secret + path on add -> item ID strictly validated as "filed"
+            _write_script(
+                root / "fake-tracker.py",
+                f"""
+import json, sys
+args = sys.argv[1:]
+if args[0] == "list":
+    print(json.dumps({{"items": []}}))
+elif args[0] == "add":
+    print("noisy_out {tok} /home/alice/SecretCodename")
+""",
+            )
+            runner = CliRunner()
+            res = runner.invoke(
+                cli_main,
+                ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "simplifier-craft", "--json"],
+            )
+            self.assertEqual(res.exit_code, 0, res.output)
+            rec = json.loads(res.output)[0]
+            self.assertEqual(rec["filed"][0]["id"], "filed")
+            for blob in (res.output, notify_capture.read_text(encoding="utf-8"), (root / "patrol-state.json").read_text(encoding="utf-8")):
+                self.assertNotIn("secret-core", blob)
+                self.assertNotIn("SecretCodename", blob)
+                self.assertNotIn("/home/alice/", blob)
+                self.assertNotIn(tok, blob)
+
+            # 2) Runner fails with stderr containing secret, home path, and private marker -> sanitized everywhere
+            notify_capture.unlink()
+            _write_script(
+                root / "runner.py",
+                f'import sys; sys.stderr.write("Traceback /home/alice/SecretCodename {tok}\\n"); sys.exit(2)\n',
+            )
+            res_err = runner.invoke(
+                cli_main,
+                ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "simplifier-craft", "--force", "--json"],
+            )
+            self.assertEqual(res_err.exit_code, 1, res_err.output)
+            for blob in (res_err.output, notify_capture.read_text(encoding="utf-8"), (root / "patrol-state.json").read_text(encoding="utf-8")):
+                self.assertNotIn("SecretCodename", blob)
+                self.assertNotIn("/home/alice/", blob)
+                self.assertNotIn(tok, blob)
+
+            # 3) Tracker list fails with private stderr -> sanitized everywhere
+            notify_capture.unlink()
+            _write_script(
+                root / "fake-tracker.py",
+                f'import sys; sys.stderr.write("db err /home/alice/SecretCodename {tok}\\n"); sys.exit(1)\n',
+            )
+            res_list = runner.invoke(
+                cli_main,
+                ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "simplifier-craft", "--force", "--json"],
+            )
+            self.assertEqual(res_list.exit_code, 1, res_list.output)
+            for blob in (res_list.output, notify_capture.read_text(encoding="utf-8")):
+                self.assertNotIn("SecretCodename", blob)
+                self.assertNotIn("/home/alice/", blob)
+                self.assertNotIn(tok, blob)
+
+    def test_state_path_and_symlink_inside_forbidden_repo_rejected_for_run_dry_run_and_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            core_repo = root / "amplifier-core"
+            _init_git_repo(core_repo)
+            before_files = sorted(p.relative_to(core_repo) for p in core_repo.rglob("*"))
+
+            # Direct state_path inside amplifier-core AND symlink pointing into amplifier-core
+            symlink_dir = root / "link-to-core"
+            symlink_dir.symlink_to(core_repo)
+
+            runner = CliRunner()
+            for state_target in (core_repo / "patrol-state.json", symlink_dir / "patrol-state.json"):
+                ov = root / f"ov-{state_target.parent.name}.toml"
+                ov.write_text(f'state_path = {json.dumps(str(state_target))}\n', encoding="utf-8")
+                with self.assertRaises(PatrolConfigError):
+                    load_patrol_config(BASE_PATROLS_TOML, ov)
+                for args in (
+                    ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(ov), "--patrol", "simplifier-craft"],
+                    ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(ov), "--patrol", "simplifier-craft", "--dry-run"],
+                    ["patrol", "reset", str(BASE_PATROLS_TOML), "--overlay", str(ov), "--patrol", "simplifier-craft"],
+                ):
+                    res = runner.invoke(cli_main, args)
+                    self.assertNotEqual(res.exit_code, 0)
+
+            after_files = sorted(p.relative_to(core_repo) for p in core_repo.rglob("*"))
+            self.assertEqual(after_files, before_files)
+
 
 if __name__ == "__main__":
     unittest.main()
