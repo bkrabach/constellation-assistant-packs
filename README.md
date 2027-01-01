@@ -106,7 +106,7 @@ default_route = "main"
 # amplifier_bin = "/path/to/amplifier"            # enables the amplifier backend
 # amplifier_bundle = "work"                       # optional
 # gh_bin = "gh"                                   # GitHub CLI used by auto_pr routes
-# max_review_retries = 0                          # default review-fix retries on routes with review_cmd (0..3)
+# max_review_retries = 0                          # default review-fix retries on routes with review_cmd (recommended 0..3; max 10)
 # turn_timeout_s = 14400                          # default 3600 with amplifier routes, else 900
 
 [[routes]]

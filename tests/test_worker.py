@@ -301,7 +301,13 @@ if args[:2] == ["pr", "view"]:
             if entry.get("url") == view_url:
                 view_payload = expand_entry(entry, state.get("last_list_branch", ""), repo_slug)
                 break
-    for k, v in (state.get("view_override") or {}).items():
+    ov_seq = state.get("view_override_seq")
+    if isinstance(ov_seq, list) and ov_seq:
+        ov = ov_seq.pop(0) or {}
+        state_path.write_text(json.dumps(state))
+    else:
+        ov = state.get("view_override") or {}
+    for k, v in ov.items():
         if v == "$DELETE":
             view_payload.pop(k, None)
         else:
@@ -1040,15 +1046,20 @@ class WorkerTests(unittest.TestCase):
         ))
         self.assertEqual((cfg.max_review_retries, cfg.routes[0].max_review_retries), (3, 3))
         self.assertEqual((cfg.routes[0].auto_pr, cfg.routes[0].auto_pr_draft), (True, True))
+        # Values 4..10 remain accepted for backwards compatibility (with a warning above recommended 3).
+        with self.assertLogs("agent_pack.worker", level="WARNING") as logs:
+            cfg_high = load_worker_config(self.config(max_review_retries=10, route=self.reviewer(APPROVE_ALL)))
+        self.assertEqual(cfg_high.routes[0].max_review_retries, 10)
+        self.assertTrue(any("recommended <= 3" in msg for msg in logs.output))
         self.assertEqual(load_worker_config(self.config(max_review_retries=2)).routes[0].max_review_retries, 0)
         self.assertEqual(
             load_worker_config(self.config(max_review_retries=2, route=self.reviewer(APPROVE_ALL) + "\nmax_review_retries = 0")).routes[0].max_review_retries,
             0,
         )
         bad = (
-            {"max_review_retries": -1}, {"max_review_retries": 4}, {"max_review_retries": True}, {"max_review_retries": "2"},
+            {"max_review_retries": -1}, {"max_review_retries": 11}, {"max_review_retries": True}, {"max_review_retries": "2"},
             {"route": "max_review_retries = 1"},
-            {"route": self.reviewer(APPROVE_ALL) + "\nmax_review_retries = 4"},
+            {"route": self.reviewer(APPROVE_ALL) + "\nmax_review_retries = 11"},
             {"route": 'auto_pr = "yes"'}, {"route": "auto_pr = true"}, {"route": "auto_pr_draft = true"},
             {"route": self.reviewer(APPROVE_ALL) + "\nauto_pr_draft = true"},
             {"route": 'mode = "read_only"\nauto_pr = true\n' + self.reviewer(APPROVE_ALL)},
@@ -1250,6 +1261,8 @@ else:
             ("create omits URL", {"create_output": "", "created_url": "https://github.com/example/project/pull/92"}, "resolved", []),
             ("transient view failure recovers", {"create_output": "https://github.com/example/project/pull/93\n",
                                                  "fail_view_seq": ["HTTP 502", ""]}, "resolved", []),
+            ("transient missing headRefOid recovers", {"create_output": "https://github.com/example/project/pull/931\n",
+                                                       "view_override_seq": [{"headRefOid": "$DELETE"}, {}]}, "resolved", []),
             ("persistent view failure + matching list preserves PR",
              {"create_output": "https://github.com/example/project/pull/94\n", "fail_view": "HTTP 502"}, "pr_failed", []),
             ("persistent view failure + confirmed head mismatch closes PR",
@@ -1269,9 +1282,28 @@ else:
                 if expected_outcome == "pr_failed" and not expected_closed:
                     self.assertIn("manual reconciliation required", record["pr_error"])
                     self.assertIn("pull/94", record["pr_error"])
-        # 5. Changing remote HEAD (default branch) after PR create while refs/heads/main is intact does NOT close the valid PR.
-        git(origin, "update-ref", "refs/heads/release-next", self.head)
+        # 5. Missing/malformed remote feature-ref output post-create is indeterminate and NEVER closes the PR.
         real_run = worker._run_interruptible
+        created_seen = False
+        def omit_branch_on_post_create_ls_remote(argv, **kwargs):
+            nonlocal created_seen
+            res = real_run(argv, **kwargs)
+            if len(argv) >= 3 and argv[1:3] == ["pr", "create"]:
+                created_seen = True
+            elif created_seen and argv[0] == "git" and "ls-remote" in argv:
+                lines = [ln for ln in res[1].splitlines() if "\trefs/heads/main" in ln]
+                return (0, "\n".join(lines) + "\n", "")
+            return res
+        self.queue({"title": "Missing feature ref post-create"})
+        self.behave(shell="echo m > m.txt && git add m.txt && git commit -qm m", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/951\n")
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=omit_branch_on_post_create_ls_remote):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertIn("manual reconciliation required", record["pr_error"])
+        self.assertEqual(json.loads((self.root / "gh_state.json").read_text()).get("closed_urls", []), [])
+        # 6. Changing remote HEAD (default branch) after PR create while refs/heads/main is intact does NOT close the valid PR.
+        git(origin, "update-ref", "refs/heads/release-next", self.head)
         flipped_head = False
         def flip_default_head_after_create(argv, **kwargs):
             nonlocal flipped_head

@@ -66,7 +66,8 @@ ALWAYS_FORBIDDEN = ("amplifier-core", "microsoft/amplifier-core")
 MAX_ATTEMPTS = 3
 MAX_REPLY_CHARS = 20_000
 MAX_REVIEW_BYTES = 1_000_000
-MAX_REVIEW_RETRIES = 3
+MAX_REVIEW_RETRIES = 10
+RECOMMENDED_MAX_REVIEW_RETRIES = 3
 MAX_REVIEW_FEEDBACK_CHARS = 8_000
 MAX_PUBLIC_BLOB_BYTES = 20_000_000
 TRACKER_TIMEOUT_S = 120
@@ -150,6 +151,10 @@ class _InvalidPushTarget(WorkerError):
 
 class _ConfirmedMismatch(WorkerError):
     """Live remote refs or PR metadata confirmed a head/base mismatch with the reviewed commit."""
+
+
+class _IndeterminateVerification(WorkerError):
+    """Post-creation verification could not determine match vs. mismatch due to incomplete or transient data."""
 
 
 # Set by SIGTERM/SIGINT. Only the model turn and the idle wait react to it, so cleanup is never cut off.
@@ -339,6 +344,11 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
             type(route.max_review_retries) is int and 0 <= route.max_review_retries <= MAX_REVIEW_RETRIES,
             f"route {route.name!r}: max_review_retries must be an integer in [0, {MAX_REVIEW_RETRIES}]",
         )
+        if route.max_review_retries > RECOMMENDED_MAX_REVIEW_RETRIES:
+            log.warning(
+                "route %r sets max_review_retries=%d (recommended <= %d to avoid review-fix spirals)",
+                route.name, route.max_review_retries, RECOMMENDED_MAX_REVIEW_RETRIES,
+            )
         need(
             "max_review_retries" not in raw or route.max_review_retries == 0 or route.review_cmd,
             f"route {route.name!r}: max_review_retries needs review_cmd",
@@ -1737,8 +1747,11 @@ def _verify_live_refs(
             )
             if rc != 0 or not _commit_exists(repo, cur_base_sha):
                 raise WorkerError(f"remote base commit {cur_base_sha[:12]} is unavailable locally after fetch")
-    if require_branch and cur_branch_sha != head:
-        raise _ConfirmedMismatch("remote branch head moved away from the reviewed commit")
+    if require_branch:
+        if not cur_branch_sha:
+            raise WorkerError(f"remote branch {branch} could not be resolved")
+        if cur_branch_sha != head:
+            raise _ConfirmedMismatch("remote branch head moved away from the reviewed commit")
     if (
         not _is_ancestor(repo, base, cur_base_sha)
         or _git("-C", repo, "merge-base", "--all", head, cur_base_sha).splitlines() != [base]
@@ -1819,7 +1832,7 @@ def _verify_pr_entry_or_close(
         if not reason:
             return attributed
         if indeterminate:
-            raise WorkerError(f"{reason} ({attributed}; manual reconciliation required)")
+            raise _IndeterminateVerification(f"{reason} ({attributed}; manual reconciliation required)")
         close_note = _close_mismatched_pr(cfg, repo, gh_repo, attributed, custody)
         raise WorkerError(f"created PR failed head/base/repository verification: {reason} ({close_note})")
     matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
@@ -1880,9 +1893,12 @@ def _reconcile_ambiguous_create(
             raise WorkerError(
                 f"{view_exc} (could not verify state of created PR {target_url}; manual reconciliation required)"
             ) from view_exc
-        return _verify_pr_entry_or_close(
-            cfg, repo, gh_repo, target_url, view_entry, branch, head, base_branch, attempt_marker, custody, check_pr_refs,
-        )
+        try:
+            return _verify_pr_entry_or_close(
+                cfg, repo, gh_repo, target_url, view_entry, branch, head, base_branch, attempt_marker, custody, check_pr_refs,
+            )
+        except _IndeterminateVerification as indet:
+            raise WorkerError(str(indet)) from indet
     prefix = f"{create_error}; " if create_error else "gh pr create did not return a PR URL; "
     detail = "multiple attributed PRs found" if len(attributed) > 1 else "no attributed PR found"
     raise WorkerError(f"{prefix}{detail} during reconciliation (manual reconciliation required)")
@@ -2035,9 +2051,15 @@ def open_pull_request(
             cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
             pre_existing_urls, custody, check_pr_refs, expected_url=raw_url, create_error=str(view_exc),
         )
-    return _verify_pr_entry_or_close(
-        cfg, route.repo_path, gh_repo, raw_url, entry, branch, head, base_branch, attempt_marker, custody, check_pr_refs,
-    )
+    try:
+        return _verify_pr_entry_or_close(
+            cfg, route.repo_path, gh_repo, raw_url, entry, branch, head, base_branch, attempt_marker, custody, check_pr_refs,
+        )
+    except _IndeterminateVerification as indet:
+        return _reconcile_ambiguous_create(
+            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
+            pre_existing_urls, custody, check_pr_refs, expected_url=raw_url, create_error=str(indet),
+        )
 
 
 # --- settlement -------------------------------------------------------------
