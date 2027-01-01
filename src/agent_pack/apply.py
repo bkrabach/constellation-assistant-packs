@@ -99,18 +99,12 @@ def _strip_auth_newlines(auth_path: Path) -> None:
 def _ensure_bearer_secrets(secrets_dir: Path, token_name: str, auth_name: str) -> None:
     token_path = secrets_dir / token_name
     auth_path = secrets_dir / auth_name
-    if token_path.is_file():
-        token = token_path.read_text(encoding="utf-8").strip()
-        if not token:
-            token = secrets.token_hex(32)
-            _private_write_bytes(token_path, (token + "\n").encode("utf-8"), 0o600)
-        _private_write_bytes(auth_path, f"Bearer {token}".encode("utf-8"), 0o600)
-        return
-    if auth_path.is_file():
-        _strip_auth_newlines(auth_path)
-        return
-    token = secrets.token_hex(32)
-    _private_write_bytes(token_path, (token + "\n").encode("utf-8"), 0o600)
+    token = token_path.read_text(encoding="utf-8").strip() if token_path.is_file() else ""
+    if not token:
+        token = secrets.token_hex(32)
+        _private_write_bytes(token_path, (token + "\n").encode("utf-8"), 0o600)
+    elif os.name == "posix" and (token_path.stat().st_mode & 0o777) != 0o600:
+        os.chmod(token_path, 0o600)
     _private_write_bytes(auth_path, f"Bearer {token}".encode("utf-8"), 0o600)
 
 
@@ -2296,13 +2290,13 @@ def apply_instance(
         local, rendered, plat, notes=result.notes, preflight=preflight
     )
     sync_def = _build_sync_def(local, cli_bin, plat, config_root=config_root)
-    removed_services = [
-        meta
+    removed_services = {
+        sid: meta
         for sid, meta in previously_managed_services.items()
         if sid not in sidecar_defs and isinstance(meta, dict)
-    ]
+    }
 
-    reconcile_services(
+    failed_service_removals = reconcile_services(
         plat,
         sidecar_defs,
         sync_def,
@@ -2316,17 +2310,28 @@ def apply_instance(
         removed_services=removed_services,
     )
 
+    desired_conn_names = {str(spec["connection_name"]) for spec in rendered.sidecars.values()}
+    next_managed_connections = (
+        sorted((previously_managed_connections or set()) | desired_conn_names)
+        if result.incomplete
+        else sorted(desired_conn_names)
+    )
+    next_managed_services = {
+        sid: {"name": svc.name, "macos_label": svc.macos_label}
+        for sid, svc in sidecar_defs.items()
+    }
+    for sid in failed_service_removals:
+        if sid in removed_services:
+            next_managed_services[sid] = removed_services[sid]
+
     state.update({
         "pack_id": pack.id,
         "pack_version": pack.version,
         "platform": plat,
         "managed_mcp_mutations": updated_ownership,
         "managed_readonly_urls": managed_readonly_by_rt,
-        "managed_tool_connections": sorted(str(spec["connection_name"]) for spec in rendered.sidecars.values()),
-        "managed_services": {
-            sid: {"name": svc.name, "macos_label": svc.macos_label}
-            for sid, svc in sidecar_defs.items()
-        },
+        "managed_tool_connections": next_managed_connections,
+        "managed_services": next_managed_services,
     })
     if not result.incomplete:
         state["instructions_sha256"] = hashlib.sha256(rendered.instructions.encode("utf-8")).hexdigest()[:16]
