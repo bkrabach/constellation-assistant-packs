@@ -1359,8 +1359,12 @@ def patrol_vigil_run_cmd(
     timeout_s: float,
 ) -> None:
     """Run one bounded read-only patrol prompt from stdin against a Vigil mind over ACP stdio."""
-    from .patrols import PatrolConfigError, PatrolError, run_vigil_prompt
+    from .patrols import PatrolConfigError, PatrolError, _validate_timeout_s, run_vigil_prompt
 
+    try:
+        timeout_s = _validate_timeout_s(timeout_s, "timeout")
+    except PatrolConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
     prompt = sys.stdin.read()
     try:
         reply = run_vigil_prompt(

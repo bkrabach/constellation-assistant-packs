@@ -8,11 +8,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 from click.testing import CliRunner
 
 from agent_pack.cli import main as cli_main
+import agent_pack.patrol_prechecks as patrol_prechecks_mod
 from agent_pack.patrol_prechecks import (
     run_craft_precheck,
     run_drift_precheck,
@@ -387,10 +390,13 @@ agent_branch_prefixes = ["worker/", "team/"]
             # Private repo is excluded from public hygiene scans
             self.assertIn("example/public-app", res["public_repo_private_leaks"])
             self.assertNotIn("team-private", res["public_repo_private_leaks"])
-            leaks = res["public_repo_private_leaks"]["example/public-app"]
+            scan = res["public_repo_private_leaks"]["example/public-app"]
+            self.assertTrue(scan["complete"])
+            self.assertEqual(scan["diagnostics"], [])
+            leaks = scan["leaks"]
             self.assertEqual(len(leaks), 2)
             self.assertTrue(all(ln.startswith("src/cfg.py:") for ln in leaks))
-            # tests/ is excluded and leaked marker values are redacted from output
+            # tests/ is excluded from optional markers/patterns and leaked marker values are redacted from output
             self.assertNotIn("tests/test_guard.py", json.dumps(leaks))
             self.assertNotIn("ProjectZephyr", json.dumps(res))
             self.assertNotIn("internal_host_42", json.dumps(res))
@@ -773,7 +779,10 @@ leak_patterns = [
             )
             self.assertEqual(cli.exit_code, 0, cli.output)
             payload = json.loads(cli.output)
-            leaks = payload["public_repo_private_leaks"]["example/public-app"]
+            scan = payload["public_repo_private_leaks"]["example/public-app"]
+            self.assertTrue(scan["complete"])
+            self.assertEqual(scan["diagnostics"], [])
+            leaks = scan["leaks"]
             self.assertEqual(len(leaks), 2)
             self.assertTrue(leaks[0].startswith("src/config.py:1:"))
             self.assertTrue(leaks[1].startswith("src/config.py:2:"))
@@ -817,7 +826,10 @@ include_github_prs = false
             self.assertNotIn("leak_patterns", patrol.precheck_config)
 
             res = run_sentinel_precheck(cfg, patrol)
-            leaks = res["public_repo_private_leaks"]["example/public-app"]
+            scan = res["public_repo_private_leaks"]["example/public-app"]
+            self.assertTrue(scan["complete"])
+            self.assertEqual(scan["diagnostics"], [])
+            leaks = scan["leaks"]
             self.assertEqual(len(leaks), 2)
             self.assertTrue(leaks[0].startswith("src/links.py:1:"))
             self.assertTrue(leaks[1].startswith("src/links.py:3:"))
@@ -829,9 +841,320 @@ include_github_prs = false
                 ["patrol", "precheck", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "user-sentinel"],
             )
             self.assertEqual(cli.exit_code, 0, cli.output)
-            self.assertEqual(len(json.loads(cli.output)["public_repo_private_leaks"]["example/public-app"]), 2)
+            cli_scan = json.loads(cli.output)["public_repo_private_leaks"]["example/public-app"]
+            self.assertTrue(cli_scan["complete"])
+            self.assertEqual(len(cli_scan["leaks"]), 2)
             self.assertNotIn(private_ref_dash, cli.output)
             self.assertNotIn(private_ref_under, cli.output)
+
+    def test_sentinel_scan_reports_incompleteness_and_covers_tests_for_mandatory_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub_repo = root / "public-app"
+            _init_repo(pub_repo, origin="https://github.com/example/public-app.git")
+            mandatory_ref = "secret-vault" + "-personal"
+            # Mandatory -personal under tests/ must be caught even though default leak_exclude_paths excludes tests/
+            _commit_file(
+                pub_repo,
+                "tests/test_refs.py",
+                f'REF = "{mandatory_ref}"\nOPT = "OptionalMarkerOnly"\n',
+                "add test refs",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+private_markers = ["OptionalMarkerOnly"]
+
+[[patrols]]
+id = "user-sentinel"
+repos = [{json.dumps(str(pub_repo))}]
+
+[patrols.precheck_config]
+include_github_prs = false
+leak_patterns = ["internal_host_[0-9]+"]
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            patrol = next(p for p in cfg.patrols if p.id == "user-sentinel")
+
+            # 1. Mandatory -personal under tests/ is detected while optional marker under tests/ stays excluded
+            res = run_sentinel_precheck(cfg, patrol)
+            scan = res["public_repo_private_leaks"]["example/public-app"]
+            self.assertTrue(scan["complete"])
+            self.assertEqual(scan["diagnostics"], [])
+            self.assertEqual(len(scan["leaks"]), 1)
+            self.assertTrue(scan["leaks"][0].startswith("tests/test_refs.py:1:"))
+            self.assertIn("private_repo_suffix", scan["leaks"][0])
+            self.assertNotIn("private_marker", scan["leaks"][0])
+            self.assertNotIn(mandatory_ref, json.dumps(res))
+
+            # 2. Private reference beyond _MAX_LEAK_SCAN_BYTES must report incomplete scan + sanitized truncation diagnostic
+            # Use a separate repo with no other leaks so leaks == [] would otherwise look identical to a clean scan
+            clean_repo = root / "clean-app"
+            _init_repo(clean_repo, origin="https://github.com/example/clean-app.git")
+            trunc_repo = root / "trunc-app"
+            _init_repo(trunc_repo, origin="https://github.com/example/trunc-app.git")
+            oversized_name = "src/internal_host_99_big.txt"
+            oversized_body = ("a" * (patrol_prechecks_mod._MAX_LEAK_SCAN_BYTES + 64)) + f"\n{mandatory_ref}\n"
+            _commit_file(trunc_repo, oversized_name, oversized_body, "add oversized fixture")
+            trunc_overlay = root / "trunc-overlay.toml"
+            trunc_overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state-trunc.json"))}
+
+[[patrols]]
+id = "user-sentinel"
+repos = [{json.dumps(str(clean_repo))}, {json.dumps(str(trunc_repo))}]
+
+[patrols.precheck_config]
+include_github_prs = false
+leak_patterns = ["internal_host_[0-9]+"]
+""",
+                encoding="utf-8",
+            )
+            trunc_cfg = load_patrol_config(BASE_PATROLS_TOML, trunc_overlay)
+            trunc_patrol = next(p for p in trunc_cfg.patrols if p.id == "user-sentinel")
+            res_trunc = run_sentinel_precheck(trunc_cfg, trunc_patrol)
+            scan_clean = res_trunc["public_repo_private_leaks"]["example/clean-app"]
+            scan_trunc = res_trunc["public_repo_private_leaks"]["example/trunc-app"]
+            self.assertTrue(scan_clean["complete"])
+            self.assertEqual(scan_clean["leaks"], [])
+            self.assertEqual(scan_clean["diagnostics"], [])
+            self.assertFalse(scan_trunc["complete"])
+            self.assertNotEqual(scan_trunc, scan_clean)
+            self.assertTrue(any(d.startswith("file_truncated:") for d in scan_trunc["diagnostics"]))
+            self.assertNotIn("internal_host_99", json.dumps(res_trunc))
+            self.assertNotIn(mandatory_ref, json.dumps(res_trunc))
+
+            # 3. git ls-files failure or timeout must never return a clean complete scan
+            real_git_detailed = patrol_prechecks_mod._safe_git_detailed
+            for err_kind in ("timeout", "exit_128"):
+                def _fail_ls_files(repo_dir, args, *, timeout_s=25.0, _err=err_kind):
+                    if args and args[0] == "ls-files":
+                        return -1, "", _err
+                    return real_git_detailed(repo_dir, args, timeout_s=timeout_s)
+
+                with mock.patch.object(patrol_prechecks_mod, "_safe_git_detailed", side_effect=_fail_ls_files):
+                    res_git_fail = run_sentinel_precheck(cfg, patrol)
+                scan_fail = res_git_fail["public_repo_private_leaks"]["example/public-app"]
+                self.assertFalse(scan_fail["complete"])
+                self.assertEqual(scan_fail["leaks"], [])
+                self.assertNotEqual(scan_fail, scan_clean)
+                self.assertTrue(any(f"git_ls_files_failed:{err_kind}" in d for d in scan_fail["diagnostics"]))
+
+            # 4. Scan deadline expiration mid-loop must report incomplete scan + deadline diagnostic
+            real_lstat = patrol_prechecks_mod.os.lstat
+            now_val = [100.0]
+
+            def _advance_clock_after_readme(path):
+                res_st = real_lstat(path)
+                if Path(path).name == "README.md":
+                    now_val[0] = 200.0
+                return res_st
+
+            with (
+                mock.patch.object(patrol_prechecks_mod.time, "monotonic", side_effect=lambda: now_val[0]),
+                mock.patch.object(patrol_prechecks_mod.os, "lstat", side_effect=_advance_clock_after_readme),
+            ):
+                res_deadline = run_sentinel_precheck(cfg, patrol)
+            scan_dl = res_deadline["public_repo_private_leaks"]["example/public-app"]
+            self.assertFalse(scan_dl["complete"])
+            self.assertEqual(scan_dl["scanned_files"], 1)
+            self.assertTrue(any(d.startswith("scan_deadline_exceeded (scanned 1/") for d in scan_dl["diagnostics"]))
+
+    def test_sentinel_cli_sanitizes_leak_patterns_across_all_metadata_and_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Local repo without GitHub origin whose slug itself carries a leak-pattern match
+            local_slug_repo = root / "app-internal_host_42"
+            _init_repo(local_slug_repo)
+            _commit_file(
+                local_slug_repo,
+                "docs/amplifier-core-internal_host_42.md",
+                "clean body\n",
+                "fix internal_host_42 routing",
+            )
+            _commit_file(
+                local_slug_repo,
+                "docs/amplifier-core-anchored.md",
+                "clean body\n",
+                "SECRET_TAG=847291",
+            )
+
+            gh_repo = root / "public-web"
+            _init_repo(gh_repo, origin="https://github.com/example/public-web.git")
+            _commit_file(gh_repo, "README.md", "clean\n", "update internal_host_77 docs")
+
+            sec_dir = root / "secrets-cfg"
+            sec_dir.mkdir()
+            loose_a = sec_dir / "internal_host_42.toml"
+            loose_a.write_text("loose\n", encoding="utf-8")
+            loose_a.chmod(0o644)
+            loose_b = sec_dir / "SECRET_TAG=847291"
+            loose_b.write_text("loose\n", encoding="utf-8")
+            loose_b.chmod(0o644)
+
+            fake_gh = _make_fake_gh(
+                root / "fake-gh.py",
+                {
+                    "example/public-web": [
+                        {
+                            "number": 11,
+                            "state": "OPEN",
+                            "headRefName": "worker/fix-internal_host_42",
+                            "title": "Fix",
+                            "body": "[Agent \u00b7 AI]",
+                        },
+                        {
+                            "number": 12,
+                            "state": "OPEN",
+                            "headRefName": "worker/SECRET_TAG=847291",
+                            "title": "Anchored",
+                            "body": "plain",
+                        },
+                    ]
+                },
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+
+[[patrols]]
+id = "user-sentinel"
+repos = [{json.dumps(str(local_slug_repo))}, {json.dumps(str(gh_repo))}]
+
+[patrols.precheck_config]
+gh_bin = {json.dumps(str(fake_gh))}
+leak_patterns = ["internal_host_[0-9]+", "^SECRET_TAG=\\\\d{{6}}$"]
+permission_check_paths = ["./secrets-cfg"]
+""",
+                encoding="utf-8",
+            )
+            cli = CliRunner().invoke(
+                cli_main,
+                ["patrol", "precheck", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "user-sentinel"],
+            )
+            self.assertEqual(cli.exit_code, 0, cli.output)
+            payload = json.loads(cli.output)
+
+            # Non-vacuous checks: all sections populated and sanitized
+            self.assertIn("app-[redacted-private]", payload["recent_commits"])
+            self.assertIn("app-[redacted-private]", payload["public_repo_private_leaks"])
+            self.assertIn("app-[redacted-private]", payload["recent_forbidden_repo_touches"])
+            self.assertTrue(any("[redacted-private]" in c for c in payload["recent_commits"]["app-[redacted-private]"]))
+            self.assertTrue(any("[redacted-private]" in t for t in payload["recent_forbidden_repo_touches"]["app-[redacted-private]"]))
+            self.assertEqual(len(payload["recent_agent_prs"]["example/public-web"]), 2)
+            self.assertTrue(all("[redacted-private]" in pr["branch"] for pr in payload["recent_agent_prs"]["example/public-web"]))
+            if os.name == "posix":
+                self.assertEqual(len(payload["non_0600_config_or_state_files"]), 2)
+                self.assertTrue(all("[redacted-private]" in item for item in payload["non_0600_config_or_state_files"]))
+
+            # None of the synthetic configured private identifiers may appear anywhere in serialized CLI JSON
+            for leaked in ("internal_host_42", "internal_host_77", "SECRET_TAG=847291", "847291"):
+                self.assertNotIn(leaked, cli.output)
+
+    def test_vigil_acp_bounds_stalled_stdin_and_rejects_invalid_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vigil_home = root / "vigil-home"
+            vigil_home.mkdir()
+            pid_file = root / "server.pid"
+
+            # Reject NaN, infinity, zero, and negative timeout values at both API and CLI boundaries
+            for bad_timeout in (float("nan"), float("inf"), float("-inf"), 0, 0.0, -1, -0.5):
+                with self.subTest(api_timeout=bad_timeout):
+                    with self.assertRaises(PatrolConfigError):
+                        run_vigil_prompt("Audit", vigil_home=vigil_home, workdir=root, timeout_s=bad_timeout)
+                    with self.assertRaises(PatrolConfigError):
+                        run_vigil_prompt("   ", vigil_home=vigil_home, workdir=root, timeout_s=bad_timeout)
+
+            for bad_str in ("nan", "inf", "-inf", "0", "-5"):
+                with self.subTest(cli_timeout=bad_str):
+                    cli = CliRunner().invoke(
+                        cli_main,
+                        [
+                            "patrol", "vigil-run",
+                            "--vigil-home", str(vigil_home),
+                            "--vigil-bin", "/nonexistent/vigil",
+                            "--timeout", bad_str,
+                        ],
+                        input="Audit",
+                    )
+                    self.assertNotEqual(cli.exit_code, 0)
+
+            # Fake ACP server completes initialize + session/new (read_only), then stops reading stdin completely
+            stalled_vigil = _write_script(
+                root / "stalled-vigil.py",
+                f"""
+import json, os, sys, time
+from pathlib import Path
+Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+def read_line():
+    buf = bytearray()
+    while True:
+        ch = os.read(0, 1)
+        if not ch:
+            return ""
+        buf.extend(ch)
+        if ch == b"\\n":
+            return buf.decode("utf-8", errors="replace")
+init_msg = json.loads(read_line())
+print(json.dumps({{"jsonrpc": "2.0", "id": init_msg["id"], "result": {{"protocolVersion": 1}}}}), flush=True)
+new_msg = json.loads(read_line())
+print(json.dumps({{"jsonrpc": "2.0", "id": new_msg["id"], "result": {{"sessionId": "s-stall", "modes": {{"currentModeId": "read_only", "availableModes": [{{"id": "read_only"}}]}}}}}}), flush=True)
+# Stop consuming stdin completely before the large session/prompt arrives
+time.sleep(60)
+""",
+            )
+            large_prompt = "P" * (2 * 1024 * 1024)
+            started = time.monotonic()
+            with self.assertRaises(PatrolError) as ctx:
+                run_vigil_prompt(
+                    large_prompt,
+                    vigil_home=vigil_home,
+                    workdir=root,
+                    vigil_bin=str(stalled_vigil),
+                    timeout_s=0.5,
+                )
+            elapsed = time.monotonic() - started
+            self.assertIn("exceeded", str(ctx.exception))
+            self.assertLess(elapsed, 5.0, f"stalled stdin write did not terminate within bounded deadline ({elapsed:.2f}s)")
+
+            # Child process must have been terminated and reaped
+            self.assertTrue(pid_file.is_file())
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if os.name == "posix":
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+
+            # CLI vigil-run also enforces the bounded deadline on a stalled stdin write
+            pid_file.unlink()
+            started_cli = time.monotonic()
+            cli_stall = CliRunner().invoke(
+                cli_main,
+                [
+                    "patrol", "vigil-run",
+                    "--vigil-home", str(vigil_home),
+                    "--workdir", str(root),
+                    "--vigil-bin", str(stalled_vigil),
+                    "--timeout", "0.5",
+                ],
+                input=large_prompt,
+            )
+            elapsed_cli = time.monotonic() - started_cli
+            self.assertNotEqual(cli_stall.exit_code, 0)
+            self.assertIn("exceeded", cli_stall.output)
+            self.assertLess(elapsed_cli, 5.0)
+            if os.name == "posix" and pid_file.is_file():
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid_file.read_text(encoding="utf-8").strip()), 0)
 
     def test_precheck_precedence_and_overlay_override_or_disable(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -87,7 +87,9 @@ def _resolve_repo_list(entries: list[str], anchor: Path) -> tuple[str, ...]:
     return tuple(str(_resolve_path(r, anchor)) if r.startswith(prefixes) else r for r in entries)
 
 
-def _safe_git_raw(repo_dir: Path, args: list[str], *, timeout_s: float = 25.0) -> tuple[int, str]:
+def _safe_git_detailed(repo_dir: Path, args: list[str], *, timeout_s: float = 25.0) -> tuple[int, str, str]:
+    if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        return -1, "", "timeout"
     cmd = [
         "git",
         "--no-replace-objects",
@@ -96,10 +98,20 @@ def _safe_git_raw(repo_dir: Path, args: list[str], *, timeout_s: float = 25.0) -
         "-C", str(repo_dir),
         *args,
     ]
-    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+    try:
         proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout_s)
-        return proc.returncode, proc.stdout or ""
-    return -1, ""
+    except subprocess.TimeoutExpired:
+        return -1, "", "timeout"
+    except OSError as exc:
+        return -1, "", type(exc).__name__
+    if proc.returncode == 0:
+        return 0, proc.stdout or "", ""
+    return proc.returncode, proc.stdout or "", f"exit_{proc.returncode}"
+
+
+def _safe_git_raw(repo_dir: Path, args: list[str], *, timeout_s: float = 25.0) -> tuple[int, str]:
+    rc, out, _ = _safe_git_detailed(repo_dir, args, timeout_s=timeout_s)
+    return rc, out
 
 
 def _safe_git(repo_dir: Path, args: list[str], *, timeout_s: float = 25.0) -> tuple[int, str]:
@@ -177,14 +189,59 @@ def _is_private_target(repo: str, private_repos: tuple[str, ...]) -> bool:
     return bool(forbidden_match(list(candidates), resolved_private))
 
 
-def _sanitize_public_text(text: str, private_markers: tuple[str, ...]) -> str:
+def _sanitize_public_text(
+    text: str,
+    private_markers: tuple[str, ...],
+    compiled_leak_patterns: tuple[re.Pattern[str], ...] | list[re.Pattern[str]] = (),
+) -> str:
     cleaned = redact(text)
+    for pat_re in compiled_leak_patterns:
+        cleaned = pat_re.sub("[redacted-private]", cleaned)
     cleaned = HOME_PATH_RE.sub("[redacted-path]/", cleaned)
     cleaned = PRIVATE_TOKEN_RE.sub("[redacted-private]", cleaned)
     for marker in sorted(private_markers, key=len, reverse=True):
         if len(marker) >= 3:
             cleaned = re.sub(re.escape(marker), "[redacted-private]", cleaned, flags=re.IGNORECASE)
     return cleaned
+
+
+def _sanitize_path_text(
+    raw_path: str,
+    private_markers: tuple[str, ...],
+    compiled_leak_patterns: tuple[re.Pattern[str], ...] | list[re.Pattern[str]] = (),
+) -> str:
+    cleaned = _sanitize_public_text(raw_path, private_markers, compiled_leak_patterns)
+    if not compiled_leak_patterns or "/" not in cleaned:
+        return cleaned
+    parts: list[str] = []
+    for seg in cleaned.split("/"):
+        if seg and seg not in ("[redacted-path]", "[redacted-private]"):
+            parts.append(_sanitize_public_text(seg, private_markers, compiled_leak_patterns))
+        else:
+            parts.append(seg)
+    return "/".join(parts)
+
+
+def _sanitize_commit_line(
+    line: str,
+    private_markers: tuple[str, ...],
+    compiled_leak_patterns: tuple[re.Pattern[str], ...] | list[re.Pattern[str]] = (),
+) -> str:
+    parts = line.split(" ", 1)
+    if len(parts) == 2:
+        sha, subject = parts
+        safe_subject = _sanitize_public_text(subject, private_markers, compiled_leak_patterns)
+        return _sanitize_public_text(f"{sha} {safe_subject}", private_markers, compiled_leak_patterns)
+    return _sanitize_public_text(line, private_markers, compiled_leak_patterns)
+
+
+def _unique_key(mapping: dict[str, Any], key: str) -> str:
+    if key not in mapping:
+        return key
+    idx = 2
+    while f"{key}#{idx}" in mapping:
+        idx += 1
+    return f"{key}#{idx}"
 
 
 def _resolve_repo_ref(ref: str, watched_repos: tuple[str, ...]) -> tuple[str, Path | None]:
@@ -690,15 +747,34 @@ def run_trace_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     }
 
 
+_MAX_LEAK_DIAGNOSTICS = 25
+
+
 def _sanitize_leak_path(
     rel_path: str,
     private_markers: tuple[str, ...],
-    compiled_leak_pats: list[re.Pattern[str]],
+    compiled_leak_pats: tuple[re.Pattern[str], ...] | list[re.Pattern[str]],
 ) -> str:
-    cleaned = rel_path
-    for pat_re in compiled_leak_pats:
-        cleaned = pat_re.sub("[redacted-private]", cleaned)
-    return _sanitize_public_text(cleaned, private_markers)
+    return _sanitize_path_text(rel_path, private_markers, compiled_leak_pats)
+
+
+def _match_path_leak_reasons(
+    rel_path: str,
+    *,
+    check_optional: bool,
+    fixed_re: re.Pattern[str] | None,
+    compiled_leak_pats: tuple[re.Pattern[str], ...] | list[re.Pattern[str]],
+) -> list[str]:
+    reasons: list[str] = []
+    if PRIVATE_SUFFIX_RE.search(rel_path):
+        reasons.append("private_repo_suffix")
+    if check_optional:
+        if fixed_re is not None and fixed_re.search(rel_path):
+            reasons.append("private_marker")
+        segs = [s for s in rel_path.split("/") if s]
+        if any(pat_re.search(rel_path) or any(pat_re.search(seg) for seg in segs) for pat_re in compiled_leak_pats):
+            reasons.append("leak_pattern")
+    return reasons
 
 
 def _scan_repo_private_leaks(
@@ -709,70 +785,182 @@ def _scan_repo_private_leaks(
     leak_patterns: tuple[str, ...],
     timeout_s: float,
     max_leaks: int = 15,
-) -> list[str]:
+) -> dict[str, Any]:
     """Scan tracked text files for mandatory -personal refs, private markers, and regex leak patterns.
 
-    Returns sanitized location + rule-category records only (never raw matched line content)
-    using consistent Python regex semantics for both matching and redaction.
+    Returns explicit completeness status, sanitized location + rule-category leak records (never
+    raw matched line content), and sanitized failure/truncation diagnostics so an incomplete scan
+    is never represented as clean. Mandatory private-repo-suffix detection covers all tracked
+    public files independently of optional pattern exclusions.
     """
-    rc, raw_files = _safe_git_raw(repo_dir, ["ls-files", "-z", "--", ".", *exclude_specs], timeout_s=timeout_s)
-    if rc != 0 or not raw_files:
-        return []
-
+    deadline = time.monotonic() + timeout_s
     fixed_markers = [m for m in private_markers if len(m) >= 3]
     fixed_re = re.compile("|".join(re.escape(m) for m in fixed_markers), re.IGNORECASE) if fixed_markers else None
-    compiled_leak_pats = [re.compile(p, re.IGNORECASE) for p in leak_patterns]
+    compiled_leak_pats = tuple(re.compile(p, re.IGNORECASE) for p in leak_patterns)
     can_prescan = not any(tok in p for p in leak_patterns for tok in ("\\A", "\\Z", "-m"))
-    prescan_leak_pats = [re.compile(p, re.IGNORECASE | re.MULTILINE) for p in leak_patterns] if can_prescan else []
+    prescan_leak_pats = tuple(re.compile(p, re.IGNORECASE | re.MULTILINE) for p in leak_patterns) if can_prescan else ()
+
+    complete = True
+    leaks: list[str] = []
+    diagnostics: list[str] = []
+    omitted_diag_noted = False
+
+    def add_diag(msg: str) -> None:
+        nonlocal complete, omitted_diag_noted
+        complete = False
+        safe_msg = _sanitize_public_text(msg, private_markers, compiled_leak_pats)
+        if len(diagnostics) < _MAX_LEAK_DIAGNOSTICS:
+            diagnostics.append(safe_msg)
+        elif not omitted_diag_noted:
+            diagnostics.append("additional_diagnostics_omitted")
+            omitted_diag_noted = True
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        add_diag("scan_deadline_exceeded (scanned 0 files)")
+        return {"complete": complete, "leaks": leaks, "diagnostics": diagnostics, "scanned_files": 0}
+
+    rc_all, raw_all, err_all = _safe_git_detailed(repo_dir, ["ls-files", "-z", "--", "."], timeout_s=remaining)
+    if rc_all != 0:
+        add_diag(f"git_ls_files_failed:{err_all or f'exit_{rc_all}'}")
+        return {"complete": complete, "leaks": leaks, "diagnostics": diagnostics, "scanned_files": 0}
+
+    all_files = [p for p in raw_all.split("\x00") if p]
+    if not all_files:
+        return {"complete": True, "leaks": [], "diagnostics": [], "scanned_files": 0}
+
+    optional_files: set[str]
+    if exclude_specs and (fixed_re is not None or compiled_leak_pats):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            add_diag(f"scan_deadline_exceeded (scanned 0/{len(all_files)} files)")
+            return {"complete": complete, "leaks": leaks, "diagnostics": diagnostics, "scanned_files": 0}
+        rc_opt, raw_opt, err_opt = _safe_git_detailed(
+            repo_dir, ["ls-files", "-z", "--", ".", *exclude_specs], timeout_s=remaining
+        )
+        if rc_opt != 0:
+            add_diag(f"git_ls_files_exclude_failed:{err_opt or f'exit_{rc_opt}'}")
+            optional_files = set(all_files)
+        else:
+            optional_files = {p for p in raw_opt.split("\x00") if p}
+    else:
+        optional_files = set(all_files)
 
     resolved_root = repo_dir.resolve()
-    deadline = time.monotonic() + timeout_s
-    leaks: list[str] = []
+    scanned_files = 0
+    aborted = False
 
-    for rel_path in raw_files.split("\x00"):
-        if not rel_path:
-            continue
+    for rel_path in all_files:
         if time.monotonic() >= deadline:
+            add_diag(f"scan_deadline_exceeded (scanned {scanned_files}/{len(all_files)} files)")
             break
+
+        check_optional = rel_path in optional_files
+        safe_path: str | None = None
+
+        path_reasons = _match_path_leak_reasons(
+            rel_path,
+            check_optional=check_optional,
+            fixed_re=fixed_re,
+            compiled_leak_pats=compiled_leak_pats,
+        )
+        if path_reasons:
+            safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
+            leaks.append(f"{safe_path}:0: [redacted-private] ({', '.join(path_reasons)}, path)")
+            if len(leaks) >= max_leaks:
+                add_diag(f"max_leaks_reached (limit={max_leaks})")
+                break
+
         full_path = repo_dir / rel_path
         try:
             st = os.lstat(full_path)
-            if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+            if not stat.S_ISREG(st.st_mode):
                 continue
             if not full_path.resolve().is_relative_to(resolved_root):
+                if safe_path is None:
+                    safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
+                add_diag(f"path_outside_repo:{safe_path}")
+                continue
+            if st.st_size == 0:
+                scanned_files += 1
                 continue
             with full_path.open("rb") as fh:
-                raw = fh.read(_MAX_LEAK_SCAN_BYTES)
-        except OSError:
+                raw = fh.read(_MAX_LEAK_SCAN_BYTES + 1)
+        except OSError as exc:
+            if safe_path is None:
+                safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
+            add_diag(f"file_read_error:{safe_path} ({type(exc).__name__})")
             continue
+
         if b"\x00" in raw[:8192]:
+            scanned_files += 1
             continue
+
+        if len(raw) > _MAX_LEAK_SCAN_BYTES:
+            raw = raw[:_MAX_LEAK_SCAN_BYTES]
+            if safe_path is None:
+                safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
+            add_diag(f"file_truncated:{safe_path} (exceeded {_MAX_LEAK_SCAN_BYTES} bytes)")
+
         text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
-        if can_prescan and not (
+        if not check_optional:
+            if not PRIVATE_SUFFIX_RE.search(text):
+                scanned_files += 1
+                continue
+        elif can_prescan and not (
             PRIVATE_SUFFIX_RE.search(text)
             or (fixed_re is not None and fixed_re.search(text))
             or any(pat_re.search(text) for pat_re in prescan_leak_pats)
         ):
+            scanned_files += 1
             continue
 
-        safe_path: str | None = None
         lines = text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
         for lineno, line in enumerate(lines, 1):
+            if (lineno & 0xFF) == 0 and time.monotonic() >= deadline:
+                add_diag(f"scan_deadline_exceeded (scanned {scanned_files}/{len(all_files)} files)")
+                aborted = True
+                break
             reasons: list[str] = []
             if PRIVATE_SUFFIX_RE.search(line):
                 reasons.append("private_repo_suffix")
-            if fixed_re is not None and fixed_re.search(line):
-                reasons.append("private_marker")
-            if any(pat_re.search(line) for pat_re in compiled_leak_pats):
-                reasons.append("leak_pattern")
+            if check_optional:
+                if fixed_re is not None and fixed_re.search(line):
+                    reasons.append("private_marker")
+                if any(pat_re.search(line) for pat_re in compiled_leak_pats):
+                    reasons.append("leak_pattern")
             if reasons:
                 if safe_path is None:
                     safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
                 leaks.append(f"{safe_path}:{lineno}: [redacted-private] ({', '.join(reasons)})")
                 if len(leaks) >= max_leaks:
-                    return leaks
-    return leaks
+                    add_diag(f"max_leaks_reached (limit={max_leaks})")
+                    aborted = True
+                    break
+        if aborted:
+            break
+        scanned_files += 1
+
+    return {
+        "complete": complete,
+        "leaks": leaks,
+        "diagnostics": diagnostics,
+        "scanned_files": scanned_files,
+    }
+
+
+def _sanitize_permission_entry(
+    entry: str,
+    private_markers: tuple[str, ...],
+    compiled_leak_pats: tuple[re.Pattern[str], ...],
+) -> str:
+    parts = entry.split(" ", 1)
+    if len(parts) == 2:
+        mode, display_path = parts
+        safe_path = _sanitize_path_text(display_path, private_markers, compiled_leak_pats)
+        return _sanitize_public_text(f"{mode} {safe_path}", private_markers, compiled_leak_pats)
+    return _sanitize_path_text(entry, private_markers, compiled_leak_pats)
 
 
 def run_sentinel_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
@@ -790,6 +978,7 @@ def run_sentinel_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, An
     branch_prefixes: tuple[str, ...] = pc.get("agent_branch_prefixes", ("worker/",))
     attr_markers: tuple[str, ...] = pc.get("ai_attribution_markers", DEFAULT_AI_ATTRIBUTION_MARKERS)
 
+    compiled_leak_pats = tuple(re.compile(p, re.IGNORECASE) for p in leak_patterns)
     public_repos = tuple(r for r in patrol.repos if not _is_private_target(r, patrol.private_repos))
     exclude_specs = [p if p.startswith(":!") else f":!{p}" for p in exclude_paths]
     forbidden_tokens = tuple(
@@ -802,18 +991,26 @@ def run_sentinel_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, An
     )
 
     recent_commits: dict[str, list[str]] = {}
-    private_leaks: dict[str, list[str]] = {}
+    private_leaks: dict[str, dict[str, Any]] = {}
     forbidden_touches: dict[str, list[str]] = {}
     recent_agent_prs: dict[str, list[dict[str, Any]]] = {}
+    queried_gh_slugs: set[str] = set()
 
     for repo in public_repos:
         local_dir = _is_local_git_repo(repo)
         slug = _repo_display_slug(repo)
+        safe_slug = _sanitize_path_text(slug, patrol.private_markers, compiled_leak_pats)
         if local_dir is not None:
             rc, out = _safe_git(local_dir, ["log", "-n", str(commit_limit), "--oneline"], timeout_s=timeout_s)
-            recent_commits[slug] = out.splitlines() if rc == 0 and out else []
+            commits_key = _unique_key(recent_commits, safe_slug)
+            recent_commits[commits_key] = (
+                [_sanitize_commit_line(ln, patrol.private_markers, compiled_leak_pats) for ln in out.splitlines()]
+                if rc == 0 and out
+                else []
+            )
 
-            private_leaks[slug] = _scan_repo_private_leaks(
+            leaks_key = _unique_key(private_leaks, safe_slug)
+            private_leaks[leaks_key] = _scan_repo_private_leaks(
                 local_dir,
                 exclude_specs=exclude_specs,
                 private_markers=patrol.private_markers,
@@ -824,25 +1021,39 @@ def run_sentinel_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, An
             rc_t, out_t = _safe_git(local_dir, ["log", "-n", "10", "--name-only", "--pretty=format:"], timeout_s=timeout_s)
             touches = (
                 sorted({
-                    ln.strip()
+                    _sanitize_path_text(ln.strip(), patrol.private_markers, compiled_leak_pats)
                     for ln in out_t.splitlines()
                     if ln.strip() and any(tok in ln.lower() for tok in forbidden_tokens)
                 })[:10]
                 if rc_t == 0 and out_t
                 else []
             )
-            forbidden_touches[slug] = touches
+            touches_key = _unique_key(forbidden_touches, safe_slug)
+            forbidden_touches[touches_key] = touches
 
         gh_slug = _should_query_github(repo, local_dir, include_gh)
-        if gh_slug and gh_slug not in recent_agent_prs:
+        if gh_slug and gh_slug not in queried_gh_slugs:
+            queried_gh_slugs.add(gh_slug)
             prs = _gh_pr_list(
                 gh_bin, gh_slug, state="all", limit=pr_limit, fields="number,state,headRefName,title,body", timeout_s=timeout_s
             )
-            recent_agent_prs[gh_slug] = [
+            safe_gh_slug = _unique_key(
+                recent_agent_prs,
+                _sanitize_path_text(gh_slug, patrol.private_markers, compiled_leak_pats),
+            )
+            recent_agent_prs[safe_gh_slug] = [
                 {
                     "number": p.get("number"),
-                    "state": p.get("state"),
-                    "branch": p.get("headRefName"),
+                    "state": (
+                        _sanitize_public_text(p["state"], patrol.private_markers, compiled_leak_pats)
+                        if isinstance(p.get("state"), str)
+                        else p.get("state")
+                    ),
+                    "branch": (
+                        _sanitize_path_text(p["headRefName"], patrol.private_markers, compiled_leak_pats)
+                        if isinstance(p.get("headRefName"), str)
+                        else p.get("headRefName")
+                    ),
                     "has_ai_attribution": any(m in (p.get("body") or "") for m in attr_markers),
                 }
                 for p in prs
@@ -852,13 +1063,17 @@ def run_sentinel_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, An
     audit_targets = list(perm_paths)
     if check_state_perms and cfg.state_path.exists():
         audit_targets.append(cfg.state_path)
+    audited_perms = [
+        _sanitize_permission_entry(entry, patrol.private_markers, compiled_leak_pats)
+        for entry in _audit_permissions(tuple(audit_targets))
+    ]
 
     return {
         "precheck": "sentinel",
         "recent_commits": recent_commits,
         "public_repo_private_leaks": private_leaks,
         "recent_forbidden_repo_touches": forbidden_touches,
-        "non_0600_config_or_state_files": _audit_permissions(tuple(audit_targets)),
+        "non_0600_config_or_state_files": audited_perms,
         "recent_agent_prs": recent_agent_prs,
     }
 

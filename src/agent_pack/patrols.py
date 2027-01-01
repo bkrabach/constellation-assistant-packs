@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import queue
 import re
+import selectors
+import signal
 import subprocess
 import tempfile
 import threading
@@ -30,7 +32,9 @@ from .patrol_prechecks import (
     _resolve_argv,
     _resolve_path,
     _resolve_repo_list,
+    _sanitize_path_text,
     _sanitize_public_text,
+    _unique_key,
     parse_precheck_config,
     run_builtin_precheck,
 )
@@ -38,7 +42,6 @@ from .worker import (
     ALWAYS_FORBIDDEN,
     PRIVATE_SUFFIX_RE,
     PROJECT_RE,
-    _kill_tree,
     forbidden_match,
     mentioned_repo,
     redact,
@@ -679,24 +682,86 @@ def _private_leak_kind(text: str, private_markers: tuple[str, ...]) -> str | Non
 
 
 _CONTROL_ENUM_KEYS = frozenset({"outcome", "reason", "status", "patrol_id", "id", "role"})
+_PRESERVED_SCHEMA_KEYS = frozenset({
+    "precheck", "recent_commits", "public_repo_private_leaks",
+    "recent_forbidden_repo_touches", "non_0600_config_or_state_files",
+    "recent_agent_prs", "complete", "leaks", "diagnostics", "scanned_files",
+    "number", "state", "branch", "has_ai_attribution",
+    "pin_drift", "overlay_tools_candidates_for_public_promotion", "public_modules", "open_prs",
+    "live_host_profile", "symbol_refs", "open_dependabot_prs",
+    "recent_worker_outcomes", "recent_worker_events", "recent_role_review_trials",
+    "id", "role", "outcome", "dry_run", "reason", "repo_changed", "summary",
+    "filed_count", "filed", "rejected", "previous_interval_hours", "next_interval_hours",
+    "error", "active_queue", "status", "patrol_id", "kind", "raw",
+    "name", "source_repo", "pin_file", "target_repo", "pinned_revision",
+    "target_head", "unpinned_commit_count", "unpinned_commits",
+    "repo", "pattern", "matches", "title", "createdAt", "headRefName",
+    "item_id", "route", "elapsed_s", "review_retries", "pr_url", "ts",
+    "trial_id", "artifact", "full_diff_chars", "truncated", "role_verdicts",
+    "severity", "private_target",
+})
 
 
-def _sanitize_value(val: Any, *, public: bool, private_markers: tuple[str, ...]) -> Any:
+def _compile_leak_patterns(patrol: PatrolSpec) -> tuple[re.Pattern[str], ...]:
+    raw_pats = patrol.precheck_config.get("leak_patterns", ()) if patrol.precheck_config else ()
+    return tuple(re.compile(p, re.IGNORECASE) for p in raw_pats if isinstance(p, str) and p)
+
+
+def _sanitize_value(
+    val: Any,
+    *,
+    public: bool,
+    private_markers: tuple[str, ...],
+    compiled_leak_patterns: tuple[re.Pattern[str], ...] = (),
+) -> Any:
     if isinstance(val, str):
-        return _sanitize_public_text(val, private_markers) if public else redact(val)
+        return _sanitize_public_text(val, private_markers, compiled_leak_patterns) if public else redact(val)
     if isinstance(val, list):
-        return [_sanitize_value(x, public=public, private_markers=private_markers) for x in val]
+        return [
+            _sanitize_value(
+                x,
+                public=public,
+                private_markers=private_markers,
+                compiled_leak_patterns=compiled_leak_patterns,
+            )
+            for x in val
+        ]
     if isinstance(val, dict):
-        return {
-            k: (v if k in _CONTROL_ENUM_KEYS and isinstance(v, str) else _sanitize_value(v, public=public, private_markers=private_markers))
-            for k, v in val.items()
-        }
+        out: dict[Any, Any] = {}
+        for k, v in val.items():
+            if isinstance(k, str) and k not in _PRESERVED_SCHEMA_KEYS:
+                safe_k: Any = (
+                    _sanitize_path_text(k, private_markers, compiled_leak_patterns)
+                    if public
+                    else redact(k)
+                )
+                if safe_k in out:
+                    safe_k = _unique_key(out, safe_k)
+            else:
+                safe_k = k
+            safe_v = (
+                v
+                if k in _CONTROL_ENUM_KEYS and isinstance(v, str)
+                else _sanitize_value(
+                    v,
+                    public=public,
+                    private_markers=private_markers,
+                    compiled_leak_patterns=compiled_leak_patterns,
+                )
+            )
+            out[safe_k] = safe_v
+        return out
     return val
 
 
 def _sanitize_record(record: dict[str, Any], patrol: PatrolSpec) -> dict[str, Any]:
     """Centralized output-boundary sanitizer for CLI, persisted state, and notify_cmd."""
-    return _sanitize_value(record, public=(patrol.notify_visibility == "public"), private_markers=patrol.private_markers)
+    return _sanitize_value(
+        record,
+        public=(patrol.notify_visibility == "public"),
+        private_markers=patrol.private_markers,
+        compiled_leak_patterns=_compile_leak_patterns(patrol),
+    )
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
@@ -782,6 +847,66 @@ def _handle_acp_incoming(msg: dict[str, Any], messages: dict[str, str], seg: lis
             send({"id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
 
 
+class _ExchangeTimeoutError(Exception):
+    """Internal signal that an ACP exchange exceeded its deadline."""
+
+
+def _validate_timeout_s(raw: Any, name: str = "timeout_s") -> float:
+    return _pos_float(raw, name, allow_zero=False)
+
+
+def _terminate_and_reap(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a child started in its own session and wait for it to be reaped."""
+    for sig, wait_s in ((signal.SIGTERM, 1.0), (getattr(signal, "SIGKILL", signal.SIGTERM), 3.0)):
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, sig)
+            elif proc.poll() is None:
+                proc.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        if proc.poll() is not None:
+            return
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=wait_s)
+            return
+
+
+def _write_stdin_bounded(
+    stdin: Any,
+    data: bytes,
+    *,
+    deadline: float,
+    timed_out: threading.Event,
+) -> None:
+    """Write ``data`` to a subprocess binary stdin pipe without blocking past ``deadline``."""
+    if timed_out.is_set() or time.monotonic() >= deadline:
+        raise _ExchangeTimeoutError()
+    if os.name == "posix":
+        fd = stdin.fileno()
+        view = memoryview(data)
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_WRITE)
+            while view:
+                if timed_out.is_set():
+                    raise _ExchangeTimeoutError()
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise _ExchangeTimeoutError()
+                if not sel.select(timeout=min(0.1, rem)):
+                    continue
+                try:
+                    written = os.write(fd, view)
+                except BlockingIOError:
+                    continue
+                if written == 0:
+                    raise BrokenPipeError("stdin write returned 0")
+                view = view[written:]
+        return
+    stdin.write(data)
+    stdin.flush()
+
+
 def _run_acp_exchange(
     command: list[str],
     *,
@@ -791,6 +916,7 @@ def _run_acp_exchange(
     label: str = "ACP patrol",
     session_meta: dict[str, Any] | None = None,
 ) -> str:
+    timeout_s = _validate_timeout_s(timeout_s, "timeout_s")
     deadline = time.monotonic() + timeout_s
     lines: queue.Queue[str] = queue.Queue()
     messages: dict[str, str] = {}
@@ -803,34 +929,65 @@ def _run_acp_exchange(
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=errors,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 start_new_session=True,
             )
         except OSError as exc:
             raise PatrolError(_safe_exc(label, exc)) from exc
 
-        def pump() -> None:
-            for line in proc.stdout or ():
-                lines.put(line)
-            lines.put("")
+        assert proc.stdin is not None
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.set_blocking(proc.stdin.fileno(), False)
 
-        def send(msg: dict[str, Any]) -> None:
+        kill_lock = threading.Lock()
+        timed_out = threading.Event()
+        finished = threading.Event()
+
+        def _on_timeout() -> None:
+            with kill_lock:
+                if finished.is_set():
+                    return
+                timed_out.set()
+                _terminate_and_reap(proc)
+
+        watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), _on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
+
+        def pump() -> None:
+            try:
+                for raw_line in proc.stdout or ():
+                    lines.put(raw_line.decode("utf-8", errors="replace"))
+            except (OSError, ValueError):
+                pass
+            finally:
+                lines.put("")
+
+        def send(msg: dict[str, Any], *, write_deadline: float | None = None) -> None:
             assert proc.stdin is not None
-            proc.stdin.write(json.dumps({"jsonrpc": "2.0", **msg}) + "\n")
-            proc.stdin.flush()
+            payload = (json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode("utf-8")
+            limit = deadline if write_deadline is None else min(deadline, write_deadline)
+            _write_stdin_bounded(proc.stdin, payload, deadline=limit, timed_out=timed_out)
+
+        current_stage = "initialize"
 
         def call(req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            nonlocal current_stage
+            current_stage = method
             send({"id": req_id, "method": method, "params": params})
             while True:
-                if time.monotonic() >= deadline:
-                    raise PatrolError(f"{label} exceeded {timeout_s:g}s during {method}")
+                rem = deadline - time.monotonic()
+                if timed_out.is_set() or rem <= 0.0:
+                    timed_out.set()
+                    raise _ExchangeTimeoutError()
                 try:
-                    line = lines.get(timeout=0.2)
+                    line = lines.get(timeout=min(0.2, rem))
                 except queue.Empty:
                     continue
                 if not line:
+                    if timed_out.is_set() or time.monotonic() >= deadline:
+                        timed_out.set()
+                        raise _ExchangeTimeoutError()
                     errors.seek(0)
                     raise PatrolError(f"{label} exited during {method}: {redact(errors.read()[-400:]).strip()}")
                 try:
@@ -867,12 +1024,21 @@ def _run_acp_exchange(
                     raise PatrolError(f"{label} server refused read_only mode (got {set_res.get('currentModeId')!r})")
             call(4, "session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
         except Exception as exc:
-            if session_id:
-                with contextlib.suppress(OSError):
-                    send({"method": "session/cancel", "params": {"sessionId": session_id}})
+            if timed_out.is_set() or isinstance(exc, _ExchangeTimeoutError):
+                timed_out.set()
+                raise PatrolError(f"{label} exceeded {timeout_s:g}s during {current_stage}") from exc
+            if session_id and proc.poll() is None and time.monotonic() < deadline:
+                with contextlib.suppress(OSError, _ExchangeTimeoutError, PatrolError):
+                    send(
+                        {"method": "session/cancel", "params": {"sessionId": session_id}},
+                        write_deadline=min(deadline, time.monotonic() + 0.5),
+                    )
             raise exc if isinstance(exc, PatrolError) else PatrolError(f"{label} exchange failed: {type(exc).__name__}") from exc
         finally:
-            _kill_tree(proc)
+            watchdog.cancel()
+            with kill_lock:
+                finished.set()
+                _terminate_and_reap(proc)
             reader.join(timeout=3)
             for stream in (proc.stdin, proc.stdout if not reader.is_alive() else None):
                 if stream:
@@ -922,6 +1088,7 @@ def run_vigil_prompt(
     timeout_s: float = 600.0,
 ) -> str:
     """Run one bounded read-only patrol prompt turn against a Vigil mind over ACP stdio."""
+    timeout_s = _validate_timeout_s(timeout_s, "timeout_s")
     resolved_home = Path(vigil_home).expanduser().resolve()
     resolved_cwd = Path(workdir).expanduser().resolve() if workdir is not None else resolved_home
     _check_path_not_in_forbidden_repo(resolved_home, ALWAYS_FORBIDDEN, "vigil_home")
@@ -1248,11 +1415,14 @@ def run_patrol_precheck(
     selected = _select_patrols(cfg, patrol_id)
     results: dict[str, Any] = {}
     for patrol in selected:
+        compiled_leak_pats = _compile_leak_patterns(patrol)
+        is_public = patrol.notify_visibility == "public"
         if kind is not None:
             results[patrol.id] = _sanitize_value(
                 run_builtin_precheck(cfg, patrol, kind=kind),
-                public=(patrol.notify_visibility == "public"),
+                public=is_public,
                 private_markers=patrol.private_markers,
+                compiled_leak_patterns=compiled_leak_pats,
             )
         elif patrol.precheck_cmd:
             raw = _run_precheck(cfg, patrol)
@@ -1260,20 +1430,22 @@ def run_patrol_precheck(
                 parsed = json.loads(raw)
                 results[patrol.id] = _sanitize_value(
                     parsed,
-                    public=(patrol.notify_visibility == "public"),
+                    public=is_public,
                     private_markers=patrol.private_markers,
+                    compiled_leak_patterns=compiled_leak_pats,
                 )
             except ValueError:
                 results[patrol.id] = {
-                    "raw": _sanitize_public_text(raw, patrol.private_markers)
-                    if patrol.notify_visibility == "public"
+                    "raw": _sanitize_public_text(raw, patrol.private_markers, compiled_leak_pats)
+                    if is_public
                     else redact(raw)
                 }
         elif patrol.precheck:
             results[patrol.id] = _sanitize_value(
                 run_builtin_precheck(cfg, patrol),
-                public=(patrol.notify_visibility == "public"),
+                public=is_public,
                 private_markers=patrol.private_markers,
+                compiled_leak_patterns=compiled_leak_pats,
             )
         else:
             results[patrol.id] = {}
