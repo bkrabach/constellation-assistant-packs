@@ -1117,11 +1117,29 @@ class WorkerTests(unittest.TestCase):
             {"title": "[Patrol][Security] Check", "repos": ["org/assistant-packs"], "description": "Repo: microsoft/amplifier-unified\nSeverity: high"},
         )
         self.assertEqual(picked_auth.name if picked_auth else None, "packs")
-        # Conflicting Repo: lines in the leading header fail closed instead of guessing by route order.
+        # Conflicting Repo: lines (multi-line OR same-line pipe-delimited) fail closed; repeated identical Repo: matches cleanly.
+        for bad_desc in (
+            "Repo: org/assistant-packs\nRepo: microsoft/amplifier-unified",
+            "Repo: org/assistant-packs | Repo: org/project-personal",
+            "Repo: org/project-personal | Repo: org/assistant-packs",
+        ):
+            self.assertIsNone(worker.select_route(patrol_cfg, {"title": "[Patrol][Security] Conflicting", "repos": [], "description": bad_desc}))
+        picked_dup = worker.select_route(
+            patrol_cfg,
+            {"title": "[Patrol][Security] Identical", "repos": [], "description": "Repo: org/assistant-packs | Repo: org/assistant-packs"},
+        )
+        self.assertEqual(picked_dup.name if picked_dup else None, "packs")
+        # Unmatched explicit Repo: header (or unmatched private tracker repo) fails closed instead of falling through to default_route.
         self.assertIsNone(
             worker.select_route(
                 patrol_cfg,
-                {"title": "[Patrol][Security] Conflicting", "repos": [], "description": "Repo: org/assistant-packs\nRepo: microsoft/amplifier-unified"},
+                {"title": "[Patrol][Craft] Unmatched (org/project-personal)", "repos": [], "description": "Repo: org/project-personal\nSeverity: high"},
+            )
+        )
+        self.assertIsNone(
+            worker.select_route(
+                patrol_cfg,
+                {"title": "Private tracker item", "repos": ["org/project-personal"], "description": ""},
             )
         )
 

@@ -494,7 +494,7 @@ def _description_repos(item: dict) -> list[str]:
     for line in desc.splitlines()[:6]:
         if not line.strip():
             break
-        if m := _DESC_REPO_RE.search(line):
+        for m in _DESC_REPO_RE.finditer(line):
             val = m.group(1).strip()
             if val and val.lower() not in {"unspecified", "none", "n/a", "unknown"}:
                 found.append(val)
@@ -536,22 +536,24 @@ def select_route(cfg: WorkerConfig, item: dict) -> Route | None:
     for route in cfg.routes:
         if any(title.startswith(prefix.lower()) for prefix in route.match_prefixes):
             return route
-    # 2. Authoritative tracker item["repos"] match (exact, then unique basename; fails closed on ambiguity).
+    # 2. Authoritative tracker item["repos"] match (exact, then unique basename; fails closed on ambiguity or unmatched private target).
     tracker_repos = [r for r in (item.get("repos") or []) if str(r).strip()]
     if tracker_repos:
         decided, matched = _match_routes_by_repos(cfg, tracker_repos)
         if decided:
             return matched
+        if any(_norm_repo(r).endswith("-personal") for r in tracker_repos):
+            return None
     else:
         # 2b. Structured leading `Repo:` header fallback ONLY when tracker item["repos"] is absent.
+        # Fails closed on conflicting OR unmatched explicit `Repo:` headers so items never misroute into default_route.
         desc_repos = [_norm_repo(r) for r in _description_repos(item)]
         unique_desc = list(dict.fromkeys(r for r in desc_repos if r))
         if len(unique_desc) > 1:
-            return None  # Fail closed on conflicting Repo: headers.
+            return None
         if unique_desc:
             decided, matched = _match_routes_by_repos(cfg, unique_desc)
-            if decided:
-                return matched
+            return matched if decided else None
     # 3. Loose title repo-mention fallback across all routes.
     for route in cfg.routes:
         if route.match_repo and mentioned_repo(title, (route.match_repo,)):
