@@ -1367,11 +1367,14 @@ def _inspect_remote_refs(
         )
         if rc != 0:
             raise WorkerError(f"git fetch {base_branch} failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
-        if not _commit_exists(repo, base_sha):
-            new_branch, new_sha, branch_sha = query()
-            if new_branch != base_branch or not _commit_exists(repo, new_sha):
-                raise WorkerError(f"remote base commit {base_sha[:12]} is unavailable locally after fetch")
-            base_sha = new_sha
+        new_branch, new_sha, branch_sha = query()
+        if new_branch != base_branch:
+            raise _ConfirmedMismatch(
+                f"remote default branch changed from {base_branch} to {new_branch} during fetch"
+            )
+        if not _commit_exists(repo, new_sha):
+            raise WorkerError(f"remote base commit {new_sha[:12]} is unavailable locally after fetch")
+        base_sha = new_sha
     return base_branch, base_sha, branch_sha
 
 

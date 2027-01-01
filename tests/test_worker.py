@@ -1715,6 +1715,50 @@ else:
         self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
         self.assertIn("merge-base", record["pr_error"])
 
+        # 1b. Feature-head advance or merge-base-changing advance during the final pre-create fetch
+        #     (while keeping the initially advertised base reachable) aborts before gh pr create is ever invoked.
+        for label, mode in (("feature head advance during pre-create fetch", "head"),
+                            ("merge-base change during pre-create fetch", "base")):
+            with self.subTest(label):
+                race_other = self.root / f"pre-create-{mode}"
+                subprocess.run(["git", "clone", "--quiet", str(origin), str(race_other)], check=True)
+                (race_other / f"{mode}.txt").write_text(f"{mode}\n")
+                git(race_other, "add", f"{mode}.txt")
+                git(race_other, "commit", "--quiet", "-m", f"up-{mode}")
+                up_sha = git(race_other, "rev-parse", "HEAD")
+                after_list = [False]
+                raced = [False]
+                br_ref = [""]
+                def race_pre_create_fetch(argv, **kwargs):
+                    if argv[0] == "git" and "push" in argv:
+                        br_ref[0] = next(a for a in argv if ":refs/heads/" in a).split(":refs/heads/", 1)[1]
+                        return real_run(argv, **kwargs)
+                    if len(argv) >= 3 and argv[1:3] == ["pr", "list"]:
+                        res = real_run(argv, **kwargs)
+                        after_list[0] = True
+                        git(race_other, "push", "--quiet", "origin", "main")  # remote main -> up_sha (missing locally)
+                        return res
+                    if after_list[0] and not raced[0] and argv[0] == "git" and "fetch" in argv:
+                        raced[0] = True
+                        pushed = git(origin, "rev-parse", f"refs/heads/{br_ref[0]}")
+                        if mode == "head":
+                            extra = git(origin, "commit-tree", f"{pushed}^{{tree}}", "-p", pushed, "-m", "unreviewed")
+                            git(origin, "update-ref", f"refs/heads/{br_ref[0]}", extra)
+                        else:
+                            parent = git(origin, "rev-parse", f"{pushed}^")
+                            merged = git(origin, "commit-tree", f"{parent}^{{tree}}", "-p", up_sha, "-p", parent, "-m", "merge")
+                            git(origin, "update-ref", "refs/heads/main", merged)
+                    return real_run(argv, **kwargs)
+                self.queue({"title": label})
+                self.behave(shell="echo x > x.txt && git add x.txt && git commit -qm c1 && echo y > y.txt && git add y.txt && git commit -qm c2", reply="Done.")
+                self.gh_state(create_output="https://github.com/example/project/pull/659\n")
+                with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=race_pre_create_fetch):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                git(origin, "update-ref", "refs/heads/main", self.head)
+                self.assertTrue(raced[0])
+                self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+                self.assertNotIn(["pr", "create"], [c[:2] for c in self.gh_calls()])
+
         # 2. Unrelated remote main advance preserves merge-base, keeps FETCH_HEAD intact, disables tags/submodules, pushes immutable SHA.
         other = self.root / "other-clone"
         subprocess.run(["git", "clone", "--quiet", str(origin), str(other)], check=True)
