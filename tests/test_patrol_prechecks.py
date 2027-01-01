@@ -1665,6 +1665,11 @@ symbol_checks = [
             _init_repo(pub_repo, origin="https://github.com/example/public-app.git")
             db_path = root / "beads.json"
             fake_tracker = _make_fake_tracker(root / "fake-tracker.py", db_path)
+            notify_capture = root / "notify.json"
+            fake_notify = _write_script(
+                root / "fake-notify.py",
+                f"import sys; from pathlib import Path; Path({str(notify_capture)!r}).write_text(sys.stdin.read(), encoding='utf-8')",
+            )
             fake_runner = _write_script(
                 root / "runner.py",
                 """
@@ -1704,6 +1709,7 @@ project = "demo_council"
 work_tracker_bin = {json.dumps(str(fake_tracker))}
 state_path = {json.dumps(str(root / "state.json"))}
 notify_visibility = "public"
+notify_cmd = [{json.dumps(str(fake_notify))}]
 runner_cmd = [{json.dumps(str(fake_runner))}]
 
 [[patrols]]
@@ -1723,12 +1729,21 @@ leak_patterns = ["internal_host_[0-9]+", "^SECRET_TAG=\\\\d{{6}}$"]
             leak_rejects = [r for r in rec["rejected"] if r.get("reason") == "private_leak"]
             self.assertEqual(len(leak_rejects), 2)
             self.assertTrue(all(r.get("kind") == "leak_pattern" for r in leak_rejects))
-            # Neither regex-private finding may have been submitted to the tracker
+            # Neither regex-private finding nor summary token may appear in tracker, record, state, or notify payload
             stored_text = db_path.read_text(encoding="utf-8")
             self.assertIn("Clean public craft fix", stored_text)
-            self.assertNotIn("internal_host_42", stored_text)
-            self.assertNotIn("SECRET_TAG=847291", stored_text)
-            self.assertNotIn("847291", stored_text)
+            notify_text = notify_capture.read_text(encoding="utf-8")
+            state_text = (root / "state.json").read_text(encoding="utf-8")
+            record_text = json.dumps(rec)
+            self.assertIn("[redacted-private]", rec["summary"])
+            for dest_name, blob in (
+                ("tracker", stored_text),
+                ("record", record_text),
+                ("notify", notify_text),
+                ("state", state_text),
+            ):
+                for leaked in ("internal_host_42", "SECRET_TAG=847291", "847291"):
+                    self.assertNotIn(leaked, blob, f"{leaked!r} leaked to {dest_name}")
 
     def test_sentinel_reports_incomplete_and_detects_leaks_for_nul_and_oversized_binary_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1738,6 +1753,7 @@ leak_patterns = ["internal_host_[0-9]+", "^SECRET_TAG=\\\\d{{6}}$"]
             env = _git_env()
 
             priv_ref = "org/hidden-vault" + "-personal"
+            late_priv_ref = "org/late-vault" + "-personal"
             # 1) NUL-containing tracked file carrying a mandatory private suffix
             bin_leak = pub_repo / "assets" / "blob.bin"
             bin_leak.parent.mkdir(parents=True, exist_ok=True)
@@ -1745,8 +1761,16 @@ leak_patterns = ["internal_host_[0-9]+", "^SECRET_TAG=\\\\d{{6}}$"]
             # 2) Oversized NUL-containing tracked binary file (> 2 MiB)
             big_bin = pub_repo / "assets" / "large.bin"
             big_bin.write_bytes(b"\x00\x01" + (b"A" * (patrol_prechecks_mod._MAX_LEAK_SCAN_BYTES + 128)))
+            # 3) Long clean text prefix (> 8192 bytes) followed by NUL byte + embedded private suffix
+            late_bin = pub_repo / "assets" / "late_nul.dat"
+            late_bin.write_bytes((b"clean line\n" * 900) + b"\x00\x01" + late_priv_ref.encode("utf-8") + b"\x00")
 
-            subprocess.run(["git", "add", "assets/blob.bin", "assets/large.bin"], cwd=pub_repo, check=True, env=env)
+            subprocess.run(
+                ["git", "add", "assets/blob.bin", "assets/large.bin", "assets/late_nul.dat"],
+                cwd=pub_repo,
+                check=True,
+                env=env,
+            )
             subprocess.run(["git", "commit", "-q", "-m", "add binary files"], cwd=pub_repo, check=True, env=env)
 
             overlay = root / "overlay.toml"
@@ -1770,14 +1794,139 @@ include_github_prs = false
             res = run_sentinel_precheck(cfg, patrol)
             scan = res["public_repo_private_leaks"]["example/public-app"]
             self.assertFalse(scan["complete"])
-            # Only README.md was cleanly scanned; neither NUL-containing binary file is counted as scanned
+            # Only README.md was cleanly scanned; none of the three NUL-containing files are counted as scanned
             self.assertEqual(scan["scanned_files"], 1)
             self.assertTrue(any(d == "binary_file_unscanned:assets/blob.bin" for d in scan["diagnostics"]))
+            self.assertTrue(any(d == "binary_file_unscanned:assets/late_nul.dat" for d in scan["diagnostics"]))
             self.assertTrue(
                 any(d.startswith("binary_file_unscanned:assets/large.bin (exceeded ") for d in scan["diagnostics"])
             )
             self.assertTrue(any("assets/blob.bin:0:" in lk and "private_repo_suffix" in lk and "binary" in lk for lk in scan["leaks"]))
-            self.assertNotIn("hidden-vault", json.dumps(res))
+            self.assertTrue(any("assets/late_nul.dat:0:" in lk and "private_repo_suffix" in lk and "binary" in lk for lk in scan["leaks"]))
+            serialized = json.dumps(res)
+            self.assertNotIn("hidden-vault", serialized)
+            self.assertNotIn("late-vault", serialized)
+
+    def test_drift_replaces_non_hex_private_pin_revision_before_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = root / "backend"
+            web = root / "web"
+            _init_repo(backend, origin="https://github.com/example/backend.git")
+            _init_repo(web, origin="https://github.com/example/web.git")
+            # Private identifier whose suffix falls beyond character 12
+            non_hex_private_rev = "acme-project-alpha" + "-personal"
+            _commit_file(
+                backend,
+                "components/web.source.json",
+                json.dumps({"source": {"revision": non_hex_private_rev}}),
+                "chore: bad non-hex pin",
+            )
+            db_path = root / "beads.json"
+            fake_tracker = _make_fake_tracker(root / "fake-tracker.py", db_path)
+            prompt_capture = root / "prompt.txt"
+            capturing_runner = _write_script(
+                root / "capture-runner.py",
+                f"""
+import json, sys
+from pathlib import Path
+Path({str(prompt_capture)!r}).write_text(sys.stdin.read(), encoding="utf-8")
+print(json.dumps({{"summary": "ok", "findings": []}}))
+""",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+work_tracker_bin = {json.dumps(str(fake_tracker))}
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+runner_cmd = [{json.dumps(str(capturing_runner))}]
+
+[[patrols]]
+id = "intent-steward"
+repos = [{json.dumps(str(backend))}, {json.dumps(str(web))}]
+[patrols.precheck_config]
+include_github_prs = false
+pin_checks = [
+  {{ source_repo = "example/backend", pin_file = "components/web.source.json", target_repo = "example/web", name = "web-pin" }},
+]
+""",
+                encoding="utf-8",
+            )
+            runner = CliRunner()
+            cli_pre = runner.invoke(
+                cli_main,
+                ["patrol", "precheck", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "intent-steward"],
+            )
+            self.assertEqual(cli_pre.exit_code, 0, cli_pre.output)
+            parsed = json.loads(cli_pre.output)
+            self.assertEqual(parsed["pin_drift"][0]["pinned_revision"], "[invalid-revision]")
+            self.assertNotIn("acme-project", cli_pre.output)
+
+            cli_run = runner.invoke(
+                cli_main,
+                ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "intent-steward", "--force", "--json"],
+            )
+            self.assertEqual(cli_run.exit_code, 0, cli_run.output)
+            prompt_text = prompt_capture.read_text(encoding="utf-8")
+            self.assertIn("[invalid-revision]", prompt_text)
+            self.assertNotIn("acme-project", prompt_text)
+
+    def test_vigil_run_cli_redacts_credentials_while_preserving_valid_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vigil_home = root / "vigil-home"
+            vigil_home.mkdir()
+            tok_gh = "ghp_abcdefghijklmnopqrstuvwxyz123456"
+            tok_sk = "sk-secret1234567890abcdef"
+            tok_bearer = "Bearer tok_1234567890abcdef"
+            reply_obj = {
+                "summary": f"Observed {tok_gh} and {tok_bearer}",
+                "findings": [
+                    {
+                        "title": f"Rotate {tok_sk}",
+                        "repo": "example/app",
+                        "severity": "high",
+                        "description": f"Found {tok_gh}",
+                        "acceptance": "Rotated.",
+                    }
+                ],
+            }
+            fake_vigil = _write_script(
+                root / "fake-vigil.py",
+                f"""
+import json, sys
+reply_text = {json.dumps(json.dumps(reply_obj))}
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"sessionId": "s-cred", "modes": {{"currentModeId": "read_only", "availableModes": [{{"id": "read_only"}}]}}}}}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "s-cred", "update": {{"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {{"type": "text", "text": reply_text}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        break
+""",
+            )
+            cli = CliRunner().invoke(
+                cli_main,
+                [
+                    "patrol", "vigil-run",
+                    "--vigil-home", str(vigil_home),
+                    "--workdir", str(root),
+                    "--vigil-bin", str(fake_vigil),
+                ],
+                input="Audit repository",
+            )
+            self.assertEqual(cli.exit_code, 0, cli.output)
+            parsed = json.loads(cli.output)
+            self.assertEqual(len(parsed["findings"]), 1)
+            for tok in (tok_gh, tok_sk, tok_bearer):
+                self.assertNotIn(tok, cli.output)
+            self.assertIn("[redacted]", cli.output)
 
 
 if __name__ == "__main__":

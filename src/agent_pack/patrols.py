@@ -1180,6 +1180,14 @@ def resolve_vigil_bin(
     return "vigil"
 
 
+def _redact_reply(reply: str) -> str:
+    try:
+        parsed = json.loads(reply)
+    except ValueError:
+        return redact(reply)
+    return json.dumps(_sanitize_value(parsed, public=False, private_markers=()))
+
+
 def run_vigil_prompt(
     prompt: str,
     *,
@@ -1199,7 +1207,7 @@ def run_vigil_prompt(
         return json.dumps({"summary": "empty prompt", "findings": []})
     resolved_bin = resolve_vigil_bin(resolved_home, vigil_bin=vigil_bin, fallback_vigil_bin=fallback_vigil_bin)
     command = [resolved_bin, "acp", "--home", str(resolved_home)]
-    return _run_acp_exchange(
+    reply = _run_acp_exchange(
         command,
         cwd=resolved_cwd,
         prompt=prompt,
@@ -1207,6 +1215,7 @@ def run_vigil_prompt(
         label="Vigil ACP patrol",
         session_meta=None,
     )
+    return _redact_reply(reply)
 
 
 def _invoke_runner(cfg: PatrolConfig, patrol: PatrolSpec, prompt: str, *, dry_run: bool) -> str:

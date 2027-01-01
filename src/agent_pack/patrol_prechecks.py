@@ -238,14 +238,57 @@ def _is_private_resolved(
     return False
 
 
+def _apply_leak_patterns(
+    text: str,
+    compiled_leak_patterns: tuple[re.Pattern[str], ...] | list[re.Pattern[str]],
+) -> str:
+    if not compiled_leak_patterns or not text:
+        return text
+    cleaned = text
+    for pat_re in compiled_leak_patterns:
+        cleaned = pat_re.sub("[redacted-private]", cleaned)
+
+    def _scrub_token(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok in ("[redacted]", "[redacted-private]", "[redacted-path]"):
+            return tok
+        for pat_re in compiled_leak_patterns:
+            tok = pat_re.sub("[redacted-private]", tok)
+        if "/" in tok:
+            segs: list[str] = []
+            for seg in tok.split("/"):
+                if seg and seg not in ("[redacted]", "[redacted-private]", "[redacted-path]"):
+                    for pat_re in compiled_leak_patterns:
+                        seg = pat_re.sub("[redacted-private]", seg)
+                segs.append(seg)
+            tok = "/".join(segs)
+        return tok
+
+    out_lines: list[str] = []
+    for raw_line in cleaned.splitlines(keepends=True):
+        nl = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else ("\r" if raw_line.endswith("\r") else ""))
+        body = raw_line[: len(raw_line) - len(nl)] if nl else raw_line
+        for pat_re in compiled_leak_patterns:
+            body = pat_re.sub("[redacted-private]", body)
+        stripped = body.strip()
+        if stripped and stripped != body:
+            san_stripped = stripped
+            for pat_re in compiled_leak_patterns:
+                san_stripped = pat_re.sub("[redacted-private]", san_stripped)
+            if san_stripped != stripped:
+                body = body.replace(stripped, san_stripped, 1)
+        body = re.sub(r"\S+", _scrub_token, body)
+        out_lines.append(body + nl)
+    return "".join(out_lines)
+
+
 def _sanitize_public_text(
     text: str,
     private_markers: tuple[str, ...],
     compiled_leak_patterns: tuple[re.Pattern[str], ...] | list[re.Pattern[str]] = (),
 ) -> str:
     cleaned = redact(text)
-    for pat_re in compiled_leak_patterns:
-        cleaned = pat_re.sub("[redacted-private]", cleaned)
+    cleaned = _apply_leak_patterns(cleaned, compiled_leak_patterns)
     cleaned = HOME_PATH_RE.sub("[redacted-path]/", cleaned)
     cleaned = PRIVATE_TOKEN_RE.sub("[redacted-private]", cleaned)
     for marker in sorted(private_markers, key=len, reverse=True):
@@ -677,13 +720,23 @@ def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
         if is_public:
             out_name = _sanitize_public_text(out_name, patrol.private_markers, compiled_leak_pats)
             unpinned = [_sanitize_commit_line(ln, patrol.private_markers, compiled_leak_pats) for ln in unpinned]
+        safe_pinned = (
+            pinned_rev[:12]
+            if pinned_rev and _SAFE_REV_RE.fullmatch(pinned_rev)
+            else ("[invalid-revision]" if pinned_rev else "")
+        )
+        safe_head = (
+            tgt_head[:12]
+            if tgt_head and _SAFE_REV_RE.fullmatch(tgt_head)
+            else ("[invalid-revision]" if tgt_head else "")
+        )
         pin_drift.append({
             "name": out_name,
             "source_repo": out_src,
             "pin_file": out_pin,
             "target_repo": out_tgt,
-            "pinned_revision": pinned_rev[:12],
-            "target_head": tgt_head[:12],
+            "pinned_revision": safe_pinned,
+            "target_head": safe_head,
             "unpinned_commit_count": len(unpinned),
             "unpinned_commits": unpinned,
         })
@@ -1097,7 +1150,7 @@ def _scan_repo_private_leaks(
         if oversized:
             raw = raw[:_MAX_LEAK_SCAN_BYTES]
 
-        if b"\x00" in raw[:8192]:
+        if b"\x00" in raw:
             if safe_path is None:
                 safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
             suffix = f" (exceeded {_MAX_LEAK_SCAN_BYTES} bytes)" if oversized else ""
