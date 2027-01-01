@@ -98,6 +98,10 @@ class PatrolConfigAndBackoffTests(unittest.TestCase):
         cfg = load_patrol_config(BASE_PATROLS_TOML)
         self.assertEqual(cfg.project, "ecosystem_council")
         self.assertEqual([p.id for p in cfg.patrols], ["simplifier-craft", "user-sentinel", "intent-steward", "evolution-lab"])
+        self.assertEqual(
+            {p.id: p.precheck for p in cfg.patrols},
+            {"simplifier-craft": "craft", "user-sentinel": "sentinel", "intent-steward": "drift", "evolution-lab": "trace"},
+        )
         self.assertIn("amplifier-core", cfg.forbidden_repos)
         self.assertIn("microsoft/amplifier-core", cfg.forbidden_repos)
         for p in cfg.patrols:
