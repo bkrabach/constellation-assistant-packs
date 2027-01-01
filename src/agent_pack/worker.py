@@ -1364,7 +1364,7 @@ _ERROR_CLASS_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("network_error", (
         "could not resolve host", "temporary failure in name resolution", "connection refused",
         "connection timed out", "connection reset", "network is unreachable", "ssl", "tls",
-        "eof", "broken pipe", "unable to access",
+        "eof", "broken pipe", "unable to access", "remote end hung up",
     )),
     ("invalid_response", (
         "valid json", "unexpected json", "incomplete repository identity", "did not return a pr url",
@@ -1410,6 +1410,8 @@ def _run_interruptible(
 ) -> tuple[int, str, str]:
     """Run one subprocess while honoring stop requests and custody loss."""
     _check_active(custody)
+    if timeout_s <= 0:
+        raise WorkerError(f"{label} exceeded timeout", error_class="timeout")
     deadline = time.monotonic() + timeout_s
     with tempfile.TemporaryFile("w+", errors="replace") as out, tempfile.TemporaryFile("w+", errors="replace") as err:
         try:
@@ -1423,14 +1425,57 @@ def _run_interruptible(
         try:
             while proc.poll() is None:
                 _check_active(custody)
-                if time.monotonic() >= deadline:
+                left = deadline - time.monotonic()
+                if left <= 0:
                     raise WorkerError(f"{label} exceeded {timeout_s:g}s", error_class="timeout")
-                time.sleep(0.05)
+                time.sleep(min(0.05, left))
         finally:
             _kill_tree(proc)
         out.seek(0)
         err.seek(0)
         return proc.returncode, out.read(), err.read()
+
+
+def _remaining_timeout(deadline: float, label: str, *, failure_stage: str | None = None) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise WorkerError(f"{label} exceeded timeout", failure_stage=failure_stage, error_class="timeout")
+    return left
+
+
+def _run_git(
+    *args: str,
+    cwd: Path | str,
+    env: dict[str, str] | None = None,
+    custody: subprocess.Popen | None = None,
+    timeout_s: float = 60.0,
+    deadline: float | None = None,
+    label: str = "git",
+    failure_stage: str | None = None,
+) -> tuple[int, str, str]:
+    """Run one Git command through ``_run_interruptible``, bounded by ``deadline`` or ``timeout_s``."""
+    effective_timeout = (
+        _remaining_timeout(deadline, label, failure_stage=failure_stage)
+        if deadline is not None
+        else timeout_s
+    )
+    try:
+        return _run_interruptible(
+            _git_prefix(*args),
+            cwd=cwd,
+            env=env,
+            timeout_s=effective_timeout,
+            custody=custody,
+            label=label,
+        )
+    except WorkerError as exc:
+        if failure_stage and not exc.failure_stage:
+            exc.failure_stage = failure_stage
+        if not exc.error_class:
+            exc.error_class = _classify_pr_error(
+                str(exc), exit_code=exc.exit_code, stage=failure_stage, tool="git",
+            )
+        raise
 
 
 def _github_repo_slug(url: str) -> str | None:
@@ -1482,7 +1527,12 @@ def _has_http_userinfo(url: str) -> bool:
 
 
 def _resolve_push_target(
-    cfg: WorkerConfig, route: Route, *, failure_stage: str = "target_resolution",
+    cfg: WorkerConfig,
+    route: Route,
+    *,
+    failure_stage: str = "target_resolution",
+    custody: subprocess.Popen | None = None,
+    deadline: float | None = None,
 ) -> tuple[str, str]:
     """Resolve and validate the exact push URL and GitHub repo slug for ``origin``."""
     repo = str(route.repo_path)
@@ -1490,8 +1540,27 @@ def _resolve_push_target(
     def fail(msg: str) -> _InvalidPushTarget:
         return _InvalidPushTarget(msg, failure_stage=failure_stage, error_class="invalid_target")
 
-    push_urls = [u.strip() for u in _git("-C", repo, "remote", "get-url", "--push", "--all", "origin", check=False).splitlines() if u.strip()]
-    fetch_urls = [u.strip() for u in _git("-C", repo, "remote", "get-url", "--all", "origin", check=False).splitlines() if u.strip()]
+    def git_out(*args: str, label: str) -> str:
+        rc, stdout, _ = _run_git(
+            "-C", repo, *args,
+            cwd=route.repo_path,
+            custody=custody,
+            deadline=deadline,
+            label=label,
+            failure_stage=failure_stage,
+        )
+        return stdout.strip() if rc == 0 else ""
+
+    push_urls = [
+        u.strip()
+        for u in git_out("remote", "get-url", "--push", "--all", "origin", label="git remote get-url").splitlines()
+        if u.strip()
+    ]
+    fetch_urls = [
+        u.strip()
+        for u in git_out("remote", "get-url", "--all", "origin", label="git remote get-url").splitlines()
+        if u.strip()
+    ]
     if not push_urls:
         raise fail("repository has no origin push URL")
     if len(push_urls) != 1:
@@ -1502,10 +1571,12 @@ def _resolve_push_target(
     raw_urls = [
         u.strip()
         for key in ("remote.origin.pushurl", "remote.origin.url")
-        for u in _git("-C", repo, "config", "--get-all", key, check=False).splitlines()
+        for u in git_out("config", "--get-all", key, label="git config").splitlines()
         if u.strip()
     ]
-    raw_rewrites = _git("-C", repo, "config", "--null", "--get-regexp", r"^url\..*\.(push)?insteadof$", check=False)
+    raw_rewrites = git_out(
+        "config", "--null", "--get-regexp", r"^url\..*\.(push)?insteadof$", label="git config",
+    )
     for entry in raw_rewrites.split("\0"):
         if "\n" in entry:
             _, prefix = entry.split("\n", 1)
@@ -1526,45 +1597,62 @@ def _resolve_push_target(
     return push_url, gh_repo
 
 
-def _is_ancestor(repo: str, ancestor: str, descendant: str) -> bool:
+def _is_ancestor(
+    repo: str,
+    ancestor: str,
+    descendant: str,
+    *,
+    custody: subprocess.Popen | None = None,
+    deadline: float | None = None,
+    timeout_s: float = 60.0,
+    failure_stage: str | None = None,
+) -> bool:
     if ancestor == descendant:
+        _check_active(custody)
+        if deadline is not None:
+            _remaining_timeout(deadline, "git merge-base", failure_stage=failure_stage)
         return True
-    command = _git_prefix("-C", repo, "merge-base", "--is-ancestor", ancestor, descendant)
-    try:
-        proc = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=60)
-    except subprocess.TimeoutExpired as exc:
-        raise WorkerError(f"git merge-base did not finish: {exc}", error_class="timeout") from exc
-    except OSError as exc:
-        err_cls = "tool_missing" if isinstance(exc, FileNotFoundError) else "git_error"
-        raise WorkerError(f"git merge-base did not finish: {exc}", error_class=err_cls) from exc
-    if proc.returncode == 0:
+    rc, _, stderr = _run_git(
+        "-C", repo, "merge-base", "--is-ancestor", ancestor, descendant,
+        cwd=repo,
+        custody=custody,
+        timeout_s=timeout_s,
+        deadline=deadline,
+        label="git merge-base",
+        failure_stage=failure_stage,
+    )
+    if rc == 0:
         return True
-    if proc.returncode == 1:
+    if rc == 1:
         return False
-    detail = redact(proc.stderr).strip()[:300]
+    detail = redact(stderr).strip()[:300]
     raise WorkerError(
-        f"git merge-base failed (exit {proc.returncode}): {detail}",
-        exit_code=proc.returncode,
-        error_class=_classify_pr_error(detail, exit_code=proc.returncode, tool="git"),
+        f"git merge-base failed (exit {rc}): {detail}",
+        failure_stage=failure_stage,
+        exit_code=rc,
+        error_class=_classify_pr_error(detail, exit_code=rc, stage=failure_stage, tool="git"),
     )
 
 
-def _commit_exists(repo: str, sha: str) -> bool:
-    command = _git_prefix("-C", repo, "cat-file", "-e", f"{sha}^{{commit}}")
-    try:
-        return subprocess.run(command, capture_output=True, timeout=60).returncode == 0
-    except subprocess.TimeoutExpired as exc:
-        raise WorkerError(f"git cat-file did not finish: {exc}", error_class="timeout") from exc
-    except OSError as exc:
-        err_cls = "tool_missing" if isinstance(exc, FileNotFoundError) else "git_error"
-        raise WorkerError(f"git cat-file did not finish: {exc}", error_class=err_cls) from exc
-
-
-def _remaining_timeout(deadline: float, label: str, *, failure_stage: str) -> float:
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise WorkerError(f"{label} exceeded timeout", failure_stage=failure_stage, error_class="timeout")
-    return left
+def _commit_exists(
+    repo: str,
+    sha: str,
+    *,
+    custody: subprocess.Popen | None = None,
+    deadline: float | None = None,
+    timeout_s: float = 60.0,
+    failure_stage: str | None = None,
+) -> bool:
+    rc, _, _ = _run_git(
+        "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}",
+        cwd=repo,
+        custody=custody,
+        timeout_s=timeout_s,
+        deadline=deadline,
+        label="git cat-file",
+        failure_stage=failure_stage,
+    )
+    return rc == 0
 
 
 def _inspect_remote_refs(
@@ -1575,33 +1663,27 @@ def _inspect_remote_refs(
     custody: subprocess.Popen | None,
     *,
     timeout_s: float = PR_TIMEOUT_S,
+    deadline: float | None = None,
     failure_stage: str = "remote_check",
 ) -> tuple[str, str, str]:
     """Return ``(base_branch, remote_base_sha, remote_branch_sha)`` in one ``ls-remote`` lookup."""
     remote_ref = f"refs/heads/{branch}" if branch else ""
-    deadline = time.monotonic() + timeout_s
+    effective_deadline = deadline if deadline is not None else time.monotonic() + timeout_s
 
-    def run_git(argv: list[str], label: str) -> tuple[int, str, str]:
-        try:
-            return _run_interruptible(
-                argv,
-                cwd=repo,
-                env=push_env,
-                timeout_s=_remaining_timeout(deadline, label, failure_stage=failure_stage),
-                custody=custody,
-                label=label,
-            )
-        except WorkerError as exc:
-            if not exc.failure_stage:
-                exc.failure_stage = failure_stage
-            if not exc.error_class:
-                exc.error_class = _classify_pr_error(str(exc), exit_code=exc.exit_code, stage=failure_stage, tool="git")
-            raise
+    def run_git(*args: str, label: str) -> tuple[int, str, str]:
+        return _run_git(
+            *args,
+            cwd=repo,
+            env=push_env,
+            custody=custody,
+            deadline=effective_deadline,
+            label=label,
+            failure_stage=failure_stage,
+        )
 
     def query() -> tuple[str, str, str]:
         refs = ("HEAD", remote_ref) if remote_ref else ("HEAD",)
-        argv = _git_prefix("-C", repo, "ls-remote", "--symref", push_url, *refs)
-        rc, stdout, stderr = run_git(argv, "git ls-remote")
+        rc, stdout, stderr = run_git("-C", repo, "ls-remote", "--symref", push_url, *refs, label="git ls-remote")
         if rc != 0:
             detail = redact((stderr or stdout).strip())[:400]
             raise WorkerError(
@@ -1631,12 +1713,12 @@ def _inspect_remote_refs(
         return base_branch, base_sha, branch_sha
 
     base_branch, base_sha, branch_sha = query()
-    if not _commit_exists(repo, base_sha):
-        fetch_argv = _git_prefix(
+    if not _commit_exists(repo, base_sha, custody=custody, deadline=effective_deadline, failure_stage=failure_stage):
+        rc, stdout, stderr = run_git(
             "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
             push_url, f"refs/heads/{base_branch}",
+            label="git fetch",
         )
-        rc, stdout, stderr = run_git(fetch_argv, "git fetch")
         if rc != 0:
             detail = redact((stderr or stdout).strip())[:400]
             raise WorkerError(
@@ -1652,7 +1734,7 @@ def _inspect_remote_refs(
                 failure_stage=failure_stage,
                 error_class="base_diverged",
             )
-        if not _commit_exists(repo, new_sha):
+        if not _commit_exists(repo, new_sha, custody=custody, deadline=effective_deadline, failure_stage=failure_stage):
             raise WorkerError(
                 f"remote base commit {new_sha[:12]} is unavailable locally after fetch",
                 failure_stage=failure_stage,
@@ -1660,6 +1742,49 @@ def _inspect_remote_refs(
             )
         base_sha = new_sha
     return base_branch, base_sha, branch_sha
+
+
+def _verify_remote_branch_pushed(
+    repo: str,
+    push_url: str,
+    branch: str,
+    head: str,
+    push_env: dict[str, str],
+    custody: subprocess.Popen | None,
+    *,
+    timeout_s: float | None = None,
+) -> bool | None:
+    """Bounded remote-ref check after an ambiguous push; returns True, False, or None if inconclusive."""
+    remote_ref = f"refs/heads/{branch}"
+    effective_timeout = PREFLIGHT_TIMEOUT_S if timeout_s is None else timeout_s
+    try:
+        rc, stdout, _ = _run_git(
+            "-C", repo, "ls-remote", push_url, remote_ref,
+            cwd=repo,
+            env=push_env,
+            custody=custody,
+            timeout_s=effective_timeout,
+            label="git ls-remote",
+            failure_stage="git_push",
+        )
+    except (WorkerError, OSError, subprocess.SubprocessError):
+        return None
+    if rc != 0:
+        return None
+    matched_shas: list[str] = []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        sha, sep, ref = line.partition("\t")
+        if not sep or not SHA_RE.fullmatch(sha.strip()):
+            return None
+        if ref == remote_ref:
+            matched_shas.append(sha.strip())
+    if not matched_shas:
+        return False
+    if len(matched_shas) > 1:
+        return None
+    return matched_shas[0] == head
 
 
 def _has_private_repo_ref(text: str) -> bool:
@@ -2079,7 +2204,13 @@ def _preflight_auto_pr(
         return left
 
     try:
-        push_url, gh_repo = _resolve_push_target(cfg, route, failure_stage="preflight_target")
+        push_url, gh_repo = _resolve_push_target(
+            cfg,
+            route,
+            failure_stage="preflight_target",
+            custody=custody,
+            deadline=deadline,
+        )
         repo_id, is_private = _verify_canonical_repo(
             cfg,
             route.repo_path,
@@ -2100,44 +2231,66 @@ def _preflight_auto_pr(
         raise
     except WorkerError as exc:
         stage = exc.failure_stage or "preflight_repo"
+        tool = "git" if stage == "preflight_target" else "gh"
         raise _PreflightFailed(
             str(exc),
             failure_stage=stage,
             exit_code=exc.exit_code,
-            error_class=exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage=stage, tool="gh"),
+            error_class=exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage=stage, tool=tool),
         ) from exc
 
     repo = str(route.repo_path)
     push_env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
     try:
-        local_head = _git("-C", repo, "rev-parse", "--verify", "HEAD^{commit}")
+        rc, stdout, stderr = _run_git(
+            "-C", repo, "rev-parse", "--verify", "HEAD^{commit}",
+            cwd=route.repo_path,
+            custody=custody,
+            deadline=deadline,
+            label="git rev-parse",
+            failure_stage="preflight_remote",
+        )
+        if rc != 0:
+            detail = redact((stderr or stdout).strip())[:400]
+            raise _PreflightFailed(
+                f"git rev-parse failed (exit {rc}): {detail}",
+                failure_stage="preflight_remote",
+                exit_code=rc,
+                error_class=_classify_pr_error(detail, exit_code=rc, stage="preflight_remote", tool="git"),
+            )
+        local_head = stdout.strip()
         base_branch, remote_base_sha, _ = _inspect_remote_refs(
             repo,
             push_url,
             None,
             push_env,
             custody,
-            timeout_s=remaining("preflight_remote"),
+            deadline=deadline,
             failure_stage="preflight_remote",
         )
-        if not _is_ancestor(repo, local_head, remote_base_sha):
+        if not _is_ancestor(
+            repo,
+            local_head,
+            remote_base_sha,
+            custody=custody,
+            deadline=deadline,
+            failure_stage="preflight_remote",
+        ):
             raise _PreflightFailed(
                 f"local base {local_head[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})",
                 failure_stage="preflight_remote",
                 error_class="base_diverged",
             )
-        probe_argv = _git_prefix(
+        rc, stdout, stderr = _run_git(
             "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
             "-C", repo, "push", "--dry-run", "--no-follow-tags", "--recurse-submodules=no",
             push_url, f"{remote_base_sha}:refs/heads/{base_branch}",
-        )
-        rc, stdout, stderr = _run_interruptible(
-            probe_argv,
             cwd=route.repo_path,
             env=push_env,
-            timeout_s=remaining("preflight_remote"),
             custody=custody,
+            deadline=deadline,
             label="git push --dry-run",
+            failure_stage="preflight_remote",
         )
         if rc != 0:
             detail = redact((stderr or stdout).strip())[:400]
@@ -2421,7 +2574,7 @@ def _verify_live_refs(
                 failure_stage=failure_stage,
                 error_class="ref_conflict",
             )
-        if not _commit_exists(repo, cur_base_sha):
+        if not _commit_exists(repo, cur_base_sha, custody=custody, failure_stage=failure_stage):
             fetch_argv = _git_prefix(
                 "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
                 push_url, base_ref,
@@ -2443,7 +2596,7 @@ def _verify_live_refs(
                     error_class="base_diverged",
                 )
             cur_base_sha, cur_branch_sha = refreshed_base_sha, refreshed_branch_sha
-            if not cur_base_sha or not _commit_exists(repo, cur_base_sha):
+            if not cur_base_sha or not _commit_exists(repo, cur_base_sha, custody=custody, failure_stage=failure_stage):
                 raise WorkerError(
                     f"remote base commit {(cur_base_sha or 'missing')[:12]} is unavailable locally after fetch",
                     failure_stage=failure_stage,
@@ -2456,7 +2609,7 @@ def _verify_live_refs(
             error_class="base_diverged",
         )
     if (
-        not _is_ancestor(repo, base, cur_base_sha)
+        not _is_ancestor(repo, base, cur_base_sha, custody=custody, failure_stage=failure_stage)
         or _git("-C", repo, "merge-base", "--all", head, cur_base_sha).splitlines() != [base]
     ):
         raise _ConfirmedMismatch(
@@ -2694,7 +2847,7 @@ def open_pull_request(
         )
     repo = str(route.repo_path)
     mark("target_resolution")
-    push_url, gh_repo = _resolve_push_target(cfg, route, failure_stage="target_resolution")
+    push_url, gh_repo = _resolve_push_target(cfg, route, failure_stage="target_resolution", custody=custody)
     if expected_target is not None:
         exp_url, exp_repo, exp_id, exp_private = expected_target
         if push_url != exp_url or gh_repo.casefold() != exp_repo.casefold():
@@ -2706,7 +2859,7 @@ def open_pull_request(
     mark("branch_validation")
     if _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}") != head:
         raise WorkerError("branch moved before push", failure_stage="branch_validation", error_class="base_diverged")
-    if not _is_ancestor(repo, base, head):
+    if not _is_ancestor(repo, base, head, custody=custody, failure_stage="branch_validation"):
         raise WorkerError(
             "reviewed head does not descend cleanly from the reviewed base commit",
             failure_stage="branch_validation",
@@ -2735,7 +2888,7 @@ def open_pull_request(
             failure_stage="remote_check",
             error_class="ref_conflict",
         )
-    if not _is_ancestor(repo, base, remote_base_sha):
+    if not _is_ancestor(repo, base, remote_base_sha, custody=custody, failure_stage="remote_check"):
         raise WorkerError(
             f"reviewed base {base[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})",
             failure_stage="remote_check",
@@ -2789,7 +2942,7 @@ def open_pull_request(
         )
     if (
         cur_base_branch != base_branch
-        or not _is_ancestor(repo, base, cur_base_sha)
+        or not _is_ancestor(repo, base, cur_base_sha, custody=custody, failure_stage="remote_check")
         or _git("-C", repo, "merge-base", "--all", head, cur_base_sha).splitlines() != [base]
     ):
         raise WorkerError(
@@ -2806,6 +2959,8 @@ def open_pull_request(
         if state is not None:
             state["pushed"] = True
     else:
+        if state is not None:
+            state["pushed"] = None
         push_argv = _git_prefix(
             "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
             "-C", repo, "push", "--no-follow-tags", "--recurse-submodules=no",
@@ -2816,14 +2971,28 @@ def open_pull_request(
             rc, stdout, stderr = _run_interruptible(
                 push_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git push",
             )
-        except WorkerError as exc:
-            if not exc.failure_stage:
-                exc.failure_stage = "git_push"
-            if not exc.error_class:
-                exc.error_class = _classify_pr_error(str(exc), exit_code=exc.exit_code, stage="git_push", tool="git")
+        except (WorkerError, OSError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, WorkerError):
+                if not exc.failure_stage:
+                    exc.failure_stage = "git_push"
+                if not exc.error_class:
+                    exc.error_class = _classify_pr_error(
+                        str(exc), exit_code=exc.exit_code, stage="git_push", tool="git",
+                    )
+            if state is not None:
+                if isinstance(exc, WorkerError) and exc.error_class == "tool_missing":
+                    state["pushed"] = False
+                else:
+                    state["pushed"] = _verify_remote_branch_pushed(
+                        repo, push_url, branch, head, push_env, custody,
+                    )
             raise
         if rc != 0:
             detail = redact((stderr or stdout).strip())[:400]
+            if state is not None:
+                state["pushed"] = _verify_remote_branch_pushed(
+                    repo, push_url, branch, head, push_env, custody,
+                )
             raise WorkerError(
                 f"git push failed (exit {rc}): {detail}",
                 failure_stage="git_push",
@@ -3001,13 +3170,16 @@ def _commit_state(repo: str, rev: str, item_id: str) -> tuple[str, str, bool, st
     return head, tree, is_snapshot, parent
 
 
+_UNSET = object()
+
+
 def _record_pr_failure(
     record: dict,
     exc: BaseException,
     *,
     default_stage: str,
     saved: str | None = None,
-    pushed: bool | None = None,
+    pushed: object = _UNSET,
 ) -> str:
     """Populate structured failure taxonomy fields on ``record`` and return redacted detail."""
     detail = redact(str(exc))
@@ -3025,7 +3197,7 @@ def _record_pr_failure(
     if saved:
         record["branch"] = saved
         record["branch_ref"] = f"refs/heads/{saved}"
-    if pushed is not None:
+    if pushed is not _UNSET:
         record["branch_pushed"] = pushed
     return detail
 
@@ -3061,8 +3233,9 @@ def _maybe_open_pr(
             state=pr_state,
         )
     except (WorkerError, OSError, subprocess.SubprocessError) as exc:
-        pushed = bool(pr_state.get("pushed"))
-        default_stage = str(pr_state.get("stage") or ("pr_create" if pushed else "git_push"))
+        raw_pushed = pr_state.get("pushed")
+        pushed: bool | None = raw_pushed if isinstance(raw_pushed, bool) else None
+        default_stage = str(pr_state.get("stage") or ("pr_create" if pushed is True else "git_push"))
         detail = _record_pr_failure(
             record,
             exc,
@@ -3071,6 +3244,11 @@ def _maybe_open_pr(
             pushed=pushed,
         )
         return None, ("pr_failed", f"AUTO_PR_FAILED: {saved} at {head}: {detail}")
+    except (Stopped, CustodyLost):
+        raw_pushed = pr_state.get("pushed")
+        record["branch_ref"] = f"refs/heads/{saved}"
+        record["branch_pushed"] = raw_pushed if isinstance(raw_pushed, bool) else None
+        raise
     record["pr_url"] = pr_url
     record["branch_ref"] = f"refs/heads/{saved}"
     record["branch_pushed"] = True

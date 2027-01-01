@@ -2592,6 +2592,203 @@ print(json.dumps({{"reviews": [
                 self.assertIn(got, worker.PR_ERROR_CLASSES)
         self.assert_clean()
 
+    def test_auto_pr_preflight_enforces_deadline_and_custody_across_local_git_paths(self) -> None:
+        origin = self.add_bare_origin()
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        real_run = worker._run_interruptible
+
+        # Advance origin/main by one commit ahead of local HEAD so local_head != remote_base_sha
+        # and _is_ancestor genuinely invokes `git merge-base --is-ancestor`.
+        ahead_clone = self.root / "ahead-origin-clone"
+        subprocess.run(["git", "clone", "--quiet", str(origin), str(ahead_clone)], check=True)
+        (ahead_clone / "upstream.txt").write_text("ahead\n")
+        git(ahead_clone, "add", "upstream.txt")
+        git(ahead_clone, "commit", "--quiet", "-m", "upstream ahead")
+        git(ahead_clone, "push", "--quiet", "origin", "main")
+        # Fetch the upstream commit into self.repo without advancing local HEAD so cat-file succeeds
+        # and merge-base --is-ancestor runs in preflight.
+        git(self.repo, "fetch", "--quiet", str(origin), "refs/heads/main")
+
+        stall_cases = (
+            ("target resolution git remote", lambda argv: "remote" in argv, "preflight_target"),
+            ("target resolution git config", lambda argv: "config" in argv, "preflight_target"),
+            ("local HEAD lookup git rev-parse", lambda argv: "rev-parse" in argv, "preflight_remote"),
+            ("object-existence check git cat-file", lambda argv: "cat-file" in argv, "preflight_remote"),
+            ("ancestry verification git merge-base", lambda argv: "merge-base" in argv, "preflight_remote"),
+        )
+        for label, predicate, expected_stage in stall_cases:
+            with self.subTest(label):
+                stalled_timeouts: list[float] = []
+
+                def stall_matching(argv, _pred=predicate, _seen=stalled_timeouts, **kwargs):
+                    if argv and argv[0] == "git" and _pred(argv):
+                        _seen.append(kwargs["timeout_s"])
+                        return real_run([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+                    return real_run(argv, **kwargs)
+
+                self.queue({"title": f"Stall {label}"})
+                self.behave(shell="echo nope > nope.txt && git add nope.txt && git commit -qm nope", reply="Done.")
+                self.gh_state()
+                t0 = time.monotonic()
+                with (
+                    self.patch_origin_slug(origin),
+                    mock.patch.object(worker, "PREFLIGHT_TIMEOUT_S", 1.0),
+                    mock.patch.object(worker, "_run_interruptible", side_effect=stall_matching),
+                ):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                wall = time.monotonic() - t0
+                self.assertTrue(stalled_timeouts, f"{label} did not execute its expected Git subprocess (got {record})")
+                self.assertLessEqual(stalled_timeouts[0], 1.05)
+                self.assertLess(wall, 3.0)
+                self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("pr_failed", "blocked", False))
+                self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), (expected_stage, None, "timeout"))
+                self.assertFalse((self.home / "seen-0.json").exists(), "agent turn must not run after preflight timeout")
+
+        # Shared cumulative deadline: time spent in gh repo view reduces the remaining budget for subsequent local Git calls.
+        remaining_seen: list[float] = []
+
+        def stall_cat_file_after_slow_gh(argv, **kwargs):
+            if argv and argv[0] == "git" and "cat-file" in argv:
+                remaining_seen.append(kwargs["timeout_s"])
+                return real_run([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+            return real_run(argv, **kwargs)
+
+        self.queue({"title": "Cumulative preflight deadline"})
+        self.behave(shell="echo nope > nope.txt && git add nope.txt && git commit -qm nope", reply="Done.")
+        self.gh_state(sleep_repo_view=0.45)
+        t0 = time.monotonic()
+        with (
+            self.patch_origin_slug(origin),
+            mock.patch.object(worker, "PREFLIGHT_TIMEOUT_S", 1.0),
+            mock.patch.object(worker, "_run_interruptible", side_effect=stall_cat_file_after_slow_gh),
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertTrue(remaining_seen, f"cat-file did not run (got {record})")
+        self.assertLess(remaining_seen[0], 0.60)
+        self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("pr_failed", "blocked", False))
+        self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("preflight_remote", None, "timeout"))
+        self.assertFalse((self.home / "seen-0.json").exists())
+
+        # Custody loss during a stalled local Git preflight path aborts promptly and leaves item untouched.
+        lose_flag = self.root / "lose_custody"
+
+        def stall_and_lose_custody(argv, **kwargs):
+            if argv and argv[0] == "git" and "rev-parse" in argv:
+                lose_flag.touch()
+                return real_run([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+            return real_run(argv, **kwargs)
+
+        self.queue({"title": "Custody loss in local git preflight"})
+        self.behave(shell="echo nope > nope.txt && git add nope.txt && git commit -qm nope", reply="Done.")
+        self.gh_state()
+        t0 = time.monotonic()
+        with (
+            self.patch_origin_slug(origin),
+            mock.patch.object(worker, "_run_interruptible", side_effect=stall_and_lose_custody),
+        ):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        lose_flag.unlink(missing_ok=True)
+        git(origin, "update-ref", "refs/heads/main", self.head)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertEqual((record["outcome"], record["settled"], record["item_state"], record["prompted"]), ("custody_lost", False, "untouched", False))
+        self.assertFalse((self.home / "seen-0.json").exists())
+        self.assert_clean()
+
+    def test_auto_pr_ambiguous_push_verifies_remote_ref_without_false_claim(self) -> None:
+        origin = self.add_bare_origin()
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        real_run = worker._run_interruptible
+
+        # 1. Server accepts the ref update, then connection drops (lost acknowledgment) before Git returns 0.
+        #    Bounded remote-ref verification confirms branch_pushed=True while preserving the push failure taxonomy.
+        def push_then_drop_ack(argv, **kwargs):
+            if argv and argv[0] == "git" and "push" in argv and "--dry-run" not in argv:
+                rc, _, _ = real_run(argv, **kwargs)
+                self.assertEqual(rc, 0)
+                return (128, "", "fatal: the remote end hung up unexpectedly\n")
+            return real_run(argv, **kwargs)
+
+        self.queue({"title": "Push lost ack after remote update"})
+        self.behave(shell="echo a1 > a1.txt && git add a1.txt && git commit -qm a1", reply="Done.")
+        self.gh_state()
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=push_then_drop_ack):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("git_push", 128, "network_error"))
+        self.assertIs(record["branch_pushed"], True)
+        self.assertEqual(record["branch_ref"], f"refs/heads/{record['branch']}")
+        self.assertEqual(git(origin, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+        feed_rec = json.loads(self.feed.read_text().splitlines()[-1])
+        self.assertEqual(
+            (feed_rec["failure_stage"], feed_rec["exit_code"], feed_rec["error_class"], feed_rec["branch_pushed"]),
+            ("git_push", 128, "network_error", True),
+        )
+
+        # 2. Server accepts the ref update, then git push times out before acknowledgment.
+        def push_then_timeout(argv, **kwargs):
+            if argv and argv[0] == "git" and "push" in argv and "--dry-run" not in argv:
+                rc, _, _ = real_run(argv, **kwargs)
+                self.assertEqual(rc, 0)
+                raise worker.WorkerError("git push exceeded 120s", error_class="timeout")
+            return real_run(argv, **kwargs)
+
+        self.queue({"title": "Push timeout after remote update"})
+        self.behave(shell="echo a2 > a2.txt && git add a2.txt && git commit -qm a2", reply="Done.")
+        self.gh_state()
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=push_then_timeout):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("git_push", None, "timeout"))
+        self.assertIs(record["branch_pushed"], True)
+        self.assertEqual(git(origin, "rev-parse", f"refs/heads/{record['branch']}"), record["head_sha"])
+
+        # 3. Push times out after remote update AND subsequent bounded remote-ref verification is inconclusive
+        #    (both non-zero ls-remote error and stalled ls-remote timeout): never claims branch_pushed=False,
+        #    records branch_pushed=None (unknown), and preserves the original push failure taxonomy.
+        for label, verify_mode in (("ls-remote error", "error"), ("ls-remote timeout", "timeout")):
+            with self.subTest(label):
+                push_happened = [False]
+                verify_called = [False]
+
+                def push_timeout_and_inconclusive_verify(argv, _mode=verify_mode, _pushed=push_happened, _ver=verify_called, **kwargs):
+                    if argv and argv[0] == "git" and "push" in argv and "--dry-run" not in argv:
+                        rc, _, _ = real_run(argv, **kwargs)
+                        self.assertEqual(rc, 0)
+                        _pushed[0] = True
+                        raise worker.WorkerError("git push exceeded 120s", error_class="timeout")
+                    if _pushed[0] and argv and argv[0] == "git" and "ls-remote" in argv:
+                        _ver[0] = True
+                        if _mode == "timeout":
+                            return real_run([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+                        return (128, "", "fatal: unable to access: Connection reset by peer\n")
+                    return real_run(argv, **kwargs)
+
+                self.queue({"title": f"Inconclusive push verify ({label})"})
+                self.behave(shell="echo a3 > a3.txt && git add a3.txt && git commit -qm a3", reply="Done.")
+                self.gh_state()
+                t0 = time.monotonic()
+                with (
+                    self.patch_origin_slug(origin),
+                    mock.patch.object(worker, "PREFLIGHT_TIMEOUT_S", 1.2),
+                    mock.patch.object(worker, "_run_interruptible", side_effect=push_timeout_and_inconclusive_verify),
+                ):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertLess(time.monotonic() - t0, 6.0)
+                self.assertTrue(verify_called[0], f"verification did not run (got {record})")
+                self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+                self.assertEqual((record["failure_stage"], record["exit_code"], record["error_class"]), ("git_push", None, "timeout"))
+                self.assertIn("branch_pushed", record)
+                self.assertIsNone(record["branch_pushed"])
+                feed_rec = json.loads(self.feed.read_text().splitlines()[-1])
+                self.assertIn("branch_pushed", feed_rec)
+                self.assertIsNone(feed_rec["branch_pushed"])
+                self.assertEqual(
+                    (feed_rec["failure_stage"], feed_rec["exit_code"], feed_rec["error_class"]),
+                    ("git_push", None, "timeout"),
+                )
+        self.assert_clean()
+
 
 if __name__ == "__main__":
     unittest.main()
