@@ -141,6 +141,17 @@ def to_windows_cmd(svc: ServiceDef) -> str:
     return "\r\n".join(lines) + "\r\n"
 
 
+def _unload_launch_agent(label: str, plist_path: Path) -> None:
+    uid = os.getuid()
+    subprocess.run(
+        ["launchctl", "bootout", f"gui/{uid}/{label}"],
+        check=False,
+        capture_output=True,
+    )
+    if plist_path.is_file():
+        plist_path.unlink(missing_ok=True)
+
+
 def _reconcile_macos(
     sidecars: dict[str, ServiceDef],
     sync_def: ServiceDef,
@@ -150,7 +161,19 @@ def _reconcile_macos(
     write_fn: WriteFn,
     changed_files: list[str],
     restarted: list[str],
+    removed_services: list[dict[str, str]] | None = None,
 ) -> None:
+    for removed in removed_services or []:
+        label = str(removed.get("macos_label") or "").strip()
+        if not label:
+            continue
+        ppath = service_dir / f"{label}.plist"
+        if manage_services:
+            _unload_launch_agent(label, ppath)
+        elif ppath.is_file():
+            ppath.unlink(missing_ok=True)
+            changed_files.append(str(ppath))
+
     for sid, svc in sidecars.items():
         ppath = service_dir / f"{svc.macos_label}.plist"
         changed = write_fn(ppath, plistlib.dumps(to_launchd_plist(svc)), 0o600)
@@ -178,8 +201,23 @@ def _reconcile_linux(
     changed_files: list[str],
     restarted: list[str],
     notes: list[str],
+    removed_services: list[dict[str, str]] | None = None,
 ) -> None:
     to_restart: list[str] = []
+    removed_units: list[str] = []
+    for removed in removed_services or []:
+        name = str(removed.get("name") or "").strip()
+        if not name:
+            continue
+        unit = f"{name}.service"
+        spath = service_dir / unit
+        removed_units.append(unit)
+        if manage_services and _systemd_user_available():
+            subprocess.run(["systemctl", "--user", "disable", "--now", unit], check=False, capture_output=True)
+        if spath.is_file():
+            spath.unlink(missing_ok=True)
+            changed_files.append(str(spath))
+
     for sid, svc in sidecars.items():
         spath = service_dir / f"{svc.name}.service"
         changed = write_fn(spath, to_systemd_service(svc).encode("utf-8"), 0o600)
@@ -199,7 +237,7 @@ def _reconcile_linux(
     if s1 or s2:
         to_restart.append(f"{sync_def.name}.timer")
 
-    if not (manage_services and to_restart):
+    if not (manage_services and (to_restart or removed_units)):
         return
     if _systemd_user_available():
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, capture_output=True)
@@ -225,8 +263,22 @@ def _reconcile_windows(
     write_fn: WriteFn,
     changed_files: list[str],
     restarted: list[str],
+    removed_services: list[dict[str, str]] | None = None,
 ) -> None:
     has_schtasks = bool(shutil.which("schtasks"))
+    for removed in removed_services or []:
+        name = str(removed.get("name") or "").strip()
+        if not name:
+            continue
+        tname = f"Constellation-{name}"
+        cpath = service_dir / f"{name}.cmd"
+        if manage_services and has_schtasks:
+            subprocess.run(["schtasks", "/End", "/TN", tname], check=False, capture_output=True)
+            subprocess.run(["schtasks", "/Delete", "/TN", tname, "/F"], check=False, capture_output=True)
+        if cpath.is_file():
+            cpath.unlink(missing_ok=True)
+            changed_files.append(str(cpath))
+
     for sid, svc in sidecars.items():
         cpath = service_dir / f"{svc.name}.cmd"
         changed = write_fn(cpath, to_windows_cmd(svc).encode("utf-8"), 0o600)
@@ -239,6 +291,7 @@ def _reconcile_windows(
                 check=True,
                 capture_output=True,
             )
+            subprocess.run(["schtasks", "/Run", "/TN", tname], check=False, capture_output=True)
             restarted.append(tname)
 
     sync_cmd = service_dir / f"{sync_def.name}.cmd"
@@ -266,13 +319,24 @@ def reconcile_services(
     changed_files: list[str],
     restarted: list[str],
     notes: list[str],
+    *,
+    removed_services: list[dict[str, str]] | None = None,
 ) -> None:
     service_dir.mkdir(parents=True, exist_ok=True)
     if platform == "macos":
-        _reconcile_macos(sidecars, sync_def, changed_sidecars, service_dir, manage_services, write_fn, changed_files, restarted)
+        _reconcile_macos(
+            sidecars, sync_def, changed_sidecars, service_dir, manage_services,
+            write_fn, changed_files, restarted, removed_services=removed_services,
+        )
     elif platform == "linux":
-        _reconcile_linux(sidecars, sync_def, changed_sidecars, service_dir, manage_services, write_fn, changed_files, restarted, notes)
+        _reconcile_linux(
+            sidecars, sync_def, changed_sidecars, service_dir, manage_services,
+            write_fn, changed_files, restarted, notes, removed_services=removed_services,
+        )
     elif platform == "windows":
-        _reconcile_windows(sidecars, sync_def, changed_sidecars, service_dir, manage_services, write_fn, changed_files, restarted)
+        _reconcile_windows(
+            sidecars, sync_def, changed_sidecars, service_dir, manage_services,
+            write_fn, changed_files, restarted, removed_services=removed_services,
+        )
     else:
         notes.append(f"No background scheduler backend for platform '{platform}'")

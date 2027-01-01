@@ -346,6 +346,166 @@ class ReachIntegrationTests(unittest.TestCase):
                 )
             self.assertEqual(probed, [("amplifier-reach", "http://127.0.0.1:7331/mcp", inst_home / "secrets" / "reach-auth")])
 
+    def test_sync_preserves_unmanaged_manual_reach_connection_when_reach_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_root, inst_home, vigil_home = _make_instance_dirs(tmp, "soren")
+            # Pre-existing manual amplifier-reach connection (before migration)
+            (inst_home / "config.json").write_text(
+                json.dumps({
+                    "revision": 1,
+                    "config": {
+                        "name": "Soren",
+                        "tool_connections": [{
+                            "name": "amplifier-reach",
+                            "url": "http://127.0.0.1:7331/mcp",
+                            "header_secrets": {"Authorization": "reach-auth"},
+                            "optional": True,
+                        }],
+                    },
+                }, indent=2),
+                encoding="utf-8",
+            )
+            local_toml = cfg_root / "soren" / "local.toml"
+            local_toml.write_text(
+                f'pack = "packs/personal-assistant"\n'
+                f'repo_path = "{REPO_ROOT}"\n\n'
+                f"[instance]\n"
+                f'slug = "soren"\n'
+                f'name = "Soren"\n'
+                f'agent_instance_home = "{inst_home}"\n'
+                f'vigil_home = "{vigil_home}"\n\n'
+                f"[owner]\n"
+                f'name = "Brian"\n\n'
+                f"[integrations]\n"
+                f"reach = false\n",
+                encoding="utf-8",
+            )
+            apply_instance("soren", config_root=cfg_root, manage_services=False, use_live_cli=False, run_npm=False)
+            cfg = json.loads((inst_home / "config.json").read_text(encoding="utf-8"))["config"]
+            names = [c["name"] for c in cfg["tool_connections"]]
+            self.assertIn("amplifier-reach", names)
+
+    def test_mode_roundtrip_reconciles_auth_cleans_service_and_readonly_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_root, inst_home, vigil_home = _make_instance_dirs(tmp, "clu")
+            svc_dir = tmp / "services"
+            fake_reach = _make_fake_reach_bin(tmp / "amplifier-reach")
+            remote_link = tmp / "remote-link.json"
+            remote_link.write_text(
+                json.dumps({"url": "https://100.87.179.96:7331", "token": "remote-tok"}),
+                encoding="utf-8",
+            )
+            local_link = tmp / "local-link.json"
+            local_link.write_text(
+                json.dumps({"url": "http://127.0.0.1:7331", "token": "local-direct-tok"}),
+                encoding="utf-8",
+            )
+            local_toml = cfg_root / "clu" / "local.toml"
+
+            def _write_cfg(link: Path, enabled: bool = True) -> None:
+                local_toml.write_text(
+                    f'pack = "packs/personal-assistant"\n'
+                    f'repo_path = "{REPO_ROOT}"\n\n'
+                    f"[instance]\n"
+                    f'slug = "clu"\n'
+                    f'name = "CLU"\n'
+                    f'agent_instance_home = "{inst_home}"\n'
+                    f'vigil_home = "{vigil_home}"\n\n'
+                    f"[owner]\n"
+                    f'name = "Brian"\n\n'
+                    f"[integrations]\n"
+                    f'reach = {"true" if enabled else "false"}\n\n'
+                    f"[integrations.reach_config]\n"
+                    f'mode = "auto"\n'
+                    f"port = 7335\n"
+                    f'link_file = "{link}"\n'
+                    f'reach_bin = "{fake_reach}"\n',
+                    encoding="utf-8",
+                )
+
+            # 1. Start in http-adapter mode
+            _write_cfg(remote_link, True)
+            apply_instance(
+                "clu", config_root=cfg_root, service_dir=svc_dir,
+                manage_services=False, use_live_cli=False, run_npm=False, platform_override="linux",
+            )
+            adapter_tok = (inst_home / "secrets" / "reach-mcp-token").read_text(encoding="utf-8").strip()
+            self.assertEqual((inst_home / "secrets" / "reach-auth").read_text(encoding="utf-8"), f"Bearer {adapter_tok}")
+            self.assertTrue((svc_dir / "agent-pack-clu-reach-mcp.service").is_file())
+            rt1 = json.loads((inst_home / "engine" / "runtime.json").read_text(encoding="utf-8"))
+            self.assertIn("http://127.0.0.1:7335/mcp", rt1["trusted_mcp_readonly_urls"])
+
+            # 2. Switch to direct mode -> auth becomes direct token, adapter unit removed, old readonly URL revoked
+            _write_cfg(local_link, True)
+            apply_instance(
+                "clu", config_root=cfg_root, service_dir=svc_dir,
+                manage_services=False, use_live_cli=False, run_npm=False, platform_override="linux",
+            )
+            self.assertEqual((inst_home / "secrets" / "reach-auth").read_text(encoding="utf-8"), "Bearer local-direct-tok")
+            self.assertFalse((svc_dir / "agent-pack-clu-reach-mcp.service").is_file())
+            rt2 = json.loads((inst_home / "engine" / "runtime.json").read_text(encoding="utf-8"))
+            self.assertNotIn("http://127.0.0.1:7335/mcp", rt2["trusted_mcp_readonly_urls"])
+            self.assertIn("http://127.0.0.1:7331/mcp", rt2["trusted_mcp_readonly_urls"])
+
+            # 3. Switch back to http-adapter -> auth reconciled back to adapter token!
+            _write_cfg(remote_link, True)
+            apply_instance(
+                "clu", config_root=cfg_root, service_dir=svc_dir,
+                manage_services=False, use_live_cli=False, run_npm=False, platform_override="linux",
+            )
+            self.assertEqual((inst_home / "secrets" / "reach-auth").read_text(encoding="utf-8"), f"Bearer {adapter_tok}")
+            self.assertTrue((svc_dir / "agent-pack-clu-reach-mcp.service").is_file())
+
+    def test_preflight_rejects_relative_link_nonstring_json_and_missing_adapter_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_root, inst_home, vigil_home = _make_instance_dirs(tmp, "clu")
+            fake_reach = _make_fake_reach_bin(tmp / "amplifier-reach")
+            local_toml = cfg_root / "clu" / "local.toml"
+
+            # Relative link_file rejected
+            local_toml.write_text(
+                f'pack = "packs/personal-assistant"\nrepo_path = "{REPO_ROOT}"\n\n'
+                f'[instance]\nslug = "clu"\nname = "CLU"\n'
+                f'agent_instance_home = "{inst_home}"\nvigil_home = "{vigil_home}"\n\n'
+                f'[owner]\nname = "Brian"\n\n[integrations]\nreach = true\n\n'
+                f'[integrations.reach_config]\nlink_file = "relative/link.json"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                apply_instance("clu", config_root=cfg_root, manage_services=False, use_live_cli=False, run_npm=False)
+
+            # Non-string token rejected before touching config.json
+            bad_link = tmp / "bad-link.json"
+            bad_link.write_text(json.dumps({"url": "https://100.87.179.96:7331", "token": 12345}), encoding="utf-8")
+            local_toml.write_text(
+                f'pack = "packs/personal-assistant"\nrepo_path = "{REPO_ROOT}"\n\n'
+                f'[instance]\nslug = "clu"\nname = "CLU"\n'
+                f'agent_instance_home = "{inst_home}"\nvigil_home = "{vigil_home}"\n\n'
+                f'[owner]\nname = "Brian"\n\n[integrations]\nreach = true\n\n'
+                f'[integrations.reach_config]\nlink_file = "{bad_link}"\nreach_bin = "{fake_reach}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                apply_instance("clu", config_root=cfg_root, manage_services=False, use_live_cli=False, run_npm=False)
+            self.assertEqual(json.loads((inst_home / "config.json").read_text(encoding="utf-8"))["config"]["tool_connections"], [])
+
+            # Missing link_file in http-adapter mode rejected before touching disk
+            missing_link = tmp / "missing-link.json"
+            local_toml.write_text(
+                f'pack = "packs/personal-assistant"\nrepo_path = "{REPO_ROOT}"\n\n'
+                f'[instance]\nslug = "clu"\nname = "CLU"\n'
+                f'agent_instance_home = "{inst_home}"\nvigil_home = "{vigil_home}"\n\n'
+                f'[owner]\nname = "Brian"\n\n[integrations]\nreach = true\n\n'
+                f'[integrations.reach_config]\nmode = "http-adapter"\nlink_file = "{missing_link}"\nreach_bin = "{fake_reach}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                apply_instance("clu", config_root=cfg_root, manage_services=False, use_live_cli=False, run_npm=False)
+            self.assertEqual(json.loads((inst_home / "config.json").read_text(encoding="utf-8"))["config"]["tool_connections"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

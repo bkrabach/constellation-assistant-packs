@@ -99,10 +99,17 @@ def _strip_auth_newlines(auth_path: Path) -> None:
 def _ensure_bearer_secrets(secrets_dir: Path, token_name: str, auth_name: str) -> None:
     token_path = secrets_dir / token_name
     auth_path = secrets_dir / auth_name
-    if token_path.is_file() and auth_path.is_file():
+    if token_path.is_file():
+        token = token_path.read_text(encoding="utf-8").strip()
+        if not token:
+            token = secrets.token_hex(32)
+            _private_write_bytes(token_path, (token + "\n").encode("utf-8"), 0o600)
+        _private_write_bytes(auth_path, f"Bearer {token}".encode("utf-8"), 0o600)
+        return
+    if auth_path.is_file():
         _strip_auth_newlines(auth_path)
         return
-    token = token_path.read_text(encoding="utf-8").strip() if token_path.is_file() else secrets.token_hex(32)
+    token = secrets.token_hex(32)
     _private_write_bytes(token_path, (token + "\n").encode("utf-8"), 0o600)
     _private_write_bytes(auth_path, f"Bearer {token}".encode("utf-8"), 0o600)
 
@@ -224,6 +231,7 @@ def _compute_instance_config_update(
     all_pack_connection_names: set[str],
     cfg_path: Path,
     notes: list[str] | None = None,
+    previously_managed_connections: set[str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     cfg = doc.get("config")
     if not isinstance(cfg, dict):
@@ -252,7 +260,14 @@ def _compute_instance_config_update(
         changed = True
 
     existing = list(cfg.get("tool_connections") or [])
-    managed_names = all_pack_connection_names | {str(spec["connection_name"]) for spec in rendered.sidecars.values()}
+    enabled_names = {str(spec["connection_name"]) for spec in rendered.sidecars.values()}
+    if previously_managed_connections is not None:
+        owned_for_removal = previously_managed_connections | enabled_names
+    else:
+        # Backward compatibility when state.json predates managed_tool_connections:
+        # never delete an existing manual `amplifier-reach` connection while `reach` is disabled.
+        owned_for_removal = (all_pack_connection_names - {"amplifier-reach"}) | enabled_names
+    managed_names = owned_for_removal
     managed_urls = {str(spec["url"]) for spec in rendered.sidecars.values()}
     unmanaged = [
         c for c in existing
@@ -309,6 +324,7 @@ def _reconcile_instance_config(
     result: ApplyResult,
     *,
     use_live_cli: bool = True,
+    previously_managed_connections: set[str] | None = None,
 ) -> None:
     cfg_path = local.agent_instance_home / "config.json"
     if not cfg_path.is_file():
@@ -335,7 +351,13 @@ def _reconcile_instance_config(
                 return
             step_notes: list[str] = []
             cfg, changed = _compute_instance_config_update(
-                current, local, rendered, all_pack_connection_names, cfg_path, notes=step_notes
+                current,
+                local,
+                rendered,
+                all_pack_connection_names,
+                cfg_path,
+                notes=step_notes,
+                previously_managed_connections=previously_managed_connections,
             )
             if attempt == 0:
                 result.notes.extend(step_notes)
@@ -358,7 +380,13 @@ def _reconcile_instance_config(
 
     doc = disk_doc
     _, changed = _compute_instance_config_update(
-        doc, local, rendered, all_pack_connection_names, cfg_path, notes=result.notes
+        doc,
+        local,
+        rendered,
+        all_pack_connection_names,
+        cfg_path,
+        notes=result.notes,
+        previously_managed_connections=previously_managed_connections,
     )
     if changed:
         doc["revision"] = int(doc.get("revision") or 0) + 1
@@ -389,19 +417,30 @@ def _merge_runtime_trust_fields(
     trust_urls: list[str],
     desired_mutations: list[str],
     previously_owned: list[str],
-) -> tuple[bool, list[str]]:
+    previously_owned_readonly: list[str] | None = None,
+) -> tuple[bool, list[str], list[str]]:
     """Merge readonly URLs and pack-owned mutation grants into runtime.json.
 
-    Only entries previously added by this pack (`previously_owned`) are ever revoked
-    when no longer desired (e.g. sidecar disabled, port changed, or policy set to 'ask').
-    Pre-existing user-added entries in `allowed_mcp_mutations` are never deleted.
+    Only entries previously added by this pack (`previously_owned` / `previously_owned_readonly`)
+    are ever revoked when no longer desired (e.g. sidecar disabled, mode/port changed, or policy
+    set to 'ask'). Pre-existing user-added entries are never deleted.
     """
     changed = False
     trusted = list(rt.get("trusted_mcp_readonly_urls") or [])
-    new_trusted = trusted + [u for u in trust_urls if u not in trusted]
-    if new_trusted != trusted:
-        rt["trusted_mcp_readonly_urls"] = new_trusted
+    prev_ro_list = list(previously_owned_readonly or [])
+    prev_ro_set = set(prev_ro_list)
+    desired_ro_set = set(trust_urls)
+    updated_trusted = [u for u in trusted if u not in prev_ro_set or u in desired_ro_set]
+    newly_added_ro: list[str] = []
+    for u in trust_urls:
+        if u not in updated_trusted:
+            updated_trusted.append(u)
+            newly_added_ro.append(u)
+    if updated_trusted != trusted:
+        rt["trusted_mcp_readonly_urls"] = updated_trusted
         changed = True
+    next_owned_ro = [u for u in prev_ro_list if u in desired_ro_set and u in updated_trusted]
+    next_owned_ro.extend(u for u in newly_added_ro if u not in next_owned_ro)
 
     existing = list(rt.get("allowed_mcp_mutations") or [])
     prev_owned_set = set(previously_owned)
@@ -420,7 +459,7 @@ def _merge_runtime_trust_fields(
     # New ownership = previously owned entries still desired + entries newly added now.
     next_owned = [m for m in previously_owned if m in desired_set and m in updated]
     next_owned.extend(m for m in newly_added if m not in next_owned)
-    return changed, next_owned
+    return changed, next_owned, next_owned_ro
 
 
 def _ensure_acp_token(
@@ -923,6 +962,8 @@ def _reconcile_runtime_trust(
     result: ApplyResult,
     managed_by_rt: dict[str, list[str]],
     persist_state: Callable[[dict[str, list[str]]], None] | None = None,
+    managed_readonly_by_rt: dict[str, list[str]] | None = None,
+    persist_readonly_state: Callable[[dict[str, list[str]]], None] | None = None,
 ) -> dict[str, list[str]]:
     trust_urls = [str(spec["url"]) for spec in rendered.sidecars.values() if spec.get("trust_readonly")]
     for ctx_url in _context_readonly_urls(local):
@@ -945,14 +986,21 @@ def _reconcile_runtime_trust(
                 f"Skipped missing engine runtime.json (checked {local.agent_instance_home / 'engine'} and {local.vigil_home / 'engine' / 'home'})"
             )
         return managed_by_rt
-    has_prior_owned = any(managed_by_rt.get(str(p.resolve())) for p in candidates)
+    ro_state = managed_readonly_by_rt if managed_readonly_by_rt is not None else {}
+    has_prior_owned = any(
+        managed_by_rt.get(str(p.resolve())) or ro_state.get(str(p.resolve()))
+        for p in candidates
+    )
     if not (trust_urls or desired_mutations or has_prior_owned):
         return managed_by_rt
     for rt_path in candidates:
         rt_key = str(rt_path.resolve())
         prev_owned = [str(x) for x in (managed_by_rt.get(rt_key) or []) if isinstance(x, str)]
+        prev_owned_ro = [str(x) for x in (ro_state.get(rt_key) or []) if isinstance(x, str)]
         rt = json.loads(rt_path.read_text(encoding="utf-8"))
-        changed, next_owned = _merge_runtime_trust_fields(rt, trust_urls, desired_mutations, prev_owned)
+        changed, next_owned, next_owned_ro = _merge_runtime_trust_fields(
+            rt, trust_urls, desired_mutations, prev_owned, prev_owned_ro
+        )
         if changed:
             data = (json.dumps(rt, indent=2) + "\n").encode("utf-8")
             if _private_write_bytes(rt_path, data, 0o600):
@@ -961,10 +1009,16 @@ def _reconcile_runtime_trust(
             managed_by_rt[rt_key] = next_owned
         else:
             managed_by_rt.pop(rt_key, None)
+        if next_owned_ro:
+            ro_state[rt_key] = next_owned_ro
+        else:
+            ro_state.pop(rt_key, None)
         # Persist ownership immediately after each runtime.json update so a later failure
         # (e.g. a second malformed runtime.json or service-restart error) can never orphan grants.
         if persist_state is not None:
             persist_state(managed_by_rt)
+        if persist_readonly_state is not None:
+            persist_readonly_state(ro_state)
     return managed_by_rt
 
 
@@ -1671,17 +1725,14 @@ def _preflight_sidecar_runtimes(
         reach_spec = rendered.sidecars["reach"]
         reach_ucfg = reach_spec["user_config"]
         reach_link_path = Path(str(reach_spec["link_file"]))
-        if reach_spec.get("reach_mode") == "direct":
-            _, link_token = read_reach_link_file(reach_link_path)
-            if not link_token:
-                raise ValueError(
-                    f"[integrations.reach_config] link_file {reach_link_path} is missing a non-empty 'token'."
-                )
-            if len(f"Bearer {link_token}".encode("utf-8")) > 8192:
-                raise ValueError(
-                    f"[integrations.reach_config] token in {reach_link_path} exceeds the 8 KiB header limit."
-                )
-        else:
+        if not reach_link_path.is_file():
+            raise ValueError(
+                f"[integrations.reach_config] link_file does not exist: {reach_link_path}. "
+                "Create the Reach link JSON (mode 0600) before running `agent-pack apply`."
+            )
+        # Validate JSON structure, url, and token for BOTH direct and http-adapter before mutating disk.
+        read_reach_link_file(reach_link_path)
+        if reach_spec.get("reach_mode") == "http-adapter":
             explicit_reach_bin = str(reach_ucfg.get("reach_bin") or "").strip()
             if explicit_reach_bin:
                 expanded_reach = Path(explicit_reach_bin).expanduser()
@@ -1700,12 +1751,7 @@ def _preflight_sidecar_runtimes(
                         "Cannot configure 'reach' http-adapter sidecar: no `amplifier-reach` binary found. "
                         "Install Amplifier Reach or set [integrations.reach_config].reach_bin in local.toml."
                     )
-            if not reach_link_path.is_file():
-                notes.append(
-                    f"Configured [integrations.reach_config].link_file ({reach_link_path}) does not exist yet; "
-                    "save the Reach link JSON (mode 0600) before starting the Reach MCP adapter."
-                )
-        if reach_link_path.is_file() and os.name == "posix" and platform != "windows":
+        if os.name == "posix" and platform != "windows":
             mode = stat.S_IMODE(reach_link_path.stat().st_mode)
             if mode & 0o077:
                 notes.append(
@@ -2195,18 +2241,47 @@ def apply_instance(
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     raw_owned = state.get("managed_mcp_mutations")
     managed_by_rt = dict(raw_owned) if isinstance(raw_owned, dict) else {}
+    raw_ro_owned = state.get("managed_readonly_urls")
+    managed_readonly_by_rt = dict(raw_ro_owned) if isinstance(raw_ro_owned, dict) else {}
+    raw_conn_owned = state.get("managed_tool_connections")
+    previously_managed_connections = (
+        {str(x) for x in raw_conn_owned if isinstance(x, str)}
+        if isinstance(raw_conn_owned, list)
+        else None
+    )
+    raw_svc_owned = state.get("managed_services")
+    previously_managed_services = dict(raw_svc_owned) if isinstance(raw_svc_owned, dict) else {}
 
     def _persist_ownership(ownership: dict[str, list[str]]) -> None:
         state["managed_mcp_mutations"] = ownership
         _private_write_bytes(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"), 0o600)
 
+    def _persist_readonly_ownership(ro_ownership: dict[str, list[str]]) -> None:
+        state["managed_readonly_urls"] = ro_ownership
+        _private_write_bytes(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"), 0o600)
+
     effective_manage = manage_launchd if manage_services is None else manage_services
     all_conn_names = {str(spec["connection_name"]) for spec in pack.sidecars.values()}
-    _reconcile_instance_config(local, rendered, all_conn_names, result, use_live_cli=use_live_cli)
+    _reconcile_instance_config(
+        local,
+        rendered,
+        all_conn_names,
+        result,
+        use_live_cli=use_live_cli,
+        previously_managed_connections=previously_managed_connections,
+    )
     _ensure_acp_token(local, rendered, result, use_live_cli=use_live_cli)
     _reconcile_slack_context(local, result, rendered=rendered, use_live_cli=use_live_cli)
     _reconcile_approval_policy_delegation(local, result, use_live_cli=use_live_cli)
-    updated_ownership = _reconcile_runtime_trust(local, rendered, result, managed_by_rt, persist_state=_persist_ownership)
+    updated_ownership = _reconcile_runtime_trust(
+        local,
+        rendered,
+        result,
+        managed_by_rt,
+        persist_state=_persist_ownership,
+        managed_readonly_by_rt=managed_readonly_by_rt,
+        persist_readonly_state=_persist_readonly_ownership,
+    )
     _reconcile_vigil_tls_env(local, result)
     _reconcile_vigil_monitors(local, rendered, result)
     _reconcile_vigil_github(local, result)
@@ -2221,6 +2296,11 @@ def apply_instance(
         local, rendered, plat, notes=result.notes, preflight=preflight
     )
     sync_def = _build_sync_def(local, cli_bin, plat, config_root=config_root)
+    removed_services = [
+        meta
+        for sid, meta in previously_managed_services.items()
+        if sid not in sidecar_defs and isinstance(meta, dict)
+    ]
 
     reconcile_services(
         plat,
@@ -2233,6 +2313,7 @@ def apply_instance(
         result.changed_files,
         result.restarted_services,
         result.notes,
+        removed_services=removed_services,
     )
 
     state.update({
@@ -2240,6 +2321,12 @@ def apply_instance(
         "pack_version": pack.version,
         "platform": plat,
         "managed_mcp_mutations": updated_ownership,
+        "managed_readonly_urls": managed_readonly_by_rt,
+        "managed_tool_connections": sorted(str(spec["connection_name"]) for spec in rendered.sidecars.values()),
+        "managed_services": {
+            sid: {"name": svc.name, "macos_label": svc.macos_label}
+            for sid, svc in sidecar_defs.items()
+        },
     })
     if not result.incomplete:
         state["instructions_sha256"] = hashlib.sha256(rendered.instructions.encode("utf-8")).hexdigest()[:16]
