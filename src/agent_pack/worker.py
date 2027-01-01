@@ -1734,20 +1734,25 @@ def _verify_live_refs(
             )
     else:
         base_ref, branch_ref = f"refs/heads/{base_branch}", f"refs/heads/{branch}"
-        argv = _git_prefix("-C", repo, "ls-remote", push_url, base_ref, branch_ref)
-        rc, stdout, stderr = _run_interruptible(
-            argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
-        )
-        if rc != 0:
-            raise WorkerError(f"git ls-remote failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
-        cur_base_sha = cur_branch_sha = ""
-        for line in stdout.splitlines():
-            sha, _, ref = line.partition("\t")
-            if SHA_RE.fullmatch(sha.strip()):
-                if ref == base_ref:
-                    cur_base_sha = sha.strip()
-                elif ref == branch_ref:
-                    cur_branch_sha = sha.strip()
+
+        def query_explicit() -> tuple[str, str]:
+            argv = _git_prefix("-C", repo, "ls-remote", push_url, base_ref, branch_ref)
+            rc, stdout, stderr = _run_interruptible(
+                argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git ls-remote",
+            )
+            if rc != 0:
+                raise WorkerError(f"git ls-remote failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+            b_sha = br_sha = ""
+            for line in stdout.splitlines():
+                sha, _, ref = line.partition("\t")
+                if SHA_RE.fullmatch(sha.strip()):
+                    if ref == base_ref:
+                        b_sha = sha.strip()
+                    elif ref == branch_ref:
+                        br_sha = sha.strip()
+            return b_sha, br_sha
+
+        cur_base_sha, cur_branch_sha = query_explicit()
         if require_branch and cur_branch_sha and cur_branch_sha != head:
             raise _ConfirmedMismatch("remote branch head moved away from the reviewed commit")
         if not cur_base_sha:
@@ -1760,8 +1765,14 @@ def _verify_live_refs(
             rc, stdout, stderr = _run_interruptible(
                 fetch_argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git fetch",
             )
-            if rc != 0 or not _commit_exists(repo, cur_base_sha):
-                raise WorkerError(f"remote base commit {cur_base_sha[:12]} is unavailable locally after fetch")
+            if rc != 0:
+                raise WorkerError(f"git fetch {base_branch} failed (exit {rc}): {redact((stderr or stdout).strip())[:400]}")
+            refreshed_base_sha, refreshed_branch_sha = query_explicit()
+            if require_branch and refreshed_branch_sha and refreshed_branch_sha != head:
+                raise _ConfirmedMismatch("remote branch head moved away from the reviewed commit")
+            cur_base_sha, cur_branch_sha = refreshed_base_sha, refreshed_branch_sha
+            if not cur_base_sha or not _commit_exists(repo, cur_base_sha):
+                raise WorkerError(f"remote base commit {(cur_base_sha or 'missing')[:12]} is unavailable locally after fetch")
     if require_branch and cur_branch_sha and cur_branch_sha != head:
         raise _ConfirmedMismatch("remote branch head moved away from the reviewed commit")
     if (

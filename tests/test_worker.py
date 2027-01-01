@@ -1409,6 +1409,47 @@ else:
         git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
         self.assertEqual((record["outcome"], record["pr_url"]), ("resolved", "https://github.com/example/project/pull/96"))
         self.assertEqual(json.loads((self.root / "gh_state.json").read_text()).get("closed_urls", []), [])
+        # 8. Advancing remote base onto an intermediate feature commit during the post-create fetch
+        #    (while keeping the initially advertised commit reachable) is caught and closes only the attributed PR.
+        other = self.root / "race-fetch-clone"
+        subprocess.run(["git", "clone", "--quiet", str(origin), str(other)], check=True)
+        (other / "up1.txt").write_text("up1\n")
+        git(other, "add", "up1.txt")
+        git(other, "commit", "--quiet", "-m", "up1")
+        up1_sha = git(other, "rev-parse", "HEAD")
+        post_create = [False]
+        raced_fetch = [False]
+        pushed_br = [""]
+        def advance_base_during_post_create_fetch(argv, **kwargs):
+            if argv[0] == "git" and "push" in argv:
+                ref_arg = next(a for a in argv if ":refs/heads/" in a)
+                pushed_br[0] = ref_arg.split(":refs/heads/", 1)[1]
+                return real_run(argv, **kwargs)
+            if len(argv) >= 3 and argv[1:3] == ["pr", "create"]:
+                res = real_run(argv, **kwargs)
+                post_create[0] = True
+                git(other, "push", "--quiet", "origin", "main")  # remote main -> up1_sha (not in self.repo yet)
+                return res
+            if post_create[0] and not raced_fetch[0] and argv[0] == "git" and "fetch" in argv:
+                raced_fetch[0] = True
+                # Advance remote main to a merge commit incorporating both up1_sha and pushed_br^ before fetch runs.
+                pushed = git(origin, "rev-parse", f"refs/heads/{pushed_br[0]}")
+                parent = git(origin, "rev-parse", f"{pushed}^")
+                merge_sha = git(origin, "commit-tree", f"{parent}^{{tree}}", "-p", up1_sha, "-p", parent, "-m", "merge parent")
+                git(origin, "update-ref", "refs/heads/main", merge_sha)
+            return real_run(argv, **kwargs)
+        self.queue({"title": "Base advances during post-create fetch"})
+        self.behave(shell="echo a > a.txt && git add a.txt && git commit -qm c1 && echo b > b.txt && git add b.txt && git commit -qm c2", reply="Done.")
+        self.gh_state(create_output="https://github.com/example/project/pull/97\n")
+        with self.patch_origin_slug(origin), mock.patch.object(worker, "_run_interruptible", side_effect=advance_base_during_post_create_fetch):
+            record = self.run_once(gh_bin=str(self.gh), route=route)
+        git(origin, "update-ref", "refs/heads/main", self.head)
+        self.assertTrue(raced_fetch[0])
+        self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+        self.assertEqual(
+            json.loads((self.root / "gh_state.json").read_text()).get("closed_urls", []),
+            ["https://github.com/example/project/pull/97"],
+        )
         self.assert_clean()
 
     def test_auto_pr_push_target_canonical_repo_and_visibility_guards(self) -> None:
