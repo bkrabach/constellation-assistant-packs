@@ -375,7 +375,7 @@ def load_patrol_config(base_path: str | Path, overlay_path: str | Path | None = 
         priv_repos = tuple(dict.fromkeys((
             *top_priv_repos,
             *p.get("private_repos", ()),
-            *(e for r in repos for e in _repo_private_entries(r)),
+            *(item for r in repos for entries in (_repo_private_entries(r),) if entries for item in (r, *entries)),
         )))
         runner = p.get("runner", merged_top.get("runner", "acp"))
         runner_cmd = p.get("runner_cmd", merged_top.get("runner_cmd", ()))
@@ -681,7 +681,42 @@ def _private_leak_kind(text: str, private_markers: tuple[str, ...]) -> str | Non
     return None
 
 
-_CONTROL_ENUM_KEYS = frozenset({"outcome", "reason", "status", "patrol_id", "id", "role"})
+_TRUSTED_RECORD_OUTCOMES = frozenset({
+    "completed",
+    "dry_run",
+    "error",
+    "partial_failure",
+    "skipped_busy",
+    "skipped_disabled",
+    "skipped_not_due",
+    "skipped_running",
+})
+_TRUSTED_RECORD_REASONS = frozenset({
+    "never_run",
+    "forced",
+    "due",
+    "repo_changed",
+    "not_due",
+    "disabled",
+    "clock_step",
+    "patrol already running",
+})
+_TRUSTED_BUSY_REASON_RE = re.compile(r"^active queue \d+ >= threshold \d+$")
+_TRUSTED_REJECT_REASONS = frozenset({
+    "invalid_entry",
+    "missing_title",
+    "depth_limit",
+    "forbidden_repo",
+    "private_leak",
+    "duplicate",
+    "capped",
+    "add_failed",
+})
+_TRUSTED_LEAK_KINDS = frozenset({
+    "private_repo_ref",
+    "local_home_path",
+    "private_marker",
+})
 _PRESERVED_SCHEMA_KEYS = frozenset({
     "precheck", "recent_commits", "public_repo_private_leaks",
     "recent_forbidden_repo_touches", "non_0600_config_or_state_files",
@@ -739,29 +774,45 @@ def _sanitize_value(
                     safe_k = _unique_key(out, safe_k)
             else:
                 safe_k = k
-            safe_v = (
-                v
-                if k in _CONTROL_ENUM_KEYS and isinstance(v, str)
-                else _sanitize_value(
-                    v,
-                    public=public,
-                    private_markers=private_markers,
-                    compiled_leak_patterns=compiled_leak_patterns,
-                )
+            out[safe_k] = _sanitize_value(
+                v,
+                public=public,
+                private_markers=private_markers,
+                compiled_leak_patterns=compiled_leak_patterns,
             )
-            out[safe_k] = safe_v
         return out
     return val
 
 
 def _sanitize_record(record: dict[str, Any], patrol: PatrolSpec) -> dict[str, Any]:
     """Centralized output-boundary sanitizer for CLI, persisted state, and notify_cmd."""
-    return _sanitize_value(
+    sanitized = _sanitize_value(
         record,
         public=(patrol.notify_visibility == "public"),
         private_markers=patrol.private_markers,
         compiled_leak_patterns=_compile_leak_patterns(patrol),
     )
+    if isinstance(sanitized, dict):
+        raw_outcome = record.get("outcome")
+        if isinstance(raw_outcome, str) and raw_outcome in _TRUSTED_RECORD_OUTCOMES:
+            sanitized["outcome"] = raw_outcome
+        raw_reason = record.get("reason")
+        if isinstance(raw_reason, str) and (
+            raw_reason in _TRUSTED_RECORD_REASONS or _TRUSTED_BUSY_REASON_RE.fullmatch(raw_reason)
+        ):
+            sanitized["reason"] = raw_reason
+        raw_rejected = record.get("rejected")
+        san_rejected = sanitized.get("rejected")
+        if isinstance(raw_rejected, list) and isinstance(san_rejected, list):
+            for raw_item, san_item in zip(raw_rejected, san_rejected):
+                if isinstance(raw_item, dict) and isinstance(san_item, dict):
+                    rr = raw_item.get("reason")
+                    if isinstance(rr, str) and rr in _TRUSTED_REJECT_REASONS:
+                        san_item["reason"] = rr
+                    rk = raw_item.get("kind")
+                    if isinstance(rk, str) and rk in _TRUSTED_LEAK_KINDS:
+                        san_item["kind"] = rk
+    return sanitized
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
@@ -779,21 +830,31 @@ def _extract_json_object(text: str) -> dict[str, Any]:
 
 
 def _build_prompt(cfg: PatrolConfig, patrol: PatrolSpec, *, active_titles: list[str], precheck_output: str) -> str:
+    is_public = patrol.notify_visibility == "public"
+    compiled_leak_pats = _compile_leak_patterns(patrol)
     parts = [f"You are running proactive read-only council patrol `{patrol.id}` (role `{patrol.role}`).", patrol.prompt]
     if patrol.prompt_overlay:
         parts.append(f"Local overlay guidance:\n{patrol.prompt_overlay}")
-    if patrol.repos:
+    visible_repos = tuple(r for r in patrol.repos if not (is_public and _is_private_target(r, patrol.private_repos)))
+    if visible_repos:
         repo_lines = [
             f"- {_repo_display_slug(r)} (local checkout: {r})" if Path(r).is_absolute() else f"- {r}"
-            for r in patrol.repos
+            for r in visible_repos
         ]
         parts.append("Watched repositories (use the repo slug, not local home paths, in output):\n" + "\n".join(repo_lines))
     if patrol.reference_files:
         parts.append("Reference documents:\n" + "\n".join(f"- {p}" for p in patrol.reference_files))
     parts.append("Forbidden repositories (never file items targeting these): " + ", ".join(cfg.forbidden_repos))
     if active_titles:
-        all_private = bool(patrol.repos) and all(_is_private_target(r, patrol.private_repos) for r in patrol.repos)
-        shown = [redact(t) if all_private else _sanitize_public_text(t, cfg.private_markers) for t in active_titles[:30]]
+        all_private = (
+            not is_public
+            and bool(patrol.repos)
+            and all(_is_private_target(r, patrol.private_repos) for r in patrol.repos)
+        )
+        shown = [
+            redact(t) if all_private else _sanitize_public_text(t, patrol.private_markers, compiled_leak_pats)
+            for t in active_titles[:30]
+        ]
         parts.append("Existing active items (do not duplicate):\n" + "\n".join(f"- {t}" for t in shown))
     if precheck_output:
         safe = redact(precheck_output).replace("</precheck_output>", "</precheck_output_escaped>")
@@ -809,21 +870,44 @@ def _build_prompt(cfg: PatrolConfig, patrol: PatrolSpec, *, active_titles: list[
 
 
 def _run_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> str:
+    is_public = patrol.notify_visibility == "public"
+    compiled_leak_pats = _compile_leak_patterns(patrol)
     if patrol.precheck_cmd:
         try:
             proc = subprocess.run(list(patrol.precheck_cmd), cwd=str(patrol.workdir), capture_output=True, text=True, errors="replace", timeout=min(60.0, patrol.timeout_s))
         except (OSError, subprocess.TimeoutExpired) as exc:
             return f"[{_safe_exc('precheck', exc)}]"
-        out = redact(proc.stdout.strip())
+        raw_out = proc.stdout.strip()
         if proc.returncode != 0:
-            return f"[precheck exited {proc.returncode}: {redact(proc.stderr).strip()[:400]}]\n{out}"[:MAX_PRECHECK_CHARS]
-        return out[:MAX_PRECHECK_CHARS]
+            err_blob = f"[precheck exited {proc.returncode}: {redact(proc.stderr).strip()[:400]}]\n{redact(raw_out)}"
+            if is_public:
+                err_blob = _sanitize_public_text(err_blob, patrol.private_markers, compiled_leak_pats)
+            return err_blob[:MAX_PRECHECK_CHARS]
+        if is_public:
+            try:
+                parsed = json.loads(raw_out)
+                sanitized = _sanitize_value(
+                    parsed,
+                    public=True,
+                    private_markers=patrol.private_markers,
+                    compiled_leak_patterns=compiled_leak_pats,
+                )
+                return json.dumps(sanitized, indent=2)[:MAX_PRECHECK_CHARS]
+            except ValueError:
+                return _sanitize_public_text(raw_out, patrol.private_markers, compiled_leak_pats)[:MAX_PRECHECK_CHARS]
+        return redact(raw_out)[:MAX_PRECHECK_CHARS]
     if patrol.precheck:
         try:
             payload = run_builtin_precheck(cfg, patrol)
         except Exception as exc:
             return f"[{_safe_exc(f'precheck:{patrol.precheck}', exc)}]"
-        return redact(json.dumps(payload, indent=2))[:MAX_PRECHECK_CHARS]
+        sanitized = _sanitize_value(
+            payload,
+            public=is_public,
+            private_markers=patrol.private_markers,
+            compiled_leak_patterns=compiled_leak_pats,
+        )
+        return redact(json.dumps(sanitized, indent=2))[:MAX_PRECHECK_CHARS]
     return ""
 
 
@@ -1418,8 +1502,14 @@ def run_patrol_precheck(
         compiled_leak_pats = _compile_leak_patterns(patrol)
         is_public = patrol.notify_visibility == "public"
         if kind is not None:
+            try:
+                raw_payload = run_builtin_precheck(cfg, patrol, kind=kind)
+            except PatrolConfigError:
+                raise
+            except Exception as exc:
+                raise PatrolError(_safe_exc(f"precheck:{kind}", exc)) from exc
             results[patrol.id] = _sanitize_value(
-                run_builtin_precheck(cfg, patrol, kind=kind),
+                raw_payload,
                 public=is_public,
                 private_markers=patrol.private_markers,
                 compiled_leak_patterns=compiled_leak_pats,
@@ -1441,8 +1531,14 @@ def run_patrol_precheck(
                     else redact(raw)
                 }
         elif patrol.precheck:
+            try:
+                raw_payload = run_builtin_precheck(cfg, patrol)
+            except PatrolConfigError:
+                raise
+            except Exception as exc:
+                raise PatrolError(_safe_exc(f"precheck:{patrol.precheck}", exc)) from exc
             results[patrol.id] = _sanitize_value(
-                run_builtin_precheck(cfg, patrol),
+                raw_payload,
                 public=is_public,
                 private_markers=patrol.private_markers,
                 compiled_leak_patterns=compiled_leak_pats,

@@ -1334,12 +1334,12 @@ def patrol_precheck_cmd(
     kind: str | None,
 ) -> None:
     """Run read-only council patrol precheck(s) and print structured JSON output."""
-    from .patrols import PatrolConfigError, run_patrol_precheck
+    from .patrols import PatrolConfigError, PatrolError, run_patrol_precheck
 
     cfg = _load_patrol(base_config, overlay)
     try:
         results = run_patrol_precheck(cfg, patrol_id=patrol_id, kind=kind)
-    except PatrolConfigError as exc:
+    except (PatrolConfigError, PatrolError) as exc:
         raise click.ClickException(str(exc)) from exc
     payload = results[patrol_id] if patrol_id is not None else results
     click.echo(json.dumps(payload, indent=2))

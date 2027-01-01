@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1181,6 +1182,387 @@ precheck = ""
             self.assertEqual(res_all["evolution-lab"], {})
             self.assertEqual(res_all["simplifier-craft"]["precheck"], "craft")
             self.assertEqual(res_all["user-sentinel"]["precheck"], "sentinel")
+
+    def test_public_cli_sanitizes_control_key_names_in_custom_precheck_and_profiler_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tok_gh = "ghp_abcdefghijklmnopqrstuvwxyz123456"
+            tok_sk = "sk-secret1234567890abcdef"
+            tok_bearer = "Bearer tok_1234567890abcdef"
+            priv_ref = "org/vault" + "-personal"
+            marker = "OpaqueSecretMarker99"
+
+            custom_payload = {
+                "id": f"id-{marker}-{tok_gh}",
+                "role": f"role-{priv_ref}-{tok_sk}",
+                "outcome": f"outcome-{marker}-{tok_bearer}",
+                "reason": f"/home/alice/{marker}/reason",
+                "status": f"status-{priv_ref}",
+                "patrol_id": f"pid-{marker}-{tok_gh}",
+                "nested": {
+                    "id": f"nested-{marker}",
+                    "role": f"nested-{tok_sk}",
+                    "outcome": f"nested-{priv_ref}",
+                    "reason": f"nested-{tok_bearer}",
+                    "status": f"nested-{marker}",
+                    "patrol_id": f"/home/bob/{marker}",
+                },
+            }
+            custom_cmd = _write_script(
+                root / "custom-precheck.py",
+                f"import json; print(json.dumps({json.dumps(custom_payload)}))",
+            )
+            profiler_cmd = _write_script(
+                root / "profiler.py",
+                f"import json; print(json.dumps({json.dumps({'idle_cpu_pct': 0.2, 'sample': custom_payload})}))",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+private_markers = [{json.dumps(marker)}]
+
+[[patrols]]
+id = "intent-steward"
+precheck_cmd = [{json.dumps(str(custom_cmd))}]
+
+[[patrols]]
+id = "simplifier-craft"
+[patrols.precheck_config]
+profile_cmd = [{json.dumps(str(profiler_cmd))}]
+include_github_prs = false
+""",
+                encoding="utf-8",
+            )
+            runner = CliRunner()
+            for patrol_id in ("intent-steward", "simplifier-craft"):
+                cli = runner.invoke(
+                    cli_main,
+                    ["patrol", "precheck", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", patrol_id],
+                )
+                self.assertEqual(cli.exit_code, 0, cli.output)
+                parsed = json.loads(cli.output)
+                self.assertTrue(parsed)
+                for forbidden in (marker, priv_ref, "vault" + "-personal", tok_gh, tok_sk, tok_bearer, "/home/alice/", "/home/bob/"):
+                    self.assertNotIn(forbidden, cli.output, f"{forbidden!r} leaked in {patrol_id} public CLI output")
+                self.assertIn("[redacted-private]", cli.output)
+                self.assertIn("[redacted]", cli.output)
+
+    def test_drift_and_craft_exclude_private_origin_repos_in_public_cli_and_runner_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub_repo = root / "public-service"
+            neutral_priv = root / "workspace-notes"
+            priv_slug = "example/secret-vault" + "-personal"
+            pub_rev = _init_repo(pub_repo, origin="https://github.com/example/public-service.git")
+            _commit_file(pub_repo, "src/public_mod.py", "PUBLIC_SYM = 1\n", "feat: public_visible_commit_ok")
+            priv_rev1 = _init_repo(neutral_priv, origin=f"https://github.com/{priv_slug}.git")
+            _commit_file(
+                neutral_priv,
+                "src/internal.py",
+                "TARGET_SYMBOL = 'unique_private_symbol_gamma77'\n",
+                "feat: unique_private_commit_alpha99",
+            )
+            _commit_file(
+                pub_repo,
+                "components/priv.source.json",
+                json.dumps({"source": {"revision": priv_rev1}}),
+                "chore: pin ref",
+            )
+            _commit_file(
+                pub_repo,
+                "components/pub.source.json",
+                json.dumps({"source": {"revision": pub_rev}}),
+                "chore: pin pub",
+            )
+
+            fake_gh = _make_fake_gh(
+                root / "fake-gh.py",
+                {
+                    "example/public-service": [
+                        {
+                            "number": 5,
+                            "title": "Public maintenance PR",
+                            "author": {"login": "app/dependabot"},
+                            "createdAt": "2027-01-01T00:00:00Z",
+                            "headRefName": "dependabot/pip/click",
+                        }
+                    ],
+                    priv_slug: [
+                        {
+                            "number": 99,
+                            "title": "PR unique_private_pr_beta88",
+                            "author": {"login": "app/dependabot"},
+                            "createdAt": "2027-01-01T00:00:00Z",
+                            "headRefName": "feat/unique_private_branch_delta66",
+                        }
+                    ],
+                },
+            )
+            db_path = root / "beads.json"
+            fake_tracker = _make_fake_tracker(root / "fake-tracker.py", db_path)
+            prompt_dir = root / "prompts"
+            prompt_dir.mkdir()
+            capturing_runner = _write_script(
+                root / "capture-runner.py",
+                f"""
+import json, os, sys
+from pathlib import Path
+pid = os.environ.get("PATROL_ID", "unknown")
+Path({str(prompt_dir)!r}).joinpath(f"{{pid}}.txt").write_text(sys.stdin.read(), encoding="utf-8")
+print(json.dumps({{"summary": "clean", "findings": []}}))
+""",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+work_tracker_bin = {json.dumps(str(fake_tracker))}
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+runner_cmd = [{json.dumps(str(capturing_runner))}]
+
+[[patrols]]
+id = "intent-steward"
+repos = [{json.dumps(str(pub_repo))}, {json.dumps(str(neutral_priv))}]
+[patrols.precheck_config]
+gh_bin = {json.dumps(str(fake_gh))}
+pin_checks = [
+  {{ source_repo = "example/public-service", pin_file = "components/pub.source.json", target_repo = "example/public-service", name = "public-pin" }},
+  {{ source_repo = "example/public-service", pin_file = "components/priv.source.json", target_repo = "workspace-notes", name = "private-pin" }},
+]
+
+[[patrols]]
+id = "simplifier-craft"
+repos = [{json.dumps(str(pub_repo))}, {json.dumps(str(neutral_priv))}]
+[patrols.precheck_config]
+gh_bin = {json.dumps(str(fake_gh))}
+symbol_checks = [
+  {{ repo = "example/public-service", pattern = "PUBLIC_SYM", name = "public-sym" }},
+  {{ repo = "workspace-notes", pattern = "TARGET_SYMBOL", name = "private-sym" }},
+]
+""",
+                encoding="utf-8",
+            )
+
+            private_secrets = (
+                "unique_private_commit_alpha99",
+                "unique_private_pr_beta88",
+                "unique_private_symbol_gamma77",
+                "unique_private_branch_delta66",
+                "secret-vault" + "-personal",
+                "workspace-notes",
+                "private-pin",
+                "private-sym",
+            )
+
+            runner = CliRunner()
+            for pid in ("intent-steward", "simplifier-craft"):
+                cli_pre = runner.invoke(
+                    cli_main,
+                    ["patrol", "precheck", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", pid],
+                )
+                self.assertEqual(cli_pre.exit_code, 0, cli_pre.output)
+                data = json.loads(cli_pre.output)
+                # Non-vacuous: public repo data IS collected
+                self.assertIn("example/public-service", data["recent_commits"])
+                self.assertTrue(any("public_visible_commit_ok" in c for c in data["recent_commits"]["example/public-service"]))
+                if pid == "intent-steward":
+                    self.assertEqual([p["name"] for p in data["pin_drift"]], ["public-pin"])
+                    self.assertIn("example/public-service", data["open_prs"])
+                else:
+                    self.assertEqual([s["name"] for s in data["symbol_refs"]], ["public-sym"])
+                    self.assertIn("example/public-service", data["open_dependabot_prs"])
+                for secret in private_secrets:
+                    self.assertNotIn(secret, cli_pre.output, f"{secret!r} leaked in {pid} CLI precheck output")
+
+                cli_run = runner.invoke(
+                    cli_main,
+                    ["patrol", "run", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", pid, "--force", "--json"],
+                )
+                self.assertEqual(cli_run.exit_code, 0, cli_run.output)
+                captured_prompt = (prompt_dir / f"{pid}.txt").read_text(encoding="utf-8")
+                self.assertIn("public_visible_commit_ok", captured_prompt)
+                for secret in private_secrets:
+                    self.assertNotIn(secret, captured_prompt, f"{secret!r} leaked in {pid} public runner prompt")
+
+            # Explicit private boundary (notify_visibility = "private") allows private collection
+            priv_overlay = root / "overlay-private.toml"
+            priv_overlay.write_text(
+                overlay.read_text(encoding="utf-8").replace('notify_visibility = "public"', 'notify_visibility = "private"'),
+                encoding="utf-8",
+            )
+            cfg_priv = load_patrol_config(BASE_PATROLS_TOML, priv_overlay)
+            drift_priv = run_drift_precheck(cfg_priv, next(p for p in cfg_priv.patrols if p.id == "intent-steward"))
+            craft_priv = run_craft_precheck(cfg_priv, next(p for p in cfg_priv.patrols if p.id == "simplifier-craft"))
+            self.assertIn(priv_slug, drift_priv["recent_commits"])
+            self.assertIn(priv_slug, craft_priv["recent_commits"])
+            self.assertEqual(len(drift_priv["pin_drift"]), 2)
+            self.assertEqual(len(craft_priv["symbol_refs"]), 2)
+
+    def test_sentinel_reports_incomplete_diagnostics_for_unavailable_local_checkouts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            valid_repo = root / "valid-app"
+            _init_repo(valid_repo, origin="https://github.com/example/valid-app.git")
+            missing_repo = root / "missing-app-internal_host_42"
+            no_git_dir = root / "plain-directory"
+            no_git_dir.mkdir()
+            ephemeral_repo = root / "ephemeral-checkout"
+            _init_repo(ephemeral_repo, origin="https://github.com/example/ephemeral-checkout.git")
+
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+
+[[patrols]]
+id = "user-sentinel"
+repos = [
+  {json.dumps(str(valid_repo))},
+  {json.dumps(str(missing_repo))},
+  {json.dumps(str(no_git_dir))},
+  {json.dumps(str(ephemeral_repo))},
+  "example/remote-only-slug",
+]
+
+[patrols.precheck_config]
+include_github_prs = false
+leak_patterns = ["internal_host_[0-9]+"]
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            patrol = next(p for p in cfg.patrols if p.id == "user-sentinel")
+
+            # Remove ephemeral checkout AFTER config loading
+            shutil.rmtree(ephemeral_repo)
+
+            res = run_sentinel_precheck(cfg, patrol)
+            scans = res["public_repo_private_leaks"]
+
+            # Valid checkout scanned cleanly
+            self.assertTrue(scans["example/valid-app"]["complete"])
+            self.assertEqual(scans["example/valid-app"]["leaks"], [])
+
+            # Missing configured checkout reported as incomplete & sanitized (no leak pattern in key or diag)
+            self.assertIn("missing-app-[redacted-private]", scans)
+            miss_scan = scans["missing-app-[redacted-private]"]
+            self.assertFalse(miss_scan["complete"])
+            self.assertEqual(miss_scan["scanned_files"], 0)
+            self.assertTrue(any(d.startswith("checkout_missing:") for d in miss_scan["diagnostics"]))
+            self.assertNotIn("internal_host_42", json.dumps(res))
+
+            # Directory without .git reported as incomplete
+            self.assertIn("plain-directory", scans)
+            nogit_scan = scans["plain-directory"]
+            self.assertFalse(nogit_scan["complete"])
+            self.assertEqual(nogit_scan["scanned_files"], 0)
+            self.assertTrue(any(d.startswith("git_metadata_missing:") for d in nogit_scan["diagnostics"]))
+
+            # Checkout removed after config loading reported as incomplete
+            self.assertIn("ephemeral-checkout", scans)
+            eph_scan = scans["ephemeral-checkout"]
+            self.assertFalse(eph_scan["complete"])
+            self.assertEqual(eph_scan["scanned_files"], 0)
+            self.assertTrue(any(d.startswith("checkout_missing:") for d in eph_scan["diagnostics"]))
+
+            # Remote-only slug does NOT emit a bogus local-checkout failure
+            self.assertNotIn("example/remote-only-slug", scans)
+
+    def test_sentinel_scans_tracked_symlink_targets_and_flags_unscannable_entries(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX symlink test")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside_dir = root / ("vault" + "-personal")
+            outside_dir.mkdir()
+            outside_file = outside_dir / "credentials.txt"
+            outside_file.write_text("OUTSIDE_BODY_NEVER_READ_98765\n", encoding="utf-8")
+
+            pub_repo = root / "public-app"
+            _init_repo(pub_repo, origin="https://github.com/example/public-app.git")
+            env = _git_env()
+
+            # Innocuously named tracked symlink pointing to a synthetic private path outside the repo
+            docs_dir = pub_repo / "docs"
+            docs_dir.mkdir()
+            priv_link = docs_dir / "guide_ref"
+            priv_dir_name = "vault" + "-personal"
+            other_priv_dir_name = "other" + "-personal"
+            os.symlink(f"../../{priv_dir_name}/credentials.txt", priv_link)
+
+            # Innocuously named tracked symlink pointing to an optional configured private marker
+            marker_link = docs_dir / "notes_ref"
+            os.symlink("../config/MarkerTargetAlpha.toml", marker_link)
+
+            # Tracked symlink under tests/ pointing to a private path (must still trigger mandatory rule)
+            tests_dir = pub_repo / "tests"
+            tests_dir.mkdir()
+            test_priv_link = tests_dir / "fixture_ref"
+            os.symlink(f"../../{other_priv_dir_name}/fixture.json", test_priv_link)
+
+            # Benign tracked symlink inside the repo
+            clean_link = docs_dir / "readme_ref"
+            os.symlink("../README.md", clean_link)
+
+            subprocess.run(
+                ["git", "add", "docs/guide_ref", "docs/notes_ref", "tests/fixture_ref", "docs/readme_ref"],
+                cwd=pub_repo,
+                check=True,
+                env=env,
+            )
+            subprocess.run(["git", "commit", "-q", "-m", "add tracked symlinks"], cwd=pub_repo, check=True, env=env)
+
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+private_markers = ["MarkerTargetAlpha"]
+
+[[patrols]]
+id = "user-sentinel"
+repos = [{json.dumps(str(pub_repo))}]
+
+[patrols.precheck_config]
+include_github_prs = false
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            patrol = next(p for p in cfg.patrols if p.id == "user-sentinel")
+
+            res = run_sentinel_precheck(cfg, patrol)
+            scan = res["public_repo_private_leaks"]["example/public-app"]
+            self.assertTrue(scan["complete"])
+            self.assertEqual(scan["diagnostics"], [])
+            # Mandatory -personal caught on both docs/guide_ref and tests/fixture_ref; optional marker caught on docs/notes_ref
+            self.assertTrue(any("docs/guide_ref:0:" in lk and "private_repo_suffix" in lk and "symlink" in lk for lk in scan["leaks"]))
+            self.assertTrue(any("tests/fixture_ref:0:" in lk and "private_repo_suffix" in lk and "symlink" in lk for lk in scan["leaks"]))
+            self.assertTrue(any("docs/notes_ref:0:" in lk and "private_marker" in lk and "symlink" in lk for lk in scan["leaks"]))
+            self.assertFalse(any("docs/readme_ref" in lk for lk in scan["leaks"]))
+
+            # Neither the symlink target path nor the outside file body may be disclosed
+            serialized = json.dumps(res)
+            for forbidden in (priv_dir_name, other_priv_dir_name, "credentials.txt", "MarkerTargetAlpha", "OUTSIDE_BODY_NEVER_READ_98765"):
+                self.assertNotIn(forbidden, serialized)
+
+            # Non-regular, non-symlink tracked entry (e.g., gitlink/submodule dir) must mark scan incomplete
+            sub_dir = pub_repo / "submod"
+            _init_repo(sub_dir)
+            subprocess.run(["git", "-c", "protocol.file.allow=always", "add", "submod"], cwd=pub_repo, check=True, env=env)
+            subprocess.run(["git", "commit", "-q", "-m", "add gitlink"], cwd=pub_repo, check=True, env=env)
+
+            res_sub = run_sentinel_precheck(cfg, patrol)
+            scan_sub = res_sub["public_repo_private_leaks"]["example/public-app"]
+            self.assertFalse(scan_sub["complete"])
+            self.assertTrue(any("unscannable_entry:submod" in d for d in scan_sub["diagnostics"]))
 
 
 if __name__ == "__main__":

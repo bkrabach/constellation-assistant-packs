@@ -129,11 +129,45 @@ def _slug_from_origin(origin: str) -> str:
     return m.group(1) if m else ""
 
 
-def _is_local_git_repo(repo: str) -> Path | None:
+def _is_configured_local_repo_path(repo: str) -> bool:
+    if not repo:
+        return False
+    if "://" in repo or repo.startswith("git@"):
+        return False
     p = Path(repo).expanduser()
-    if p.is_dir() and (p / ".git").exists():
-        return p
-    return None
+    if p.is_absolute() or repo.startswith(("~", "/", "./", "../")):
+        return True
+    if os.sep != "/" and (repo.startswith((f".{os.sep}", f"..{os.sep}")) or os.sep in repo):
+        return True
+    return not bool(_GITHUB_SLUG_RE.fullmatch(repo))
+
+
+def _inspect_local_git_repo(repo: str) -> tuple[Path | None, str]:
+    p = Path(repo).expanduser()
+    try:
+        st = os.stat(p)
+    except FileNotFoundError:
+        return None, "checkout_missing"
+    except PermissionError:
+        return None, "checkout_inaccessible:PermissionError"
+    except OSError as exc:
+        return None, f"checkout_inaccessible:{type(exc).__name__}"
+    if not stat.S_ISDIR(st.st_mode):
+        return None, "checkout_not_directory"
+    try:
+        os.stat(p / ".git")
+    except FileNotFoundError:
+        return None, "git_metadata_missing"
+    except PermissionError:
+        return None, "git_metadata_inaccessible:PermissionError"
+    except OSError as exc:
+        return None, f"git_metadata_inaccessible:{type(exc).__name__}"
+    return p, ""
+
+
+def _is_local_git_repo(repo: str) -> Path | None:
+    local_dir, _ = _inspect_local_git_repo(repo)
+    return local_dir
 
 
 def _repo_display_slug(repo: str) -> str:
@@ -187,6 +221,21 @@ def _is_private_target(repo: str, private_repos: tuple[str, ...]) -> bool:
         return False
     resolved_private = tuple(dict.fromkeys(c for p in private_repos for c in _repo_candidates(p)))
     return bool(forbidden_match(list(candidates), resolved_private))
+
+
+def _is_private_resolved(
+    ref: str,
+    local_dir: Path | None,
+    slug: str,
+    private_repos: tuple[str, ...],
+) -> bool:
+    if _is_private_target(ref, private_repos):
+        return True
+    if local_dir is not None and _is_private_target(str(local_dir), private_repos):
+        return True
+    if slug and _is_private_target(slug, private_repos):
+        return True
+    return False
 
 
 def _sanitize_public_text(
@@ -546,11 +595,18 @@ def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     include_gh = pc.get("include_github_prs", "auto")
     gh_bin = str(pc.get("gh_bin", "gh"))
     timeout_s = float(pc.get("git_timeout_s", 25.0))
+    is_public = patrol.notify_visibility == "public"
+    target_repos = tuple(r for r in patrol.repos if not (is_public and _is_private_target(r, patrol.private_repos)))
 
     pin_drift: list[dict[str, Any]] = []
     for entry in pc.get("pin_checks", ()):
         src_slug, src_dir = _resolve_repo_ref(entry["source_repo"], patrol.repos)
         tgt_slug, tgt_dir = _resolve_repo_ref(entry["target_repo"], patrol.repos)
+        if is_public and (
+            _is_private_resolved(entry["source_repo"], src_dir, src_slug, patrol.private_repos)
+            or _is_private_resolved(entry["target_repo"], tgt_dir, tgt_slug, patrol.private_repos)
+        ):
+            continue
         pin_rel = entry["pin_file"]
         json_path = entry.get("json_path", "source.revision")
         pinned_rev = ""
@@ -596,7 +652,7 @@ def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     )
 
     open_prs: dict[str, list[dict[str, Any]]] = {}
-    for repo in patrol.repos:
+    for repo in target_repos:
         slug = _should_query_github(repo, _is_local_git_repo(repo), include_gh)
         if slug and slug not in open_prs:
             open_prs[slug] = _gh_pr_list(
@@ -606,7 +662,7 @@ def run_drift_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     return {
         "precheck": "drift",
         "pin_drift": pin_drift,
-        "recent_commits": _recent_commits(patrol.repos, limit=commit_limit, timeout_s=timeout_s),
+        "recent_commits": _recent_commits(target_repos, limit=commit_limit, timeout_s=timeout_s),
         "overlay_tools_candidates_for_public_promotion": overlay_tools,
         "public_modules": public_modules,
         "open_prs": open_prs,
@@ -623,6 +679,8 @@ def run_craft_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     timeout_s = float(pc.get("git_timeout_s", 25.0))
     profile_cmd: tuple[str, ...] = pc.get("profile_cmd", ())
     dependabot_authors: tuple[str, ...] = pc.get("dependabot_authors", ("dependabot",))
+    is_public = patrol.notify_visibility == "public"
+    target_repos = tuple(r for r in patrol.repos if not (is_public and _is_private_target(r, patrol.private_repos)))
 
     live_profile: dict[str, Any] | None = None
     if profile_cmd:
@@ -652,6 +710,8 @@ def run_craft_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     symbol_refs: list[dict[str, Any]] = []
     for entry in pc.get("symbol_checks", ()):
         slug, repo_dir = _resolve_repo_ref(entry["repo"], patrol.repos)
+        if is_public and _is_private_resolved(entry["repo"], repo_dir, slug, patrol.private_repos):
+            continue
         pattern = entry["pattern"]
         paths = list(entry.get("paths") or ())
         matches: list[str] = []
@@ -668,7 +728,7 @@ def run_craft_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
         })
 
     dep_prs: dict[str, list[dict[str, Any]]] = {}
-    for repo in patrol.repos:
+    for repo in target_repos:
         slug = _should_query_github(repo, _is_local_git_repo(repo), include_gh)
         if slug and slug not in dep_prs:
             prs = _gh_pr_list(
@@ -686,7 +746,7 @@ def run_craft_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     return {
         "precheck": "craft",
         "live_host_profile": live_profile,
-        "recent_commits": _recent_commits(patrol.repos, limit=commit_limit, timeout_s=timeout_s),
+        "recent_commits": _recent_commits(target_repos, limit=commit_limit, timeout_s=timeout_s),
         "symbol_refs": symbol_refs,
         "open_dependabot_prs": dep_prs,
     }
@@ -771,7 +831,7 @@ def _match_path_leak_reasons(
     if check_optional:
         if fixed_re is not None and fixed_re.search(rel_path):
             reasons.append("private_marker")
-        segs = [s for s in rel_path.split("/") if s]
+        segs = [s for line in rel_path.splitlines() for s in line.split("/") if s]
         if any(pat_re.search(rel_path) or any(pat_re.search(seg) for seg in segs) for pat_re in compiled_leak_pats):
             reasons.append("leak_pattern")
     return reasons
@@ -797,7 +857,7 @@ def _scan_repo_private_leaks(
     fixed_markers = [m for m in private_markers if len(m) >= 3]
     fixed_re = re.compile("|".join(re.escape(m) for m in fixed_markers), re.IGNORECASE) if fixed_markers else None
     compiled_leak_pats = tuple(re.compile(p, re.IGNORECASE) for p in leak_patterns)
-    can_prescan = not any(tok in p for p in leak_patterns for tok in ("\\A", "\\Z", "-m"))
+    can_prescan = not any(tok in p for p in leak_patterns for tok in ("\\A", "\\Z", "-m", "(?"))
     prescan_leak_pats = tuple(re.compile(p, re.IGNORECASE | re.MULTILINE) for p in leak_patterns) if can_prescan else ()
 
     complete = True
@@ -874,7 +934,33 @@ def _scan_repo_private_leaks(
         full_path = repo_dir / rel_path
         try:
             st = os.lstat(full_path)
+            if stat.S_ISLNK(st.st_mode):
+                if not full_path.parent.resolve().is_relative_to(resolved_root):
+                    if safe_path is None:
+                        safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
+                    add_diag(f"path_outside_repo:{safe_path}")
+                    continue
+                target = os.readlink(full_path)
+                symlink_reasons = _match_path_leak_reasons(
+                    target,
+                    check_optional=check_optional,
+                    fixed_re=fixed_re,
+                    compiled_leak_pats=compiled_leak_pats,
+                )
+                if symlink_reasons:
+                    if safe_path is None:
+                        safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
+                    leaks.append(f"{safe_path}:0: [redacted-private] ({', '.join(symlink_reasons)}, symlink)")
+                    if len(leaks) >= max_leaks:
+                        add_diag(f"max_leaks_reached (limit={max_leaks})")
+                        break
+                scanned_files += 1
+                continue
             if not stat.S_ISREG(st.st_mode):
+                if safe_path is None:
+                    safe_path = _sanitize_leak_path(rel_path, private_markers, compiled_leak_pats)
+                entry_kind = "directory_or_submodule" if stat.S_ISDIR(st.st_mode) else "non_regular_file"
+                add_diag(f"unscannable_entry:{safe_path} ({entry_kind})")
                 continue
             if not full_path.resolve().is_relative_to(resolved_root):
                 if safe_path is None:
@@ -997,7 +1083,8 @@ def run_sentinel_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, An
     queried_gh_slugs: set[str] = set()
 
     for repo in public_repos:
-        local_dir = _is_local_git_repo(repo)
+        is_local_cfg = _is_configured_local_repo_path(repo)
+        local_dir, unavailable_diag = _inspect_local_git_repo(repo) if is_local_cfg else (None, "")
         slug = _repo_display_slug(repo)
         safe_slug = _sanitize_path_text(slug, patrol.private_markers, compiled_leak_pats)
         if local_dir is not None:
@@ -1030,6 +1117,20 @@ def run_sentinel_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, An
             )
             touches_key = _unique_key(forbidden_touches, safe_slug)
             forbidden_touches[touches_key] = touches
+        elif is_local_cfg:
+            leaks_key = _unique_key(private_leaks, safe_slug)
+            private_leaks[leaks_key] = {
+                "complete": False,
+                "leaks": [],
+                "diagnostics": [
+                    _sanitize_public_text(
+                        f"{unavailable_diag}:{safe_slug}",
+                        patrol.private_markers,
+                        compiled_leak_pats,
+                    )
+                ],
+                "scanned_files": 0,
+            }
 
         gh_slug = _should_query_github(repo, local_dir, include_gh)
         if gh_slug and gh_slug not in queried_gh_slugs:
