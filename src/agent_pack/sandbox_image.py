@@ -326,25 +326,24 @@ def _run_docker_build(
 ) -> None:
     tail_lines: list[str] = []
     try:
-        proc = subprocess.Popen(
+        with subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
             env=_docker_host_env(),
-        )
+        ) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if on_output is not None:
+                    on_output(line)
+                tail_lines.append(line.rstrip("\n"))
+                if len(tail_lines) > 40:
+                    del tail_lines[0]
+            returncode = proc.wait()
     except OSError as exc:
         raise SandboxImageError(f"failed to launch {docker_bin!r}: {exc}") from exc
-
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        if on_output is not None:
-            on_output(line)
-        tail_lines.append(line.rstrip("\n"))
-        if len(tail_lines) > 40:
-            del tail_lines[0]
-    returncode = proc.wait()
 
     if returncode != 0:
         detail = redact("\n".join(tail_lines[-20:])).strip()

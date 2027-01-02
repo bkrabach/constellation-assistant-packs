@@ -520,7 +520,7 @@ class TestSandboxImageBuilder(unittest.TestCase):
                     "method": "initialize",
                     "params": {"protocolVersion": 1, "clientCapabilities": {}},
                 }) + "\n"
-                proc = subprocess.Popen(
+                with subprocess.Popen(
                     [
                         "docker", "run", "--rm", "-i", "--init",
                         "--user", user_spec,
@@ -543,16 +543,16 @@ class TestSandboxImageBuilder(unittest.TestCase):
                     stderr=subprocess.PIPE,
                     text=True,
                     env=env,
-                )
-                assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-                try:
-                    proc.stdin.write(init_req)
-                    proc.stdin.flush()
-                    resp_line = proc.stdout.readline()
-                finally:
-                    proc.stdin.close()
-                stderr_out = proc.stderr.read()
-                rc = proc.wait(timeout=30)
+                ) as proc:
+                    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                    try:
+                        proc.stdin.write(init_req)
+                        proc.stdin.flush()
+                        resp_line = proc.stdout.readline()
+                    finally:
+                        proc.stdin.close()
+                    stderr_out = proc.stderr.read()
+                    rc = proc.wait(timeout=30)
                 self.assertTrue(resp_line.strip(), f"expected JSON-RPC response; rc={rc} stderr:\n{stderr_out}")
                 resp = json.loads(resp_line)
                 self.assertEqual(resp.get("id"), 1)
