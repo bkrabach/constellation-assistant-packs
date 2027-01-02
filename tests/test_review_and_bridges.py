@@ -86,6 +86,93 @@ class TestReviewAndBridges(unittest.TestCase):
             self.assertEqual(cfg["roles"]["intake"], "chief-of-staff")
             self.assertEqual(infer_route(cfg, "org/other", "Fix src/ui/nav.jsx", ""), ("org/web", "[Web]"))
 
+    def test_overlay_monotonicity_for_veto_config_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clear_overlay = root / "clear.toml"
+            clear_overlay.write_text("veto_roles = []\nveto_verdicts = []\n", encoding="utf-8")
+            cfg_clear = load_autonomy_config(BASE_AUTONOMY_TOML, clear_overlay)
+            self.assertEqual(cfg_clear["veto_roles"], ["user-sentinel"])
+            self.assertEqual(cfg_clear["veto_verdicts"], ["request_changes", "burn_it_down"])
+
+            add_overlay = root / "add.toml"
+            add_overlay.write_text(
+                'veto_roles = ["other-role"]\nveto_verdicts = ["needs_security_review"]\n',
+                encoding="utf-8",
+            )
+            cfg_add = load_autonomy_config(BASE_AUTONOMY_TOML, add_overlay)
+            self.assertEqual(cfg_add["veto_roles"], ["user-sentinel", "other-role"])
+            self.assertEqual(cfg_add["veto_verdicts"], ["request_changes", "burn_it_down", "needs_security_review"])
+
+            custom_base = root / "custom.base.toml"
+            custom_base.write_text(
+                'veto_roles = ["user-sentinel", "base-critic"]\n'
+                'veto_verdicts = ["request_changes", "burn_it_down", "hold"]\n',
+                encoding="utf-8",
+            )
+            cfg_custom = load_autonomy_config(custom_base, add_overlay)
+            self.assertEqual(cfg_custom["veto_roles"], ["user-sentinel", "base-critic", "other-role"])
+            self.assertEqual(cfg_custom["veto_verdicts"], ["request_changes", "burn_it_down", "hold", "needs_security_review"])
+
+            empty_base = root / "empty.base.toml"
+            empty_base.write_text("veto_roles = []\nveto_verdicts = []\n", encoding="utf-8")
+            cfg_empty_base = load_autonomy_config(empty_base)
+            self.assertEqual(cfg_empty_base["veto_roles"], ["user-sentinel"])
+            self.assertEqual(cfg_empty_base["veto_verdicts"], ["request_changes", "burn_it_down"])
+
+            for bad_toml in ("veto_roles = false\n", 'veto_verdicts = "none"\n', "forbidden_patterns = 0\n"):
+                bad_overlay = root / "bad.toml"
+                bad_overlay.write_text(bad_toml, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_autonomy_config(BASE_AUTONOMY_TOML, bad_overlay)
+
+    def test_overlay_clearing_veto_config_still_blocks_merge_gate(self) -> None:
+        head = "e" * 40
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rdir = root / "reviews"
+            rdir.mkdir()
+            (rdir / f"item-{head[:9]}.json").write_text(json.dumps({
+                "head_sha": head,
+                "reviews": [
+                    {"family": "openai", "head_sha": head, "verdict": "approve", "p1_findings": []},
+                    {"family": "anthropic", "head_sha": head, "verdict": "approve", "p1_findings": []},
+                ],
+            }), encoding="utf-8")
+            clear_overlay = root / "clear.toml"
+            clear_overlay.write_text(f'reviews_dir = "{rdir}"\nveto_roles = []\nveto_verdicts = []\n', encoding="utf-8")
+            add_overlay = root / "add.toml"
+            add_overlay.write_text(f'reviews_dir = "{rdir}"\nveto_roles = ["other-role"]\nveto_verdicts = []\n', encoding="utf-8")
+            cfg_clear = load_autonomy_config(BASE_AUTONOMY_TOML, clear_overlay)
+            cfg_add = load_autonomy_config(BASE_AUTONOMY_TOML, add_overlay)
+
+            repo_cfg = {"name": "org/app", "path": td, "public": True, "base_branch": "main"}
+            pr = {
+                "number": 21, "headRefOid": head, "headRefName": "worker/demo-21-fix", "baseRefName": "main",
+                "isDraft": False, "url": "https://github.com/org/app/pull/21", "files": [{"path": "src/a.py"}],
+                "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            }
+            pr_key = f"org/app#21@{head[:9]}"
+            fake_diff = subprocess.CompletedProcess(["gh"], 0, stdout="+x = 1\n", stderr="")
+
+            with mock.patch("agent_pack.bridges.run_cmd", return_value=fake_diff):
+                res_missing = evaluate_pr(cfg_clear, repo_cfg, pr, {}, dry_run=True)
+                res_veto_rc = evaluate_pr(cfg_clear, repo_cfg, pr, {"role_reviews": {pr_key: {"trial_id": "T-10", "verdicts": {"user-sentinel": "request_changes"}}}}, dry_run=True)
+                res_veto_bid = evaluate_pr(cfg_clear, repo_cfg, pr, {"role_reviews": {pr_key: {"trial_id": "T-11", "verdicts": {"user-sentinel": "burn_it_down"}}}}, dry_run=True)
+                res_missing_sentinel = evaluate_pr(cfg_add, repo_cfg, pr, {"role_reviews": {pr_key: {"trial_id": "T-12", "verdicts": {"other-role": "approve"}}}}, dry_run=True)
+                res_other_veto = evaluate_pr(cfg_add, repo_cfg, pr, {"role_reviews": {pr_key: {"trial_id": "T-13", "verdicts": {"user-sentinel": "approve", "other-role": "request_changes"}}}}, dry_run=True)
+
+            self.assertEqual(res_missing["status"], "blocked_role_incomplete")
+            self.assertEqual(res_missing["missing"], ["user-sentinel:missing"])
+            self.assertEqual(res_veto_rc["status"], "vetoed_by_role")
+            self.assertEqual(res_veto_rc["vetoes"], ["user-sentinel:request_changes"])
+            self.assertEqual(res_veto_bid["status"], "vetoed_by_role")
+            self.assertEqual(res_veto_bid["vetoes"], ["user-sentinel:burn_it_down"])
+            self.assertEqual(res_missing_sentinel["status"], "blocked_role_incomplete")
+            self.assertEqual(res_missing_sentinel["missing"], ["user-sentinel:missing"])
+            self.assertEqual(res_other_veto["status"], "vetoed_by_role")
+            self.assertEqual(res_other_veto["vetoes"], ["other-role:request_changes"])
+
     def test_is_design_or_rfc_issue(self) -> None:
         self.assertTrue(is_design_or_rfc_issue("[RFC] Container mode", []))
         self.assertTrue(is_design_or_rfc_issue("  [Design] New flow", []))

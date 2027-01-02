@@ -28,6 +28,9 @@ SECRET_RE = re.compile(
 SKIP_ISSUE_LABELS = frozenset({"rfc", "design", "proposal", "epic", "enhancement", "triage:design-first", "no-auto-intake"})
 RFC_TITLE_RE = re.compile(r"^\s*\[(?:rfc|design|proposal|epic)\]", re.I)
 SLACK_TRIGGER_RE = re.compile(r"^(?:(?:<@[A-Z0-9]+>\s*)?(?:bug|fix|intake|todo|issue)\s*:\s*)(.+)$", re.I | re.S)
+MANDATORY_VETO_ROLES = ("user-sentinel",)
+MANDATORY_VETO_VERDICTS = ("request_changes", "burn_it_down")
+_MONOTONIC_LIST_KEYS = ("forbidden_patterns", "veto_roles", "veto_verdicts")
 _NEG_PREFIX = r"\b(?:zero|no|without|never|don't|do\s+not|not\s+modifying|outside)\s+(?:(?:modify(?:ing)?|touch(?:ing)?|chang(?:e|ing))\s+)?`?"
 _PATH_KEYS = ("state_path", "reviews_dir", "activity_feed_path", "slack_secrets_root", "ledger_path", "report_path")
 _STATE_KEYS = ("seen_issues", "seen_slack_ts", "item_sources", "role_reviews", "escalated_prs", "merged_prs", "verified_releases", "pin_alerts", "ops_offset", "ops_alerts")
@@ -35,6 +38,12 @@ _STATE_KEYS = ("seen_issues", "seen_slack_ts", "item_sources", "role_reviews", "
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _str_list(val: Any, key: str) -> list[str]:
+    if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+        raise ValueError(f"{key} must be a list of non-empty strings")
+    return [x.strip() for x in val]
 
 
 def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
@@ -49,8 +58,9 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
                 else:
                     unnamed.append(dict(item))
             out[k] = [*by_name.values(), *unnamed]
-        elif k == "forbidden_patterns" and isinstance(v, list):
-            out[k] = list(dict.fromkeys([*(out.get(k) or []), *v]))
+        elif k in _MONOTONIC_LIST_KEYS:
+            base_items = _str_list(out.get(k) if out.get(k) is not None else [], k)
+            out[k] = list(dict.fromkeys([*base_items, *_str_list(v, k)]))
         elif isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _deep_merge(out[k], v)
         else:
@@ -63,10 +73,15 @@ def load_autonomy_config(base_path: str | Path, overlay_path: str | Path | None 
     cfg: dict[str, Any] = tomllib.loads(Path(base_path).expanduser().read_text(encoding="utf-8"))
     if overlay_path is not None:
         cfg = _deep_merge(cfg, tomllib.loads(Path(overlay_path).expanduser().read_text(encoding="utf-8")))
-    cfg["forbidden_patterns"] = list(dict.fromkeys([*ALWAYS_FORBIDDEN, *(cfg.get("forbidden_patterns") or [])]))
+    for key, mandatory in (
+        ("forbidden_patterns", ALWAYS_FORBIDDEN),
+        ("veto_roles", MANDATORY_VETO_ROLES),
+        ("veto_verdicts", MANDATORY_VETO_VERDICTS),
+    ):
+        raw = cfg.get(key) if cfg.get(key) is not None else []
+        cfg[key] = list(dict.fromkeys([*mandatory, *_str_list(raw, key)]))
     for k, val in (("project", "ecosystem_council"), ("work_tracker_bin", "amplifier-work-tracker"), ("branch_prefix", "worker/"),
                    ("state_path", "~/.local/share/agent-pack/autonomy-state.json"), ("reviews_dir", str(DEFAULT_REVIEWS_DIR)),
-                   ("veto_roles", ["user-sentinel"]), ("veto_verdicts", ["request_changes", "burn_it_down"]),
                    ("max_followup_depth", 1), ("channels", {}), ("roles", {}), ("repos", [])):
         cfg.setdefault(k, val)
     for key in _PATH_KEYS:
@@ -389,8 +404,10 @@ def _merge_and_record(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[st
 
 
 def _check_role_veto(cfg: dict[str, Any], repo: str, num: int, head: str, url: str, role_out: dict[str, Any], state: dict[str, Any], dry_run: bool) -> dict[str, Any] | None:
-    pr_key, verdicts, veto_roles = f"{repo}#{num}@{head[:9]}", (role_out.get("verdicts") or {}), sorted(set(cfg.get("veto_roles", [])))
-    if vetoes := [f"{r}:{verdicts.get(r)}" for r in veto_roles if verdicts.get(r) in set(cfg.get("veto_verdicts", ["request_changes", "burn_it_down"]))]:
+    pr_key, verdicts = f"{repo}#{num}@{head[:9]}", (role_out.get("verdicts") or {})
+    veto_roles = sorted({*MANDATORY_VETO_ROLES, *(cfg.get("veto_roles") or ())})
+    veto_verdicts = {*MANDATORY_VETO_VERDICTS, *(cfg.get("veto_verdicts") or ())}
+    if vetoes := [f"{r}:{verdicts.get(r)}" for r in veto_roles if verdicts.get(r) in veto_verdicts]:
         _escalate_pr(cfg, state, pr_key, "sentinel", "user-sentinel", f"VETOED auto-merge on `{repo}#{num}` (`{head[:9]}`): `{', '.join(vetoes)}` (trial `{role_out.get('trial_id')}`). Needs review — {url}", {"reason": "role_veto", "vetoes": vetoes, "trial_id": role_out.get("trial_id")}, dry_run)
         return {"pr": pr_key, "status": "vetoed_by_role", "vetoes": vetoes, "trial_id": role_out.get("trial_id")}
     if incomplete := [f"{r}:{verdicts.get(r) or 'missing'}" for r in veto_roles if verdicts.get(r) not in ("approve", "trim")]:
