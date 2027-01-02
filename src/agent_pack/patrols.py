@@ -752,7 +752,8 @@ _PRESERVED_SCHEMA_KEYS = frozenset({
     "item_id", "route", "elapsed_s", "review_retries", "pr_url", "ts",
     "initial_turn_s", "review_gate_s", "retry_turns_s", "pr_step_s",
     "review_rounds", "round", "verdict", "passed", "head_sha", "approvals",
-    "failure_stage", "exit_code", "error_class", "branch_ref", "branch_pushed",
+    "failure_stage", "exit_code", "error_class", "boundary_rule", "boundary_surface",
+    "branch_ref", "branch_pushed",
     "trial_id", "artifact", "full_diff_chars", "truncated", "role_verdicts",
     "severity", "private_target",
 })

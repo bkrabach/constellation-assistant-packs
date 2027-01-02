@@ -1,6 +1,7 @@
 """Focused tests for built-in council patrol prechecks (drift, craft, trace, sentinel) and Vigil ACP runner."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from click.testing import CliRunner
 
 from agent_pack.cli import main as cli_main
 import agent_pack.patrol_prechecks as patrol_prechecks_mod
+import agent_pack.patrols as patrols
 from agent_pack.patrol_prechecks import (
     run_craft_precheck,
     run_drift_precheck,
@@ -472,10 +474,29 @@ symbol_checks = [
                         "failure_stage": "pr_create",
                         "exit_code": 1,
                         "error_class": "permission_denied",
+                        "boundary_rule": "unsafe/acme" + "-" + "personal/path",
+                        "boundary_surface": "ghp_" + "1234567890abcdef1234",
                         "branch": "worker/c-3-deadbeef",
                         "branch_ref": "refs/heads/worker/c-3-deadbeef",
                         "branch_pushed": True,
                         "ts": "t3",
+                    }),
+                    json.dumps({
+                        "item_id": "c-4",
+                        "route": "r2",
+                        "outcome": "pr_failed",
+                        "elapsed_s": 1.2,
+                        "review_retries": 0,
+                        "pr_url": None,
+                        "failure_stage": "boundary_check",
+                        "exit_code": None,
+                        "error_class": "boundary_violation",
+                        "boundary_rule": "opaque_blob",
+                        "boundary_surface": "blob",
+                        "branch": "worker/c-4-cafebabe",
+                        "branch_ref": "refs/heads/worker/c-4-cafebabe",
+                        "branch_pushed": False,
+                        "ts": "t4",
                     }),
                 ]) + "\n",
                 encoding="utf-8",
@@ -503,7 +524,7 @@ id = "evolution-lab"
 [patrols.precheck_config]
 worker_activity_path = "./worker-activity.jsonl"
 review_ledger_path = "./review-ledger.jsonl"
-activity_sample = 2
+activity_sample = 3
 """,
                 encoding="utf-8",
             )
@@ -512,9 +533,9 @@ activity_sample = 2
             res = run_trace_precheck(cfg, patrol)
 
             self.assertEqual(res["precheck"], "trace")
-            self.assertEqual(res["recent_worker_outcomes"], {"completed": 1, "needs_review": 1, "pr_failed": 1})
-            self.assertEqual([e["item_id"] for e in res["recent_worker_events"]], ["c-2", "c-3"])
-            ev_c2, ev_c3 = res["recent_worker_events"]
+            self.assertEqual(res["recent_worker_outcomes"], {"completed": 1, "needs_review": 1, "pr_failed": 2})
+            self.assertEqual([e["item_id"] for e in res["recent_worker_events"]], ["c-2", "c-3", "c-4"])
+            ev_c2, ev_c3, ev_c4 = res["recent_worker_events"]
             self.assertEqual(
                 (ev_c2["initial_turn_s"], ev_c2["review_gate_s"], ev_c2["retry_turns_s"], ev_c2["pr_step_s"]),
                 (40.0, 50.5, 30.0, 0.0),
@@ -527,12 +548,41 @@ activity_sample = 2
                 ],
             )
             self.assertNotIn("failure_stage", ev_c2)
+            self.assertNotIn("boundary_rule", ev_c2)
+            self.assertNotIn("boundary_surface", ev_c2)
             self.assertEqual(
                 (ev_c3["failure_stage"], ev_c3["exit_code"], ev_c3["error_class"], ev_c3["branch"], ev_c3["branch_ref"], ev_c3["branch_pushed"]),
                 ("pr_create", 1, "permission_denied", "worker/c-3-deadbeef", "refs/heads/worker/c-3-deadbeef", True),
             )
+            # Non-allowlisted / sensitive values in boundary_rule or boundary_surface are dropped.
+            self.assertNotIn("boundary_rule", ev_c3)
+            self.assertNotIn("boundary_surface", ev_c3)
             self.assertNotIn("initial_turn_s", ev_c3)
             self.assertNotIn("review_rounds", ev_c3)
+            self.assertEqual(
+                (
+                    ev_c4["failure_stage"],
+                    ev_c4["exit_code"],
+                    ev_c4["error_class"],
+                    ev_c4["boundary_rule"],
+                    ev_c4["boundary_surface"],
+                    ev_c4["branch_pushed"],
+                ),
+                ("boundary_check", None, "boundary_violation", "opaque_blob", "blob", False),
+            )
+            # Public sanitizer preserves boundary_rule and boundary_surface schema keys.
+            self.assertIn("boundary_rule", patrols._PRESERVED_SCHEMA_KEYS)
+            self.assertIn("boundary_surface", patrols._PRESERVED_SCHEMA_KEYS)
+            pub_patrol = dataclasses.replace(
+                patrol,
+                notify_visibility="public",
+                precheck_config={**patrol.precheck_config, "leak_patterns": ["boundary|rule|surface"]},
+            )
+            sanitized = patrols._sanitize_record({"precheck": res}, pub_patrol)
+            san_c4 = sanitized["precheck"]["recent_worker_events"][-1]
+            self.assertIn("boundary_rule", san_c4)
+            self.assertIn("boundary_surface", san_c4)
+            self.assertEqual((san_c4["boundary_rule"], san_c4["boundary_surface"]), ("opaque_blob", "blob"))
             self.assertEqual(len(res["recent_role_review_trials"]), 1)
             self.assertEqual(res["recent_role_review_trials"][0]["role_verdicts"], {"craft": "approve", "sentinel": "revise"})
 

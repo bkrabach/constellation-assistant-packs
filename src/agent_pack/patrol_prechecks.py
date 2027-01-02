@@ -19,7 +19,7 @@ import subprocess
 import time
 from typing import TYPE_CHECKING, Any
 
-from .worker import PRIVATE_SUFFIX_RE, forbidden_match, redact
+from .worker import BOUNDARY_RULES, BOUNDARY_SURFACES, PRIVATE_SUFFIX_RE, forbidden_match, redact
 
 if TYPE_CHECKING:
     from .patrols import PatrolConfig, PatrolSpec
@@ -999,6 +999,12 @@ def run_trace_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
                     for key in ("failure_stage", "exit_code", "error_class", "branch", "branch_ref", "branch_pushed"):
                         if key in ev:
                             entry[key] = ev.get(key)
+                    raw_boundary_rule = ev.get("boundary_rule")
+                    if isinstance(raw_boundary_rule, str) and raw_boundary_rule in BOUNDARY_RULES:
+                        entry["boundary_rule"] = raw_boundary_rule
+                    raw_boundary_surface = ev.get("boundary_surface")
+                    if isinstance(raw_boundary_surface, str) and raw_boundary_surface in BOUNDARY_SURFACES:
+                        entry["boundary_surface"] = raw_boundary_surface
                     worker_events.append(entry)
 
     trials: list[dict[str, Any]] = []

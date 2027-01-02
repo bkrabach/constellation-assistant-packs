@@ -87,7 +87,7 @@ REPO_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 PRIVATE_SUFFIX_RE = re.compile(r"[-_]personal(?![A-Za-z0-9])", re.IGNORECASE)
 REPO_JSON_FIELDS = ("id", "nameWithOwner", "url", "isPrivate", "isArchived", "viewerPermission")
 PR_FAILURE_STAGES = frozenset({
-    "preflight_target", "preflight_repo", "preflight_remote",
+    "preflight_target", "preflight_repo", "preflight_boundary", "preflight_remote",
     "target_resolution", "branch_validation", "repo_verification", "remote_check", "boundary_check",
     "git_push", "post_push_verify", "pr_list", "pr_create", "pr_verify", "pr_reconcile",
 })
@@ -96,6 +96,26 @@ PR_ERROR_CLASSES = frozenset({
     "branch_protection", "ref_conflict", "boundary_violation", "pr_verification_failed",
     "timeout", "network_error", "rate_limited", "remote_error", "tool_missing",
     "invalid_response", "git_error", "gh_error", "unknown",
+})
+BOUNDARY_RULES = frozenset({
+    "secret_material",
+    "private_repo_ref",
+    "opaque_blob",
+    "lfs_pointer",
+    "oversized_blob",
+    "invalid_metadata",
+    "uninspectable_commit",
+})
+BOUNDARY_SURFACES = frozenset({
+    "item_id",
+    "branch_prefix",
+    "branch_name",
+    "pr_title",
+    "pr_body",
+    "pr_metadata",
+    "commit_object",
+    "file_path",
+    "blob",
 })
 _TIMEOUT_EXCEEDED_RE = re.compile(r"exceeded \d+(?:\.\d+)?s\b")
 PR_JSON_FIELDS = (
@@ -150,11 +170,15 @@ class WorkerError(RuntimeError):
         failure_stage: str | None = None,
         exit_code: int | None = None,
         error_class: str | None = None,
+        boundary_rule: str | None = None,
+        boundary_surface: str | None = None,
     ) -> None:
         super().__init__(message)
         self.failure_stage = failure_stage
         self.exit_code = exit_code
         self.error_class = error_class
+        self.boundary_rule = boundary_rule
+        self.boundary_surface = boundary_surface
 
 
 class Stopped(Exception):
@@ -1344,6 +1368,7 @@ _ERROR_CLASS_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("boundary_violation", (
         "secret material", "private (-personal)", "git lfs pointer", "opaque or unsupported-encoding",
         "uninspectable large", "embedded nul", "oversized reviewer", "oversized pr body",
+        "verifiable commits in the reviewed range", "inspect commit tree entries",
     )),
     ("base_diverged", (
         "not reachable from remote", "merge-base", "does not descend cleanly", "branch moved",
@@ -2070,6 +2095,8 @@ def _read_git_object(repo: str, kind: str, sha: str) -> bytes:
             f"refusing to publish uninspectable large {kind} object",
             failure_stage="boundary_check",
             error_class="boundary_violation",
+            boundary_rule="oversized_blob",
+            boundary_surface="commit_object" if kind == "commit" else "blob",
         )
     try:
         proc = subprocess.run([*_git_prefix("-C", repo), "cat-file", kind, sha], capture_output=True, timeout=60)
@@ -2085,6 +2112,155 @@ def _read_git_object(repo: str, kind: str, sha: str) -> bytes:
             error_class="git_error",
         )
     return proc.stdout
+
+
+_PRIVATE_REPO_SUFFIX = "-" + "personal"
+
+
+def _requires_public_boundary_check(gh_repo: str, is_private: bool) -> bool:
+    repo_name = gh_repo.rsplit("/", 1)[-1].lower()
+    return not (is_private and repo_name.endswith(_PRIVATE_REPO_SUFFIX))
+
+
+def _format_pr_title(item: dict) -> str:
+    return redact(str(item.get("title") or "")).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
+
+
+def _boundary_error(
+    msg: str,
+    *,
+    rule: str,
+    surface: str,
+    failure_stage: str = "boundary_check",
+) -> WorkerError:
+    assert rule in BOUNDARY_RULES, f"unknown boundary_rule: {rule!r}"
+    assert surface in BOUNDARY_SURFACES, f"unknown boundary_surface: {surface!r}"
+    return WorkerError(
+        msg,
+        failure_stage=failure_stage,
+        error_class="boundary_violation",
+        boundary_rule=rule,
+        boundary_surface=surface,
+    )
+
+
+def _check_boundary_text(
+    label: str,
+    text: str,
+    *,
+    gh_repo: str,
+    check_private: bool,
+    surface: str,
+    failure_stage: str = "boundary_check",
+    secrets_check: bool = True,
+) -> None:
+    if secrets_check and _has_secret(text):
+        raise _boundary_error(
+            f"refusing to publish secret material in {label}",
+            rule="secret_material",
+            surface=surface,
+            failure_stage=failure_stage,
+        )
+    if check_private and _has_private_repo_ref(text):
+        raise _boundary_error(
+            f"refusing to publish private ({_PRIVATE_REPO_SUFFIX}) reference in {label} to public repository {gh_repo}",
+            rule="private_repo_ref",
+            surface=surface,
+            failure_stage=failure_stage,
+        )
+
+
+def _check_static_metadata_boundaries(
+    cfg: WorkerConfig,
+    route: Route,
+    item: dict | None,
+    gh_repo: str,
+    push_url: str,
+    *,
+    is_private: bool,
+    failure_stage: str = "preflight_boundary",
+) -> None:
+    """Validate static item/route/PR metadata before starting an auto-PR turn."""
+    check_private = _requires_public_boundary_check(gh_repo, is_private)
+    if "\0" in route.branch_prefix:
+        raise _boundary_error(
+            "refusing to open PR with embedded NUL character in branch prefix",
+            rule="invalid_metadata",
+            surface="branch_prefix",
+            failure_stage=failure_stage,
+        )
+    if "\0" in cfg.actor:
+        raise _boundary_error(
+            "refusing to open PR with embedded NUL character in PR body",
+            rule="invalid_metadata",
+            surface="pr_body",
+            failure_stage=failure_stage,
+        )
+    if "\0" in gh_repo or "\0" in push_url:
+        raise _boundary_error(
+            "refusing to open PR with embedded NUL character in PR metadata",
+            rule="invalid_metadata",
+            surface="pr_metadata",
+            failure_stage=failure_stage,
+        )
+    _check_boundary_text(
+        "branch prefix",
+        route.branch_prefix,
+        gh_repo=gh_repo,
+        check_private=check_private,
+        surface="branch_prefix",
+        failure_stage=failure_stage,
+    )
+    _check_boundary_text(
+        "PR body",
+        redact(cfg.actor),
+        gh_repo=gh_repo,
+        check_private=check_private,
+        surface="pr_body",
+        failure_stage=failure_stage,
+    )
+    if item is None:
+        return
+    item_id = str(item.get("id") or "")
+    raw_title = str(item.get("title") or "")
+    if "\0" in item_id:
+        raise _boundary_error(
+            "refusing to open PR with embedded NUL character in item id",
+            rule="invalid_metadata",
+            surface="item_id",
+            failure_stage=failure_stage,
+        )
+    if "\0" in raw_title:
+        raise _boundary_error(
+            "refusing to open PR with embedded NUL character in PR title",
+            rule="invalid_metadata",
+            surface="pr_title",
+            failure_stage=failure_stage,
+        )
+    _check_boundary_text(
+        "item id",
+        item_id,
+        gh_repo=gh_repo,
+        check_private=check_private,
+        surface="item_id",
+        failure_stage=failure_stage,
+    )
+    _check_boundary_text(
+        "branch name",
+        f"{route.branch_prefix}{item_id}",
+        gh_repo=gh_repo,
+        check_private=check_private,
+        surface="branch_name",
+        failure_stage=failure_stage,
+    )
+    _check_boundary_text(
+        "PR title",
+        _format_pr_title(item),
+        gh_repo=gh_repo,
+        check_private=check_private,
+        surface="pr_title",
+        failure_stage=failure_stage,
+    )
 
 
 def _check_publication_boundaries(
@@ -2103,47 +2279,71 @@ def _check_publication_boundaries(
 ) -> None:
     """Enforce pre-push secret checks (always) and ``-personal`` checks (non-private / public repos)."""
 
-    def reject(msg: str) -> WorkerError:
-        return WorkerError(msg, failure_stage="boundary_check", error_class="boundary_violation")
+    def reject(msg: str, *, rule: str, surface: str) -> WorkerError:
+        return _boundary_error(msg, rule=rule, surface=surface, failure_stage="boundary_check")
 
     commits = [line.strip() for line in _git("-C", repo, "rev-list", f"{base}..{head}").splitlines() if line.strip()]
     if not commits:
-        raise reject("refusing to publish without verifiable commits in the reviewed range")
-    repo_name = gh_repo.rsplit("/", 1)[-1].lower()
-    check_private = not (is_private and repo_name.endswith("-personal"))
+        raise reject(
+            "refusing to publish without verifiable commits in the reviewed range",
+            rule="uninspectable_commit",
+            surface="commit_object",
+        )
+    check_private = _requires_public_boundary_check(gh_repo, is_private)
 
-    def check_text(label: str, text: str, *, secrets_check: bool = True) -> None:
-        if secrets_check and _has_secret(text):
-            raise reject(f"refusing to publish secret material in {label}")
-        if check_private and _has_private_repo_ref(text):
-            raise reject(
-                f"refusing to publish private (-personal) reference in {label} to public repository {gh_repo}"
-            )
+    def check_text(label: str, text: str, *, surface: str, secrets_check: bool = True) -> None:
+        _check_boundary_text(
+            label,
+            text,
+            gh_repo=gh_repo,
+            check_private=check_private,
+            surface=surface,
+            failure_stage="boundary_check",
+            secrets_check=secrets_check,
+        )
 
-    check_text("item id", item_id, secrets_check=False)
-    check_text("branch prefix", branch_prefix, secrets_check=False)
-    for label, content in (("branch name", branch), ("PR title", pr_title), ("PR body", pr_body)):
-        check_text(label, content)
+    check_text("item id", item_id, surface="item_id")
+    check_text("branch prefix", branch_prefix, surface="branch_prefix")
+    for label, content, surface in (
+        ("branch name", branch, "branch_name"),
+        ("PR title", pr_title, "pr_title"),
+        ("PR body", pr_body, "pr_body"),
+    ):
+        check_text(label, content, surface=surface)
 
     seen_entries: set[tuple[str, str, str, str, str, bool]] = set()
     for commit in commits:
         _check_active(custody)
         raw_commit = _read_git_object(repo, "commit", commit)
         if _blob_matches(raw_commit, _has_secret):
-            raise reject("refusing to publish secret material in commit object")
+            raise reject(
+                "refusing to publish secret material in commit object",
+                rule="secret_material",
+                surface="commit_object",
+            )
         if check_private and _blob_matches(raw_commit, _has_private_repo_ref):
             raise reject(
-                f"refusing to publish private (-personal) reference in commit object to public repository {gh_repo}"
+                f"refusing to publish private ({_PRIVATE_REPO_SUFFIX}) reference in commit object to public repository {gh_repo}",
+                rule="private_repo_ref",
+                surface="commit_object",
             )
         raw = _git("-C", repo, "diff-tree", "--no-commit-id", "--root", "-r", "-t", "-m", "-z", "--no-renames", commit)
         parts = [p for p in raw.split("\0") if p] if raw else []
         if len(parts) % 2 != 0:
-            raise reject("could not inspect commit tree entries for publication boundary check")
+            raise reject(
+                "could not inspect commit tree entries for publication boundary check",
+                rule="uninspectable_commit",
+                surface="commit_object",
+            )
         for meta, rel_path in zip(parts[::2], parts[1::2]):
-            check_text("file path", rel_path)
+            check_text("file path", rel_path, surface="file_path")
             fields = meta.lstrip(":").split()
             if len(fields) < 5:
-                raise reject("could not inspect commit tree entries for publication boundary check")
+                raise reject(
+                    "could not inspect commit tree entries for publication boundary check",
+                    rule="uninspectable_commit",
+                    surface="commit_object",
+                )
             old_mode, new_mode, old_sha, new_sha, status = fields[0], fields[1], fields[2], fields[3], fields[4]
             if new_mode in ("040000", "160000") or not new_sha.strip("0"):
                 continue
@@ -2155,7 +2355,11 @@ def _check_publication_boundaries(
             _check_active(custody)
             blob = _read_git_object(repo, "blob", new_sha)
             if _is_lfs_pointer(blob):
-                raise reject("refusing to publish Git LFS pointer without verified LFS object upload")
+                raise reject(
+                    "refusing to publish Git LFS pointer without verified LFS object upload",
+                    rule="lfs_pointer",
+                    surface="blob",
+                )
             if _blob_introduces_pattern(
                 repo,
                 pattern=SECRET_RE,
@@ -2166,7 +2370,11 @@ def _check_publication_boundaries(
                 status=status,
                 new_blob=blob,
             ):
-                raise reject("refusing to publish secret material in blob content")
+                raise reject(
+                    "refusing to publish secret material in blob content",
+                    rule="secret_material",
+                    surface="blob",
+                )
             if check_private:
                 if _blob_introduces_pattern(
                     repo,
@@ -2179,18 +2387,25 @@ def _check_publication_boundaries(
                     new_blob=blob,
                 ):
                     raise reject(
-                        f"refusing to publish private (-personal) reference in blob content to public repository {gh_repo}"
+                        f"refusing to publish private ({_PRIVATE_REPO_SUFFIX}) reference in blob content to public repository {gh_repo}",
+                        rule="private_repo_ref",
+                        surface="blob",
                     )
                 if not _is_inspectable_public_blob(blob, allow_sparse_controls=allow_sparse_controls):
                     raise reject(
-                        f"refusing to auto-publish opaque or unsupported-encoding blob ({rel_path}) to public repository {gh_repo}"
+                        f"refusing to auto-publish opaque or unsupported-encoding blob ({rel_path}) to public repository {gh_repo}",
+                        rule="opaque_blob",
+                        surface="blob",
                     )
 
 
 def _preflight_auto_pr(
-    cfg: WorkerConfig, route: Route, custody: subprocess.Popen | None,
+    cfg: WorkerConfig,
+    route: Route,
+    custody: subprocess.Popen | None,
+    item: dict | None = None,
 ) -> tuple[str, str, str, bool]:
-    """Verify canonical auto-PR target, auth, base ancestry, and remote pushability within ``PREFLIGHT_TIMEOUT_S``."""
+    """Verify canonical auto-PR target, auth, static metadata boundaries, base ancestry, and remote pushability within ``PREFLIGHT_TIMEOUT_S``."""
     deadline = time.monotonic() + PREFLIGHT_TIMEOUT_S
 
     def remaining(stage: str) -> float:
@@ -2220,6 +2435,15 @@ def _preflight_auto_pr(
             failure_stage="preflight_repo",
             check_writable=True,
         )
+        _check_static_metadata_boundaries(
+            cfg,
+            route,
+            item,
+            gh_repo,
+            push_url,
+            is_private=is_private,
+            failure_stage="preflight_boundary",
+        )
     except _InvalidPushTarget as exc:
         raise Refused(
             str(exc),
@@ -2237,6 +2461,8 @@ def _preflight_auto_pr(
             failure_stage=stage,
             exit_code=exc.exit_code,
             error_class=exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage=stage, tool=tool),
+            boundary_rule=exc.boundary_rule,
+            boundary_surface=exc.boundary_surface,
         ) from exc
 
     repo = str(route.repo_path)
@@ -2437,22 +2663,32 @@ def _build_pr_metadata(
     attempt_marker: str,
 ) -> tuple[str, str]:
     raw_approvals = [str(entry) for entry in gate.get("approvals", ())]
-    if any(
-        "\0" in val
-        for val in (item["id"], str(item.get("title") or ""), branch, base_branch, gh_repo, push_url, *raw_approvals)
-    ):
-        raise WorkerError(
-            "refusing to open PR with embedded NUL character in PR metadata",
-            failure_stage="boundary_check",
-            error_class="boundary_violation",
-        )
+    nul_fields: tuple[tuple[str, str], ...] = (
+        ("item_id", str(item["id"])),
+        ("pr_title", str(item.get("title") or "")),
+        ("branch_name", branch),
+        ("pr_metadata", base_branch),
+        ("pr_metadata", gh_repo),
+        ("pr_metadata", push_url),
+        ("pr_body", cfg.actor),
+        *(("pr_metadata", val) for val in raw_approvals),
+    )
+    for surface, val in nul_fields:
+        if "\0" in val:
+            raise _boundary_error(
+                "refusing to open PR with embedded NUL character in PR metadata",
+                rule="invalid_metadata",
+                surface=surface,
+                failure_stage="boundary_check",
+            )
     if len(raw_approvals) > 20 or any(len(val) > 200 for val in raw_approvals):
-        raise WorkerError(
+        raise _boundary_error(
             "refusing to open PR with oversized reviewer metadata",
+            rule="invalid_metadata",
+            surface="pr_metadata",
             failure_stage="boundary_check",
-            error_class="boundary_violation",
         )
-    pr_title = redact(item["title"]).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
+    pr_title = _format_pr_title(item)
     approvals = [redact(val).strip() for val in raw_approvals if val.strip()]
     body_lines = [
         f"[Agent · AI] Opened automatically by autonomous worker (`{redact(cfg.actor)}`) after passing independent review.",
@@ -2465,11 +2701,19 @@ def _build_pr_metadata(
         body_lines.append(f"- Independent review approvals: {', '.join(approvals)}")
     body_lines.append(attempt_marker)
     pr_body = "\n".join(body_lines)
-    if "\0" in pr_title or "\0" in pr_body or len(pr_body) > 4000:
-        raise WorkerError(
+    if "\0" in pr_title:
+        raise _boundary_error(
             "refusing to open PR with invalid or oversized PR body",
+            rule="invalid_metadata",
+            surface="pr_title",
             failure_stage="boundary_check",
-            error_class="boundary_violation",
+        )
+    if "\0" in pr_body or len(pr_body) > 4000:
+        raise _boundary_error(
+            "refusing to open PR with invalid or oversized PR body",
+            rule="invalid_metadata",
+            surface="pr_body",
+            failure_stage="boundary_check",
         )
     return pr_title, pr_body
 
@@ -3190,10 +3434,16 @@ def _record_pr_failure(
     error_class = getattr(exc, "error_class", None) or _classify_pr_error(
         detail, exit_code=exit_code, stage=stage,
     )
+    boundary_rule = getattr(exc, "boundary_rule", None)
+    boundary_surface = getattr(exc, "boundary_surface", None)
     record["pr_error"] = detail
     record["failure_stage"] = stage
     record["exit_code"] = exit_code
     record["error_class"] = error_class
+    if isinstance(boundary_rule, str) and boundary_rule in BOUNDARY_RULES:
+        record["boundary_rule"] = boundary_rule
+    if isinstance(boundary_surface, str) and boundary_surface in BOUNDARY_SURFACES:
+        record["boundary_surface"] = boundary_surface
     if saved:
         record["branch"] = saved
         record["branch_ref"] = f"refs/heads/{saved}"
@@ -3271,7 +3521,7 @@ def _work_item(
     if route.auto_pr:
         preflight_started = time.monotonic()
         try:
-            expected_target = _preflight_auto_pr(cfg, route, custody)
+            expected_target = _preflight_auto_pr(cfg, route, custody, item=item)
         except _PreflightFailed as exc:
             detail = _record_pr_failure(record, exc, default_stage="preflight_remote")
             return "pr_failed", f"AUTO_PR_PREFLIGHT_FAILED: {detail}"
@@ -3399,6 +3649,44 @@ def _work_item(
             repo = str(route.repo_path)
             head = initial_head
             early = branch_moved(repo, saved, head)
+
+            def check_local_boundaries(saved_branch: str, review_head: str) -> tuple[str, str] | None:
+                if not route.auto_pr or expected_target is None:
+                    return None
+                push_url, gh_repo, _repo_id, is_private = expected_target
+                check_started = time.monotonic()
+                try:
+                    pr_title, pr_body = _build_pr_metadata(
+                        cfg, item, saved_branch, "", gh_repo, push_url, review_head, {}, "",
+                    )
+                    _check_publication_boundaries(
+                        repo,
+                        gh_repo,
+                        is_private=is_private,
+                        base=base,
+                        head=review_head,
+                        item_id=item_id,
+                        branch_prefix=route.branch_prefix,
+                        branch=saved_branch,
+                        pr_title=pr_title,
+                        pr_body=pr_body,
+                        custody=custody,
+                    )
+                except (WorkerError, OSError, subprocess.SubprocessError) as exc:
+                    detail = _record_pr_failure(
+                        record,
+                        exc,
+                        default_stage="boundary_check",
+                        saved=saved_branch,
+                        pushed=False,
+                    )
+                    return "pr_failed", f"AUTO_PR_FAILED: {saved_branch} at {review_head}: {detail}"
+                finally:
+                    phases["pr_step_s"] += max(0.0, time.monotonic() - check_started)
+                return None
+
+            if early is None:
+                early = check_local_boundaries(saved, head)
             if early is None:
                 state = _commit_state(repo, head, item_id)
                 review_rounds: list[dict] = record.setdefault("review_rounds", [])
@@ -3499,6 +3787,9 @@ def _work_item(
                         head = retry_head
                     finally:
                         phases["retry_turns_s"] += max(0.0, time.monotonic() - retry_started)
+                    early = check_local_boundaries(saved, head)
+                    if early is not None:
+                        break
                     gate = evaluate_review(head, retries_used + 1)
     finally:
         try:

@@ -1,6 +1,7 @@
 """Scoped autonomous Beads worker: config safety, settlement honesty, and cleanup."""
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import os
@@ -1670,15 +1671,24 @@ else:
                 check(f"worker/bin-{label}", sha)
         # NUL & oversized reviewer metadata rejected before PR create.
         cfg = load_worker_config(self.config(gh_bin=str(self.gh)))
-        with self.assertRaisesRegex(WorkerError, "embedded NUL"):
+        with self.assertRaisesRegex(WorkerError, "embedded NUL") as nul_ctx:
             worker._build_pr_metadata(cfg, {"id": "demo-1", "title": "bad\0title"}, "b", "main", "github.com/a/b", "u", "a" * 40, {}, "m")
-        with self.assertRaisesRegex(WorkerError, "oversized reviewer"):
+        self.assertEqual((nul_ctx.exception.boundary_rule, nul_ctx.exception.boundary_surface), ("invalid_metadata", "pr_title"))
+        with self.assertRaisesRegex(WorkerError, "oversized reviewer") as ov_ctx:
             worker._build_pr_metadata(cfg, {"id": "demo-1", "title": "ok"}, "b", "main", "github.com/a/b", "u", "a" * 40, {"approvals": ["x" * 201]}, "m")
-        # End-to-end integration: committed secret, private ref on public repo, and public repo named *-personal
-        # all block before git push / gh pr create, keep the local branch, and never leak secrets to feed or tracker.
+        self.assertEqual((ov_ctx.exception.boundary_rule, ov_ctx.exception.boundary_surface), ("invalid_metadata", "pr_metadata"))
+        # End-to-end integration: committed secret fails fast after save before review_gate while keeping the local branch;
+        # static private metadata in title/id on public repos fails fast in preflight before starting an ACP turn;
+        # none push to origin, none leak secrets to feed or tracker, and private ids never reach ls-remote.
         origin = self.add_bare_origin()
         route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
         secret_tok = "ghp_e2esecret1234567890abcdef"
+        expected_boundary_meta = {
+            "committed secret": ("boundary_check", "secret_material", "blob", True),
+            "private ref on public repo": ("preflight_boundary", "private_repo_ref", "pr_title", False),
+            "public repo ending in " + "-" + "personal": ("preflight_boundary", "private_repo_ref", "pr_title", False),
+            "private branch prefix never sent in ls-remote": ("preflight_boundary", "private_repo_ref", "item_id", False),
+        }
         for label, item, shell, slug, repo_ov, expected_err in (
             ("committed secret", {"title": "Clean"}, f"echo '{secret_tok}' > sec.txt && git add sec.txt && git commit -qm s",
              "github.com/example/project", {}, "secret material"),
@@ -1692,6 +1702,7 @@ else:
              "echo ok > ok.txt && git add ok.txt && git commit -qm ok",
              "github.com/example/public-repo", {}, "private (-personal)"),
         ):
+            exp_stage, exp_rule, exp_surface, exp_prompted = expected_boundary_meta[label]
             with self.subTest(label):
                 self.queue(item)
                 self.behave(shell=shell, reply="Done.")
@@ -1704,11 +1715,22 @@ else:
                     return real_run(argv, **kwargs)
                 with self.patch_origin_slug(origin, slug), mock.patch.object(worker, "_run_interruptible", side_effect=spy_run):
                     record = self.run_once(gh_bin=str(self.gh), route=route)
-                self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+                self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("pr_failed", "blocked", exp_prompted))
                 self.assertIn(expected_err, record["pr_error"])
-                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+                self.assertEqual(
+                    (record["failure_stage"], record["error_class"], record["boundary_rule"], record["boundary_surface"]),
+                    (exp_stage, "boundary_violation", exp_rule, exp_surface),
+                )
+                self.assertEqual(record["review_rounds"], [])
+                self.assertEqual(record["review_gate_s"], 0.0)
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"]])
                 self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
-                self.assertTrue(git(self.repo, "rev-parse", "--verify", f"refs/heads/{record['branch']}"))
+                if exp_prompted:
+                    self.assertFalse(record["branch_pushed"])
+                    self.assertTrue(git(self.repo, "rev-parse", "--verify", f"refs/heads/{record['branch']}"))
+                else:
+                    self.assertNotIn("branch", record)
+                    self.assertFalse((self.home / "seen-0.json").exists())
                 if "branch prefix" in label:
                     self.assertFalse(any("ops-personal" in arg for argv in seen_git_argvs for arg in argv))
         persisted = self.feed.read_text() + (self.root / "tracker.json").read_text()
@@ -2787,6 +2809,198 @@ print(json.dumps({{"reviews": [
                     (feed_rec["failure_stage"], feed_rec["exit_code"], feed_rec["error_class"]),
                     ("git_push", None, "timeout"),
                 )
+        self.assert_clean()
+
+    def test_auto_pr_preflight_rejects_static_metadata_boundaries_before_turn(self) -> None:
+        origin = self.add_bare_origin()
+        base_route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        priv_suffix = "-" + "personal"
+        priv_slug = f"ops{priv_suffix}"
+        secret_id = "ghp_" + "staticpreflight1234567890"
+        cases = (
+            ("private item_id", {"id": priv_slug, "title": "Clean"}, base_route, "private_repo_ref", "item_id"),
+            ("secret item_id", {"id": secret_id, "title": "Clean"}, base_route, "secret_material", "item_id"),
+            ("private pr_title", {"id": "demo-title", "title": f"Sync acme/{priv_slug}"}, base_route, "private_repo_ref", "pr_title"),
+            ("nul pr_title", {"id": "demo-nul", "title": "bad\0title"}, base_route, "invalid_metadata", "pr_title"),
+            (
+                "private branch_prefix",
+                {"id": "demo-pfx", "title": "Clean"},
+                f'branch_prefix = "{priv_slug}/"\n' + base_route,
+                "private_repo_ref",
+                "branch_prefix",
+            ),
+            (
+                "split branch_prefix+item_id private suffix",
+                {"id": "personal", "title": "Clean"},
+                'branch_prefix = "worker-"\n' + base_route,
+                "private_repo_ref",
+                "branch_name",
+            ),
+        )
+        for label, item, route_cfg, exp_rule, exp_surface in cases:
+            with self.subTest(label):
+                self.queue(item)
+                self.behave(shell="echo nope > nope.txt && git add nope.txt && git commit -qm nope", reply="Done.")
+                self.gh_state()
+                with self.patch_origin_slug(origin, "github.com/example/public-repo"):
+                    record = self.run_once(gh_bin=str(self.gh), route=route_cfg)
+                self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("pr_failed", "blocked", False))
+                self.assertEqual(
+                    (record["failure_stage"], record["error_class"], record["boundary_rule"], record["boundary_surface"]),
+                    ("preflight_boundary", "boundary_violation", exp_rule, exp_surface),
+                )
+                self.assertIn(record["boundary_rule"], worker.BOUNDARY_RULES)
+                self.assertIn(record["boundary_surface"], worker.BOUNDARY_SURFACES)
+                self.assertEqual((record["initial_turn_s"], record["review_gate_s"]), (0.0, 0.0))
+                self.assertEqual(record["review_rounds"], [])
+                self.assertFalse((self.home / "seen-0.json").exists(), "ACP turn must not start after static boundary preflight failure")
+                feed_rec = json.loads(self.feed.read_text().splitlines()[-1])
+                self.assertEqual(
+                    (feed_rec["failure_stage"], feed_rec["error_class"], feed_rec["boundary_rule"], feed_rec["boundary_surface"]),
+                    ("preflight_boundary", "boundary_violation", exp_rule, exp_surface),
+                )
+
+        # Positive control: a private repo with the private suffix allows private metadata and completes end-to-end.
+        self.queue({"id": f"{priv_slug}-ok", "title": f"Sync acme/{priv_slug}"})
+        self.behave(shell="echo ok > ok.txt && git add ok.txt && git commit -qm ok", reply="Done.")
+        self.gh_state(
+            repo_view={"isPrivate": True},
+            create_output=f"https://github.com/example/{priv_slug}/pull/7\n",
+        )
+        with self.patch_origin_slug(origin, f"github.com/example/{priv_slug}"):
+            ok_rec = self.run_once(gh_bin=str(self.gh), route=base_route)
+        self.assertEqual((ok_rec["outcome"], ok_rec["settled"]), ("resolved", True))
+        self.assertNotIn("boundary_rule", ok_rec)
+        self.assertNotIn("boundary_surface", ok_rec)
+        persisted = self.feed.read_text() + (self.root / "tracker.json").read_text()
+        self.assertNotIn(secret_id, persisted)
+        self.assert_clean()
+
+    def test_auto_pr_local_boundary_check_fails_fast_before_review_gate(self) -> None:
+        origin = self.add_bare_origin()
+        priv_slug = "ops" + "-" + "personal"
+        local_secret = "ghp_" + "localcheck1234567890abcd"
+        review_sentinel = self.root / "review-ran.flag"
+        fail_if_reviewed = (
+            f"from pathlib import Path\nPath({str(review_sentinel)!r}).write_text('ran')\n"
+            + APPROVE_ALL
+        )
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(fail_if_reviewed)
+        lfs_ptr = (
+            "version https://git-lfs.github.com/spec/v1\\n"
+            "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\\n"
+            "size 123\\n"
+        )
+        cases = (
+            ("secret in blob", f"echo 'tok={local_secret}' > s.txt && git add s.txt && git commit -qm s",
+             None, "secret_material", "blob"),
+            ("private ref in blob", f"echo 'see org/{priv_slug}' > p.txt && git add p.txt && git commit -qm p",
+             None, "private_repo_ref", "blob"),
+            ("private ref in file path", f"mkdir -p {priv_slug} && echo ok > {priv_slug}/a.txt && git add {priv_slug}/a.txt && git commit -qm p",
+             None, "private_repo_ref", "file_path"),
+            ("private ref in commit message", f"echo ok > m.txt && git add m.txt && git commit -qm 'from acme/{priv_slug}'",
+             None, "private_repo_ref", "commit_object"),
+            ("opaque binary blob", f"{sys.executable} -c \"from pathlib import Path; Path('img.png').write_bytes(b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR')\" && git add img.png && git commit -qm b",
+             None, "opaque_blob", "blob"),
+            ("lfs pointer blob", f"printf '{lfs_ptr}' > asset.bin && git add asset.bin && git commit -qm lfs",
+             None, "lfs_pointer", "blob"),
+            ("oversized blob", f"{sys.executable} -c \"from pathlib import Path; Path('big.txt').write_text('x' * 600)\" && git add big.txt && git commit -qm big",
+             512, "oversized_blob", "blob"),
+            ("oversized commit object", "echo ok > c.txt && git add c.txt && git commit -qm ok",
+             32, "oversized_blob", "commit_object"),
+        )
+        for label, shell, max_bytes, exp_rule, exp_surface in cases:
+            with self.subTest(label):
+                review_sentinel.unlink(missing_ok=True)
+                self.queue({"title": f"Local check {label}"})
+                self.behave(shell=shell, reply="Done.")
+                self.gh_state()
+                ctx = (
+                    mock.patch.object(worker, "MAX_PUBLIC_BLOB_BYTES", max_bytes)
+                    if max_bytes is not None
+                    else contextlib.nullcontext()
+                )
+                with self.patch_origin_slug(origin, "github.com/example/public-repo"), ctx:
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertFalse(review_sentinel.exists(), "review_gate must not run after local boundary violation")
+                self.assertEqual((record["outcome"], record["item_state"], record["prompted"]), ("pr_failed", "blocked", True))
+                self.assertEqual(
+                    (record["failure_stage"], record["error_class"], record["boundary_rule"], record["boundary_surface"]),
+                    ("boundary_check", "boundary_violation", exp_rule, exp_surface),
+                )
+                self.assertFalse(record["branch_pushed"])
+                self.assertEqual(record["review_rounds"], [])
+                self.assertEqual(record["review_gate_s"], 0.0)
+                self.assertTrue(git(self.repo, "rev-parse", "--verify", f"refs/heads/{record['branch']}"))
+                self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
+                feed_rec = json.loads(self.feed.read_text().splitlines()[-1])
+                self.assertEqual(
+                    (feed_rec["failure_stage"], feed_rec["error_class"], feed_rec["boundary_rule"], feed_rec["boundary_surface"], feed_rec["branch_pushed"]),
+                    ("boundary_check", "boundary_violation", exp_rule, exp_surface, False),
+                )
+
+        # Retry turn introducing a boundary violation also fails before round 2 review_gate runs.
+        review_calls = self.root / "review-calls.txt"
+        reject_body = (
+            "from pathlib import Path\n"
+            f"p = Path({str(review_calls)!r})\n"
+            "p.write_text((p.read_text() if p.exists() else '') + 'call\\n')\n"
+            + (REVIEWS % '[("rev-a", "fam-a", head, "request_changes"), ("rev-b", "fam-b", head, "approve")]')
+        )
+        retry_route = "resolve_on_complete = true\nmax_review_retries = 2\nauto_pr = true\n" + self.reviewer(reject_body)
+        self.queue({"title": "Retry boundary fail fast"})
+        self.behave(turns=[
+            {"shell": "echo v1 > f.txt && git add f.txt && git commit -qm v1", "reply": "v1"},
+            {"shell": f"echo 'org/{priv_slug}' > f.txt && git add f.txt && git commit -qm v2", "reply": "v2"},
+        ])
+        self.gh_state()
+        with self.patch_origin_slug(origin, "github.com/example/public-repo"):
+            retry_rec = self.run_once(gh_bin=str(self.gh), route=retry_route)
+        self.assertEqual(len(review_calls.read_text().splitlines()), 1, "round 2 review_gate must not run")
+        self.assertEqual((retry_rec["outcome"], retry_rec["item_state"]), ("pr_failed", "blocked"))
+        self.assertEqual(
+            (retry_rec["failure_stage"], retry_rec["error_class"], retry_rec["boundary_rule"], retry_rec["boundary_surface"]),
+            ("boundary_check", "boundary_violation", "private_repo_ref", "blob"),
+        )
+        self.assertEqual(len(retry_rec["review_rounds"]), 1)
+        self.assertFalse(retry_rec["branch_pushed"])
+        self.assert_clean()
+
+    def test_auto_pr_pre_push_boundary_recheck_catches_post_review_metadata(self) -> None:
+        origin = self.add_bare_origin()
+        priv_reviewer = "rev-ops" + "-" + "personal"
+        cases = (
+            (
+                "private ref in reviewer approval enters PR body after review_gate",
+                REVIEWS % f'[({priv_reviewer!r}, "fam-a", head, "approve"), ("rev-b", "fam-b", head, "approve")]',
+                "private_repo_ref",
+                "pr_body",
+            ),
+            (
+                "oversized reviewer approval metadata enters after review_gate",
+                REVIEWS % f'[("{"x" * 201}", "fam-a", head, "approve"), ("rev-b", "fam-b", head, "approve")]',
+                "invalid_metadata",
+                "pr_metadata",
+            ),
+        )
+        for label, reviewer_body, exp_rule, exp_surface in cases:
+            with self.subTest(label):
+                route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(reviewer_body)
+                self.queue({"title": f"Post-review recheck {label}"})
+                self.behave(shell="echo clean > clean.txt && git add clean.txt && git commit -qm clean", reply="Done.")
+                self.gh_state()
+                with self.patch_origin_slug(origin, "github.com/example/public-repo"):
+                    record = self.run_once(gh_bin=str(self.gh), route=route)
+                self.assertEqual((record["outcome"], record["item_state"]), ("pr_failed", "blocked"))
+                self.assertEqual(len(record["review_rounds"]), 1)
+                self.assertEqual(record["review_rounds"][0]["verdict"], "approved")
+                self.assertEqual(
+                    (record["failure_stage"], record["error_class"], record["boundary_rule"], record["boundary_surface"]),
+                    ("boundary_check", "boundary_violation", exp_rule, exp_surface),
+                )
+                self.assertFalse(record["branch_pushed"])
+                self.assertEqual([c[:2] for c in self.gh_calls()], [["repo", "view"], ["repo", "view"]])
+                self.assertEqual(git(origin, "branch", "--format=%(refname:short)"), "main")
         self.assert_clean()
 
 
