@@ -392,6 +392,101 @@ class TestReviewAndBridges(unittest.TestCase):
         self.assertNotIn("secret-priv", body)
         self.assertIn("v1.2.3", body)
 
+    def _make_verify_fixture(self) -> tuple[dict, dict]:
+        cfg = {
+            "project": "demo",
+            "channels": {"releases": "C_REL"},
+            "roles": {"merge_gate": "release-shepherd", "github_author_label": "Release Shepherd · AI"},
+            "repos": [{"name": "org/app", "public": True}],
+        }
+        state = {
+            "verified_releases": {},
+            "merged_prs": {
+                "org/app#10": {
+                    "repo": "org/app",
+                    "url": "https://github.com/org/app/pull/10",
+                    "source": {"kind": "github_issue", "repo": "org/app", "number": 100},
+                },
+                "org/app#11": {
+                    "repo": "org/app",
+                    "url": "https://github.com/org/app/pull/11",
+                    "source": {"kind": "slack", "channel": "C_SRC", "thread_ts": "1700.1"},
+                },
+            },
+        }
+        return cfg, state
+
+    def test_verify_and_closeout_unset_verify_cmd_is_unverified(self) -> None:
+        for raw_vcmd in (None, "", "   ", [], [""]):
+            cfg, state = self._make_verify_fixture()
+            if raw_vcmd is not None:
+                cfg["verify_cmd"] = raw_vcmd
+            slack_posts: list[tuple[tuple, dict]] = []
+            with mock.patch("agent_pack.bridges.run_cmd") as mock_run, \
+                 mock.patch("agent_pack.bridges.post_slack", side_effect=lambda *a, **kw: slack_posts.append((a, kw)) or {"ok": True}):
+                dry_actions = _verify_and_closeout(cfg, state, "v1.0.0", ["org/app#10", "org/app#11"], dry_run=True)
+                actions = _verify_and_closeout(cfg, state, "v1.0.0", ["org/app#10", "org/app#11"], dry_run=False)
+            self.assertEqual([a["verdict"] for a in dry_actions], ["UNVERIFIED", "UNVERIFIED"])
+            self.assertEqual([a["verdict"] for a in actions], ["UNVERIFIED", "UNVERIFIED"])
+            mock_run.assert_not_called()
+            self.assertNotIn("v1.0.0", state["verified_releases"])
+            self.assertEqual(state["merged_prs"]["org/app#10"]["release_verified"], "UNVERIFIED")
+            self.assertEqual(state["merged_prs"]["org/app#11"]["release_verified"], "UNVERIFIED")
+            self.assertEqual([args[2] for args, _ in slack_posts], ["releases", "releases"])
+            for args, _ in slack_posts:
+                self.assertIn("**UNVERIFIED**", args[3])
+                self.assertNotIn("PASS", args[3])
+
+    def test_verify_and_closeout_passing_and_failing_verify_cmd(self) -> None:
+        # Prior UNVERIFIED run (when verify_cmd was unset) must not block later verification
+        base_cfg, pass_state = self._make_verify_fixture()
+        with mock.patch("agent_pack.bridges.run_cmd") as mock_run_unset, \
+             mock.patch("agent_pack.bridges.post_slack", return_value={"ok": True}):
+            _verify_and_closeout(base_cfg, pass_state, "v2.0.0", ["org/app#10"], dry_run=False)
+        mock_run_unset.assert_not_called()
+        self.assertNotIn("v2.0.0", pass_state["verified_releases"])
+
+        pass_cfg = {**base_cfg, "verify_cmd": "pytest -q tests/smoke.py"}
+        with mock.patch("agent_pack.bridges.run_cmd") as mock_run_dry, \
+             mock.patch("agent_pack.bridges.post_slack", return_value={"ok": True}):
+            dry_set = _verify_and_closeout(pass_cfg, pass_state, "v2.0.0", ["org/app#10"], dry_run=True)
+        self.assertEqual([a["verdict"] for a in dry_set], ["DRY_RUN_PASS"])
+        mock_run_dry.assert_not_called()
+        self.assertNotIn("v2.0.0", pass_state["verified_releases"])
+
+        ran_cmds: list[list[str]] = []
+        slack_posts_pass: list[tuple[tuple, dict]] = []
+        with mock.patch("agent_pack.bridges.run_cmd", side_effect=lambda cmd, **kw: (ran_cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr=""))[1]), \
+             mock.patch("agent_pack.bridges.post_slack", side_effect=lambda *a, **kw: slack_posts_pass.append((a, kw)) or {"ok": True}):
+            pass_actions = _verify_and_closeout(pass_cfg, pass_state, "v2.0.0", ["org/app#10", "org/app#11"], dry_run=False)
+        self.assertEqual([a["verdict"] for a in pass_actions], ["PASS", "PASS"])
+        self.assertEqual(ran_cmds[0], ["pytest", "-q", "tests/smoke.py"])
+        self.assertEqual(len(ran_cmds), 2)
+        self.assertEqual(ran_cmds[1][:4], ["gh", "issue", "comment", "100"])
+        self.assertIn("verified (`PASS`)", ran_cmds[1][ran_cmds[1].index("--body") + 1])
+        self.assertEqual(pass_state["verified_releases"]["v2.0.0"]["verdict"], "PASS")
+        self.assertEqual(pass_state["merged_prs"]["org/app#10"]["release_verified"], "PASS")
+        self.assertEqual([args[2] for args, _ in slack_posts_pass], ["releases", "C_SRC"])
+        self.assertIn("**PASS**", slack_posts_pass[0][0][3])
+        self.assertIn("verified (`PASS`)", slack_posts_pass[1][0][3])
+        self.assertEqual(slack_posts_pass[1][1].get("thread_ts"), "1700.1")
+
+        # Failing verify_cmd records FAIL(rc=N), caches it, and posts no verified(PASS) closeout
+        fail_cfg, fail_state = self._make_verify_fixture()
+        fail_cfg["verify_cmd"] = ["./verify.sh", "--strict"]
+        fail_cmds: list[list[str]] = []
+        slack_posts_fail: list[tuple[tuple, dict]] = []
+        with mock.patch("agent_pack.bridges.run_cmd", side_effect=lambda cmd, **kw: (fail_cmds.append(cmd), subprocess.CompletedProcess(cmd, 2, stdout="", stderr="boom"))[1]), \
+             mock.patch("agent_pack.bridges.post_slack", side_effect=lambda *a, **kw: slack_posts_fail.append((a, kw)) or {"ok": True}):
+            fail_actions = _verify_and_closeout(fail_cfg, fail_state, "v3.0.0", ["org/app#10", "org/app#11"], dry_run=False)
+        self.assertEqual([a["verdict"] for a in fail_actions], ["FAIL(rc=2)", "FAIL(rc=2)"])
+        self.assertEqual(fail_cmds, [["./verify.sh", "--strict"]])
+        self.assertEqual(fail_state["verified_releases"]["v3.0.0"]["verdict"], "FAIL(rc=2)")
+        self.assertEqual(fail_state["merged_prs"]["org/app#10"]["release_verified"], "FAIL(rc=2)")
+        self.assertEqual([args[2] for args, _ in slack_posts_fail], ["releases"])
+        self.assertIn("**FAIL(rc=2)**", slack_posts_fail[0][0][3])
+        self.assertNotIn("PASS", slack_posts_fail[0][0][3])
+
     def test_post_slack_omits_redundant_role_prefix_and_release_ops_miner_depth_cap(self) -> None:
         cfg = {"channels": {"intake": "C999"}, "roles": {"intake": "chief-of-staff"}}
         res = post_slack(cfg, "chief-of-staff", "intake", "Queued item demo-1", dry_run=True)
