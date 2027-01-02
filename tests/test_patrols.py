@@ -1088,6 +1088,117 @@ elif args[0] == "add":
             finally:
                 os.umask(old_umask)
 
+    def test_open_investigation_mode_and_docker_ro_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pub_repo = root / "public-app"
+            priv_repo = root / ("vault" + "-personal")
+            core_repo = root / "amplifier-core"
+            _init_git_repo(pub_repo)
+            _init_git_repo(priv_repo)
+            _init_git_repo(core_repo)
+            db_path = root / "beads.json"
+            db_path.write_text(json.dumps({"items": []}), encoding="utf-8")
+            tracker = _make_fake_tracker(root, db_path)
+            env_file = root / "llm.env"
+            env_file.write_text("OPENAI_API_KEY=sk-test-1234567890\n", encoding="utf-8")
+            env_file.chmod(0o600)
+
+            # 1) Invalid investigation_mode, docker without sandbox_image, or mounting amplifier-core fail fast.
+            for label, extra in (
+                ("bad mode", 'investigation_mode = "yolo"\n'),
+                ("docker missing image", 'sandbox = "docker"\n'),
+                ("docker forbidden repo", f'sandbox = "docker"\nsandbox_image = "img:1"\nrepos = [{json.dumps(str(core_repo))}]\n'),
+            ):
+                ov = root / f"bad-{label.replace(' ', '_')}.toml"
+                ov.write_text(f'state_path = {json.dumps(str(root / "st.json"))}\n{extra}', encoding="utf-8")
+                with self.subTest(label), self.assertRaises(PatrolConfigError):
+                    load_patrol_config(BASE_PATROLS_TOML, ov)
+
+            # 2) Open-ended Docker patrol mounts only public watched repos strictly :ro, uses ephemeral /workspace tmpfs,
+            #    skips canned precheck when precheck = "", preserves guardrails (forbidden/depth/cap), and reports mode in status.
+            docker_calls = root / "docker_calls.json"
+            captured_prompt = root / "docker_prompt.txt"
+            reply_obj = {
+                "summary": "Open investigation complete.",
+                "findings": [
+                    {"title": "Skip core", "repo": "microsoft/amplifier-core", "severity": "high", "description": "no", "acceptance": "no"},
+                    {"title": "[Patrol] Recursive", "repo": "public-app", "severity": "low", "description": "no", "acceptance": "no"},
+                    {"title": "Drop unused retry loop", "repo": "public-app", "severity": "medium", "description": "Dead branch in worker", "acceptance": "Tests pass"},
+                    {"title": "Second capped finding", "repo": "public-app", "severity": "low", "description": "extra", "acceptance": "ok"},
+                ],
+            }
+            reply_lit = json.dumps(json.dumps(reply_obj))
+            fake_docker = _write_script(
+                root / "fake-docker.py",
+                f"""
+import json, sys
+from pathlib import Path
+calls_p = Path({str(docker_calls)!r})
+calls = json.loads(calls_p.read_text()) if calls_p.exists() else []
+args = sys.argv[1:]
+calls.append(args)
+calls_p.write_text(json.dumps(calls))
+if args and args[0] == "info":
+    print(json.dumps(["name=rootless"]))
+    sys.exit(0)
+if args and args[0] == "rm":
+    sys.exit(0)
+reply_text = {reply_lit}
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"sessionId": "d1", "modes": {{"currentModeId": "workspace", "availableModes": [{{"id": "workspace"}}]}}}}}}), flush=True)
+    elif m == "session/prompt":
+        Path({str(captured_prompt)!r}).write_text(msg["params"]["prompt"][0]["text"], encoding="utf-8")
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"update": {{"sessionUpdate": "agent_message_chunk", "content": {{"text": reply_text}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        break
+""",
+            )
+            ov = root / "open-docker.toml"
+            ov.write_text(
+                f"""
+project = "demo_council"
+work_tracker_bin = {json.dumps(str(tracker))}
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+max_items_per_run = 1
+
+[[patrols]]
+id = "simplifier-craft"
+investigation_mode = "open"
+precheck = ""
+sandbox = "docker"
+sandbox_image = "patrol-sandbox:v1"
+sandbox_docker_bin = {json.dumps(str(fake_docker))}
+sandbox_env_file = {json.dumps(str(env_file))}
+repos = [{json.dumps(str(pub_repo))}, {json.dumps(str(priv_repo))}]
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, ov)
+            st_row = next(r for r in patrol_status(cfg) if r["id"] == "simplifier-craft")
+            self.assertEqual((st_row["investigation_mode"], st_row["sandbox"]), ("open", "docker"))
+
+            rec = run_patrols(cfg, patrol_id="simplifier-craft", force=True)[0]
+            self.assertEqual((rec["outcome"], rec["investigation_mode"], rec["filed_count"]), ("completed", "open", 1))
+            self.assertEqual({r["reason"] for r in rec["rejected"]}, {"forbidden_repo", "depth_limit", "capped"})
+            calls = json.loads(docker_calls.read_text(encoding="utf-8"))
+            self.assertEqual([c[0] for c in calls], ["info", "run"])
+            run_argv = calls[1]
+            self.assertIn("--tmpfs", run_argv)
+            self.assertIn("/workspace:rw,size=256m", run_argv)
+            self.assertIn(f"{pub_repo.resolve()}:/repos/0-public-app:ro", run_argv)
+            self.assertFalse(any("vault" in a for a in run_argv), "private repo must not be mounted in public mode")
+            prompt_text = captured_prompt.read_text(encoding="utf-8")
+            self.assertIn("Open-ended read-only investigation mode", prompt_text)
+            self.assertIn("/repos/0-public-app", prompt_text)
+            self.assertNotIn("<precheck_output>", prompt_text)
+
 
 if __name__ == "__main__":
     unittest.main()
