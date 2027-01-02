@@ -2141,6 +2141,198 @@ for raw in sys.stdin:
                 self.assertNotIn(tok, cli.output)
             self.assertIn("[redacted]", cli.output)
 
+    def test_trace_precheck_and_public_cli_preserve_unconfirmed_telemetry_without_leaks(self) -> None:
+        from agent_pack.patrols import _PRESERVED_SCHEMA_KEYS
+
+        expected_keys = {
+            "unconfirmed_cause",
+            "unfinished_tool_count",
+            "unfinished_tool_statuses",
+            "trigger_error_class",
+        }
+        self.assertTrue(expected_keys.issubset(_PRESERVED_SCHEMA_KEYS))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompt_sentinel = "RAW_PROMPT_SENTINEL_TRACE_5B1"
+            tok_gh = "ghp" + "_TraceSecretLeak1234567890abcd"
+            tok_sk = "sk" + "-TraceSecretLeak1234567890abcd"
+            priv_ref = "org/vault-" + "pers" + "onal"
+            marker = "SecretCodename99"
+
+            activity = root / "worker-activity.jsonl"
+            activity.write_text(
+                "\n".join([
+                    json.dumps({
+                        "item_id": "u-1",
+                        "route": "packs",
+                        "outcome": "unconfirmed",
+                        "elapsed_s": 49.5,
+                        "initial_turn_s": 48.2,
+                        "review_gate_s": 0.0,
+                        "retry_turns_s": 0.0,
+                        "pr_step_s": 1.3,
+                        "review_retries": 0,
+                        "unconfirmed_cause": "unfinished_tools",
+                        "unfinished_tool_count": 2,
+                        "unfinished_tool_statuses": {"in_progress": 1, "pending": 1},
+                        "reason": f"NEEDS_HUMAN: {prompt_sentinel} {tok_gh} {marker}",
+                        "summary": f"{prompt_sentinel} {tok_sk}",
+                        "title": f"Fix {priv_ref} {marker}",
+                        "ts": "t1",
+                    }),
+                    json.dumps({
+                        "item_id": "u-2",
+                        "route": "packs",
+                        "outcome": "unconfirmed",
+                        "elapsed_s": 51.1,
+                        "initial_turn_s": 49.6,
+                        "review_gate_s": 0.0,
+                        "retry_turns_s": 0.0,
+                        "pr_step_s": 1.5,
+                        "review_retries": 0,
+                        "unconfirmed_cause": "cancel_timeout",
+                        "unfinished_tool_count": 1,
+                        "unfinished_tool_statuses": {"in_progress": 1},
+                        "trigger_error_class": "rpc_error",
+                        "reason": f"NEEDS_HUMAN: {tok_sk}",
+                        "ts": "t2",
+                    }),
+                    json.dumps({
+                        "item_id": "u-3",
+                        "route": "packs",
+                        "outcome": "unconfirmed",
+                        "elapsed_s": 50.4,
+                        "review_retries": 0,
+                        "unconfirmed_cause": "cancel_error",
+                        "unfinished_tool_count": 4,
+                        "unfinished_tool_statuses": {
+                            "in_progress": 1,
+                            f"Bearer {tok_gh}": 2,
+                            priv_ref: 1,
+                            "bad_bool": True,
+                        },
+                        "trigger_error_class": "runtime_exited",
+                        "ts": "t3",
+                    }),
+                    json.dumps({
+                        "item_id": "u-4",
+                        "route": "packs",
+                        "outcome": "unconfirmed",
+                        "elapsed_s": 12.0,
+                        "review_retries": 0,
+                        "unconfirmed_cause": f"invalid {tok_gh} {prompt_sentinel}",
+                        "unfinished_tool_count": True,
+                        "unfinished_tool_statuses": ["not-a-dict"],
+                        "trigger_error_class": f"bad {tok_sk}",
+                        "ts": "t4",
+                    }),
+                    json.dumps({
+                        "item_id": "ok-1",
+                        "route": "packs",
+                        "outcome": "needs_review",
+                        "elapsed_s": 15.0,
+                        "review_retries": 0,
+                        "ts": "t5",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            overlay = root / "overlay.toml"
+            overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+private_markers = [{json.dumps(marker)}]
+
+[[patrols]]
+id = "evolution-lab"
+
+[patrols.precheck_config]
+worker_activity_path = "./worker-activity.jsonl"
+activity_sample = 5
+leak_patterns = ["internal_host_[0-9]+"]
+""",
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+            patrol = next(p for p in cfg.patrols if p.id == "evolution-lab")
+            res = run_trace_precheck(cfg, patrol)
+
+            self.assertEqual(res["recent_worker_outcomes"], {"unconfirmed": 4, "needs_review": 1})
+            events = {e["item_id"]: e for e in res["recent_worker_events"]}
+
+            self.assertEqual(events["u-1"]["unconfirmed_cause"], "unfinished_tools")
+            self.assertEqual(events["u-1"]["unfinished_tool_count"], 2)
+            self.assertEqual(events["u-1"]["unfinished_tool_statuses"], {"in_progress": 1, "pending": 1})
+            self.assertNotIn("trigger_error_class", events["u-1"])
+
+            self.assertEqual(events["u-2"]["unconfirmed_cause"], "cancel_timeout")
+            self.assertEqual(events["u-2"]["unfinished_tool_count"], 1)
+            self.assertEqual(events["u-2"]["unfinished_tool_statuses"], {"in_progress": 1})
+            self.assertEqual(events["u-2"]["trigger_error_class"], "rpc_error")
+
+            self.assertEqual(events["u-3"]["unconfirmed_cause"], "cancel_error")
+            self.assertEqual(events["u-3"]["unfinished_tool_count"], 4)
+            self.assertEqual(events["u-3"]["unfinished_tool_statuses"], {"in_progress": 1, "other": 3})
+            self.assertEqual(events["u-3"]["trigger_error_class"], "runtime_exited")
+
+            for key in expected_keys:
+                self.assertNotIn(key, events["u-4"])
+                self.assertNotIn(key, events["ok-1"])
+
+            raw_res = json.dumps(res)
+            for forbidden in (prompt_sentinel, tok_gh, tok_sk, priv_ref, marker):
+                self.assertNotIn(forbidden, raw_res)
+
+            # Public CLI precheck preserves all 4 schema keys and their public-safe values without leaks.
+            cli = CliRunner().invoke(
+                cli_main,
+                ["patrol", "precheck", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--patrol", "evolution-lab"],
+            )
+            self.assertEqual(cli.exit_code, 0, cli.output)
+            for forbidden in (prompt_sentinel, tok_gh, tok_sk, priv_ref, marker):
+                self.assertNotIn(forbidden, cli.output)
+            cli_events = {e["item_id"]: e for e in json.loads(cli.output)["recent_worker_events"]}
+            self.assertEqual(cli_events["u-1"]["unconfirmed_cause"], "unfinished_tools")
+            self.assertEqual(cli_events["u-1"]["unfinished_tool_count"], 2)
+            self.assertEqual(cli_events["u-1"]["unfinished_tool_statuses"], {"in_progress": 1, "pending": 1})
+            self.assertNotIn("trigger_error_class", cli_events["u-1"])
+            self.assertEqual(cli_events["u-2"]["unconfirmed_cause"], "cancel_timeout")
+            self.assertEqual(cli_events["u-2"]["trigger_error_class"], "rpc_error")
+            self.assertEqual(cli_events["u-3"]["unconfirmed_cause"], "cancel_error")
+            self.assertEqual(cli_events["u-3"]["unfinished_tool_statuses"], {"in_progress": 1, "other": 3})
+            self.assertEqual(cli_events["u-3"]["trigger_error_class"], "runtime_exited")
+
+            # Even if leak_patterns match substrings of those schema key names, _PRESERVED_SCHEMA_KEYS keeps the keys intact.
+            strict_overlay = root / "strict-overlay.toml"
+            strict_overlay.write_text(
+                f"""
+project = "demo_council"
+state_path = {json.dumps(str(root / "state.json"))}
+notify_visibility = "public"
+private_markers = [{json.dumps(marker)}]
+
+[[patrols]]
+id = "evolution-lab"
+
+[patrols.precheck_config]
+worker_activity_path = "./worker-activity.jsonl"
+activity_sample = 5
+leak_patterns = ["error", "tool", "cause"]
+""",
+                encoding="utf-8",
+            )
+            strict_res = run_patrol_precheck(load_patrol_config(BASE_PATROLS_TOML, strict_overlay), patrol_id="evolution-lab")
+            strict_events = {e["item_id"]: e for e in strict_res["evolution-lab"]["recent_worker_events"]}
+            for item_id in ("u-1", "u-2", "u-3"):
+                for key in ("unconfirmed_cause", "unfinished_tool_count", "unfinished_tool_statuses"):
+                    self.assertIn(key, strict_events[item_id])
+            self.assertIn("trigger_error_class", strict_events["u-2"])
+            self.assertIn("trigger_error_class", strict_events["u-3"])
+            self.assertNotIn("trigger_error_class", strict_events["u-1"])
+
 
 if __name__ == "__main__":
     unittest.main()

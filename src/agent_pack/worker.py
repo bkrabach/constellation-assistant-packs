@@ -97,6 +97,35 @@ PR_ERROR_CLASSES = frozenset({
     "timeout", "network_error", "rate_limited", "remote_error", "tool_missing",
     "invalid_response", "git_error", "gh_error", "unknown",
 })
+UNCONFIRMED_CAUSES = frozenset({"unfinished_tools", "cancel_timeout", "cancel_error"})
+ACP_TRIGGER_ERROR_CLASSES = frozenset({
+    "timeout",
+    "runtime_exited",
+    "rpc_error",
+    "stopped",
+    "custody_lost",
+    "io_error",
+    "protocol_error",
+    "worker_error",
+    "unknown",
+})
+_KNOWN_UNFINISHED_TOOL_STATUSES = frozenset({
+    "pending",
+    "in_progress",
+    "running",
+    "queued",
+    "started",
+    "waiting",
+    "cancelled",
+    "canceled",
+    "timeout",
+    "timed_out",
+    "error",
+    "aborted",
+    "paused",
+    "blocked",
+    "unknown",
+})
 _TIMEOUT_EXCEEDED_RE = re.compile(r"exceeded \d+(?:\.\d+)?s\b")
 PR_JSON_FIELDS = (
     "number",
@@ -188,6 +217,23 @@ class SaveFailed(Exception):
 
 class Unconfirmed(Exception):
     """An Amplifier session may still be working in the checkout."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        unconfirmed_cause: str | None = None,
+        unfinished_tool_count: int | None = None,
+        unfinished_tool_statuses: dict[str, int] | None = None,
+        trigger_error_class: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.unconfirmed_cause = unconfirmed_cause
+        self.unfinished_tool_count = unfinished_tool_count
+        self.unfinished_tool_statuses = (
+            dict(unfinished_tool_statuses) if unfinished_tool_statuses is not None else None
+        )
+        self.trigger_error_class = trigger_error_class
 
 
 class _InvalidPushTarget(WorkerError):
@@ -724,6 +770,57 @@ def build_review_fix_prompt(
 # --- ACP turn ---------------------------------------------------------------
 
 
+def _normalize_tool_status(raw: object) -> str:
+    """Map a non-terminal tool status to a bounded, public-safe vocabulary."""
+    if not isinstance(raw, str):
+        return "unknown"
+    cleaned = re.sub(r"[\s-]+", "_", raw.strip().lower())
+    if cleaned == "canceled":
+        return "cancelled"
+    if cleaned in _KNOWN_UNFINISHED_TOOL_STATUSES:
+        return cleaned
+    return "other"
+
+
+def _sanitize_unfinished_tool_statuses(raw: dict[object, object]) -> dict[str, int]:
+    """Return a deterministic, public-safe ``{status: count}`` breakdown."""
+    counts: dict[str, int] = {}
+    for status, count in raw.items():
+        if type(count) is int and count > 0:
+            key = _normalize_tool_status(status)
+            counts[key] = counts.get(key, 0) + count
+    return dict(sorted(counts.items()))
+
+
+def _unfinished_tool_summary(tools: dict[str, object]) -> tuple[int, dict[str, int]]:
+    """Return ``(unfinished_tool_count, unfinished_tool_statuses)`` for non-terminal tool calls."""
+    counts: dict[str, int] = {}
+    running = 0
+    for status in tools.values():
+        if status not in ("completed", "failed"):
+            running += 1
+            key = _normalize_tool_status(status)
+            counts[key] = counts.get(key, 0) + 1
+    return running, dict(sorted(counts.items()))
+
+
+def _classify_acp_trigger_error(exc: BaseException) -> str:
+    """Map a prompt-phase exception that triggered ``session/cancel`` to a public-safe class."""
+    if isinstance(exc, Stopped):
+        return "stopped"
+    if isinstance(exc, CustodyLost):
+        return "custody_lost"
+    if isinstance(exc, WorkerError):
+        if exc.error_class in ACP_TRIGGER_ERROR_CLASSES:
+            return exc.error_class
+        return "worker_error"
+    if isinstance(exc, OSError):
+        return "io_error"
+    if isinstance(exc, (KeyError, AttributeError, TypeError, ValueError)):
+        return "protocol_error"
+    return "unknown"
+
+
 def _custody_lost(custody: subprocess.Popen | None) -> bool:
     """``custody`` exits nonzero when it can no longer renew the hold."""
     return custody is not None and custody.poll() not in (None, 0)
@@ -806,17 +903,19 @@ def run_acp_turn(
                 if interruptible and _custody_lost(custody):
                     raise CustodyLost
                 if time.monotonic() >= until:
-                    raise WorkerError(f"turn exceeded {cfg.turn_timeout_s:g}s during {method}")
+                    timeout_s = CANCEL_WAIT_S if method == "session/cancel" else cfg.turn_timeout_s
+                    raise WorkerError(f"turn exceeded {timeout_s:g}s during {method}", error_class="timeout")
                 try:
                     line = lines.get(timeout=0.2)
                 except queue.Empty:
                     continue
                 if not line:
+                    lines.put("")
                     if interruptible and _STOP.is_set():
                         raise Stopped
                     errors.seek(0)
                     detail = redact(errors.read()[-500:], key).strip()
-                    raise WorkerError(f"runtime exited during {method}: {detail}")
+                    raise WorkerError(f"runtime exited during {method}: {detail}", error_class="runtime_exited")
                 try:
                     message = json.loads(line)
                 except ValueError:
@@ -825,7 +924,10 @@ def run_acp_turn(
                     if message.get("id") != request_id:
                         continue
                     if "error" in message:
-                        raise WorkerError(f"{method} failed: {redact(json.dumps(message['error']), key)[:500]}")
+                        raise WorkerError(
+                            f"{method} failed: {redact(json.dumps(message['error']), key)[:500]}",
+                            error_class="rpc_error",
+                        )
                     return message.get("result") or {}
                 if message["method"] == "session/update":
                     update = message["params"]["update"]
@@ -856,23 +958,36 @@ def run_acp_turn(
                     else:
                         send({"id": message["id"], "error": {"code": -32601, "message": "not supported"}})
 
-        def require_quiet(session_id: str) -> None:
+        def require_quiet(session_id: str, *, trigger_error_class: str | None = None) -> None:
             """A tool call without a final status may still be writing to the checkout."""
-            running = sum(status not in ("completed", "failed") for status in tools.values())
+            running, statuses = _unfinished_tool_summary(tools)
             if running:
                 raise Unconfirmed(
                     f"Amplifier session {session_id} may still be running "
-                    f"({running} tool call(s) unfinished when its turn ended)"
+                    f"({running} tool call(s) unfinished when its turn ended)",
+                    unconfirmed_cause="unfinished_tools",
+                    unfinished_tool_count=running,
+                    unfinished_tool_statuses=statuses,
+                    trigger_error_class=trigger_error_class,
                 )
 
-        def cancel(session_id: str) -> None:
+        def cancel(session_id: str, *, trigger: BaseException | None = None) -> None:
             """Stop the Amplifier turn; return only once it ended with no tool unfinished."""
+            trigger_class = _classify_acp_trigger_error(trigger) if trigger is not None else None
             try:
                 send({"method": "session/cancel", "params": {"sessionId": session_id}})
                 receive(4, "session/cancel", time.monotonic() + CANCEL_WAIT_S, interruptible=False)
             except (OSError, ValueError, KeyError, AttributeError, TypeError, WorkerError) as exc:
-                raise Unconfirmed(f"Amplifier session {session_id} may still be running ({exc})") from exc
-            require_quiet(session_id)
+                cause = "cancel_timeout" if isinstance(exc, WorkerError) and exc.error_class == "timeout" else "cancel_error"
+                running, statuses = _unfinished_tool_summary(tools)
+                raise Unconfirmed(
+                    f"Amplifier session {session_id} may still be running ({redact(str(exc), key)[:400]})",
+                    unconfirmed_cause=cause,
+                    unfinished_tool_count=running,
+                    unfinished_tool_statuses=statuses,
+                    trigger_error_class=trigger_class,
+                ) from exc
+            require_quiet(session_id, trigger_error_class=trigger_class)
 
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
@@ -891,9 +1006,9 @@ def run_acp_turn(
             progress["prompted"] = True
             try:
                 result = call(4, "session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
-            except Exception:
+            except Exception as exc:
                 if amplifier:
-                    cancel(session_id)  # raises Unconfirmed unless the turn is known to have ended
+                    cancel(session_id, trigger=exc)  # raises Unconfirmed unless the turn is known to have ended
                 raise
             if amplifier:
                 require_quiet(session_id)
@@ -3173,6 +3288,18 @@ def _commit_state(repo: str, rev: str, item_id: str) -> tuple[str, str, bool, st
 _UNSET = object()
 
 
+def _record_unconfirmed_diagnostics(record: dict, exc: Unconfirmed) -> None:
+    """Populate public-safe structured unconfirmed diagnostics on ``record``."""
+    if isinstance(exc.unconfirmed_cause, str) and exc.unconfirmed_cause in UNCONFIRMED_CAUSES:
+        record["unconfirmed_cause"] = exc.unconfirmed_cause
+    if type(exc.unfinished_tool_count) is int and exc.unfinished_tool_count >= 0:
+        record["unfinished_tool_count"] = exc.unfinished_tool_count
+    if isinstance(exc.unfinished_tool_statuses, dict):
+        record["unfinished_tool_statuses"] = _sanitize_unfinished_tool_statuses(exc.unfinished_tool_statuses)
+    if isinstance(exc.trigger_error_class, str) and exc.trigger_error_class in ACP_TRIGGER_ERROR_CLASSES:
+        record["trigger_error_class"] = exc.trigger_error_class
+
+
 def _record_pr_failure(
     record: dict,
     exc: BaseException,
@@ -3622,6 +3749,7 @@ def run_claimed_item(cfg: WorkerConfig, item: dict, failures: dict[str, int] | N
         outcome = "custody_lost"
     except Unconfirmed as exc:
         outcome, reason = "unconfirmed", f"NEEDS_HUMAN: checkout left at {record.get('recovery_path')}. {exc}"
+        _record_unconfirmed_diagnostics(record, exc)
     except Stopped:
         outcome, reason = "interrupted", "worker was stopped"
     except Exception as exc:  # any failure must release the item, never strand it

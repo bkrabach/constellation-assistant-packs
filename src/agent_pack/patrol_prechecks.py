@@ -19,7 +19,14 @@ import subprocess
 import time
 from typing import TYPE_CHECKING, Any
 
-from .worker import PRIVATE_SUFFIX_RE, forbidden_match, redact
+from .worker import (
+    ACP_TRIGGER_ERROR_CLASSES,
+    PRIVATE_SUFFIX_RE,
+    UNCONFIRMED_CAUSES,
+    _sanitize_unfinished_tool_statuses,
+    forbidden_match,
+    redact,
+)
 
 if TYPE_CHECKING:
     from .patrols import PatrolConfig, PatrolSpec
@@ -999,6 +1006,18 @@ def run_trace_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
                     for key in ("failure_stage", "exit_code", "error_class", "branch", "branch_ref", "branch_pushed"):
                         if key in ev:
                             entry[key] = ev.get(key)
+                    raw_cause = ev.get("unconfirmed_cause")
+                    if isinstance(raw_cause, str) and raw_cause in UNCONFIRMED_CAUSES:
+                        entry["unconfirmed_cause"] = raw_cause
+                    raw_count = ev.get("unfinished_tool_count")
+                    if type(raw_count) is int and raw_count >= 0:
+                        entry["unfinished_tool_count"] = raw_count
+                    raw_statuses = ev.get("unfinished_tool_statuses")
+                    if isinstance(raw_statuses, dict):
+                        entry["unfinished_tool_statuses"] = _sanitize_unfinished_tool_statuses(raw_statuses)
+                    raw_trigger = ev.get("trigger_error_class")
+                    if isinstance(raw_trigger, str) and raw_trigger in ACP_TRIGGER_ERROR_CLASSES:
+                        entry["trigger_error_class"] = raw_trigger
                     worker_events.append(entry)
 
     trials: list[dict[str, Any]] = []

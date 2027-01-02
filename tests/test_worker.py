@@ -131,6 +131,13 @@ for line in sys.stdin:
             del result["modes"]
     elif method == "session/cancel":
         (home / "cancelled").touch()
+        if behavior.get("crash_on_cancel"):
+            err_msg = behavior["crash_on_cancel"] if isinstance(behavior["crash_on_cancel"], str) else "cancel exploded"
+            sys.stderr.write(err_msg)
+            sys.exit(9)
+        if behavior.get("cancel_error"):
+            send({"id": prompt_id, "error": {"code": -32000, "message": behavior["cancel_error"]}})
+            continue
         if behavior.get("ignore_cancel"):
             continue
         stream(behavior.get("cancel_stream", []))
@@ -146,6 +153,16 @@ for line in sys.stdin:
         (home / f"seen-{turn_index}.json").write_text(json.dumps(seen_payload))
         if behavior.get("shell"):
             subprocess.run(behavior["shell"], shell=True, cwd=cwd, check=True, capture_output=True)
+        if behavior.get("malformed_update"):
+            prompt_id = message["id"]
+            stream(behavior.get("stream", []))
+            update(sessionUpdate="tool_call")
+            continue
+        if behavior.get("prompt_error"):
+            prompt_id = message["id"]
+            stream(behavior.get("stream", []))
+            send({"id": message["id"], "error": {"code": -32000, "message": behavior["prompt_error"]}})
+            continue
         if behavior.get("hang"):
             stream(behavior.get("stream", []))
             prompt_id = message["id"]
@@ -154,7 +171,8 @@ for line in sys.stdin:
             (home / "sleeping").touch()
             time.sleep(behavior["sleep"])
         if behavior.get("crash"):
-            sys.stderr.write("provider exploded")
+            stream(behavior.get("stream", []))
+            sys.stderr.write(behavior.get("crash_stderr", "provider exploded"))
             sys.exit(7)
         if "stream" in behavior:
             stream(behavior["stream"])
@@ -2787,6 +2805,226 @@ print(json.dumps({{"reviews": [
                     (feed_rec["failure_stage"], feed_rec["exit_code"], feed_rec["error_class"]),
                     ("git_push", None, "timeout"),
                 )
+        self.assert_clean()
+
+    def test_unconfirmed_telemetry_covers_require_quiet_and_cancel_paths_without_leaks(self) -> None:
+        prompt_sentinel = "RAW_PROMPT_SENTINEL_UNCONFIRMED_5B1"
+        tok_prompt = "ghp" + "_PromptSecretLeak1234567890abcd"
+        tok_tool = "sk" + "-ToolSecretLeak1234567890abcd"
+        tok_rpc = "sk" + "-RpcSecretLeak1234567890abcd"
+        tok_cancel = "ghp" + "_CancelSecretLeak1234567890abcd"
+        tok_crash = "ghp" + "_CrashSecretLeak1234567890abcd"
+        tok_bearer = "Bear" + "er cancel_bearer_secret_1234567890"
+        priv_ref = "org/vault-" + "pers" + "onal"
+        all_forbidden = (prompt_sentinel, tok_prompt, tok_tool, tok_rpc, tok_cancel, tok_crash, tok_bearer, priv_ref)
+
+        def assert_telemetry(
+            record: dict,
+            *,
+            cause: str,
+            count: int,
+            statuses: dict[str, int],
+            trigger: str | None,
+        ) -> None:
+            self.assertEqual((record["outcome"], record["item_state"]), ("unconfirmed", "blocked"))
+            self.assertFalse(worker.succeeded(record))
+            feed_line = self.feed.read_text(encoding="utf-8").splitlines()[-1]
+            feed_rec = json.loads(feed_line)
+            for target in (record, feed_rec):
+                self.assertEqual(target["unconfirmed_cause"], cause)
+                self.assertEqual(target["unfinished_tool_count"], count)
+                self.assertEqual(target["unfinished_tool_statuses"], statuses)
+                if trigger is None:
+                    self.assertNotIn("trigger_error_class", target)
+                else:
+                    self.assertEqual(target["trigger_error_class"], trigger)
+            for secret in all_forbidden:
+                self.assertNotIn(secret, feed_line)
+                self.assertNotIn(secret, json.dumps(record))
+            worker.remove_checkout(Path(record["recovery_path"]))
+
+        # 1. require_quiet() after normal end_turn: unfinished_tools, no trigger_error_class, secret/private statuses normalized.
+        with self.subTest("require_quiet_after_end_turn"):
+            self.queue({"title": "Unfinished tools on end_turn", "description": f"{prompt_sentinel} {tok_prompt}"})
+            self.behave(
+                no_modes=True,
+                stream=[
+                    ["c1", "in_progress"],
+                    ["c2", None],
+                    ["c3", "completed"],
+                    ["c4", "failed"],
+                    ["c5", "running"],
+                    ["c6", f"Bearer {tok_tool}"],
+                    ["c7", priv_ref],
+                    "STARTED",
+                ],
+            )
+            with mock.patch.object(worker, "preserve_work") as preserve:
+                record = self.amplifier_once()
+            preserve.assert_not_called()
+            assert_telemetry(
+                record,
+                cause="unfinished_tools",
+                count=5,
+                statuses={"in_progress": 1, "other": 2, "pending": 1, "running": 1},
+                trigger=None,
+            )
+
+        # 2. require_quiet() inside cancel() after prompt timeout: unfinished_tools + trigger_error_class=timeout.
+        with self.subTest("require_quiet_after_cancel"):
+            self.queue({"title": "Unfinished tools after cancel", "description": prompt_sentinel})
+            self.behave(no_modes=True, hang=True, stream=[["c1", "in_progress"], ["c2", "pending"]])
+            with mock.patch.object(worker, "preserve_work") as preserve:
+                record = self.amplifier_once(turn_timeout_s=0.4)
+            preserve.assert_not_called()
+            assert_telemetry(
+                record,
+                cause="unfinished_tools",
+                count=2,
+                statuses={"in_progress": 1, "pending": 1},
+                trigger="timeout",
+            )
+
+        # 3. cancel() timeout after prompt timeout with an unfinished tool.
+        with self.subTest("cancel_timeout_after_prompt_timeout"):
+            self.queue({"title": "Cancel timeout after prompt timeout", "description": prompt_sentinel})
+            self.behave(no_modes=True, hang=True, ignore_cancel=True, stream=[["c1", "in_progress"]])
+            with mock.patch.object(worker, "CANCEL_WAIT_S", 0.3), mock.patch.object(worker, "preserve_work") as preserve:
+                record = self.amplifier_once(turn_timeout_s=0.4)
+            preserve.assert_not_called()
+            assert_telemetry(
+                record,
+                cause="cancel_timeout",
+                count=1,
+                statuses={"in_progress": 1},
+                trigger="timeout",
+            )
+
+        # 4. cancel() timeout after prompt JSON-RPC error with zero unfinished tools.
+        with self.subTest("cancel_timeout_after_rpc_error"):
+            self.queue({"title": "Cancel timeout after RPC error", "description": prompt_sentinel})
+            self.behave(no_modes=True, prompt_error=f"upstream failed {tok_rpc}", ignore_cancel=True)
+            with mock.patch.object(worker, "CANCEL_WAIT_S", 0.3), mock.patch.object(worker, "preserve_work") as preserve:
+                record = self.amplifier_once()
+            preserve.assert_not_called()
+            assert_telemetry(
+                record,
+                cause="cancel_timeout",
+                count=0,
+                statuses={},
+                trigger="rpc_error",
+            )
+
+        # 5. cancel() error via JSON-RPC error response during session/cancel.
+        with self.subTest("cancel_error_rpc"):
+            self.queue({"title": "Cancel RPC error", "description": prompt_sentinel})
+            self.behave(
+                no_modes=True,
+                prompt_error="prompt failed",
+                cancel_error=f"cancel failed {tok_cancel}",
+                stream=[["c1", "pending"]],
+            )
+            with mock.patch.object(worker, "preserve_work") as preserve:
+                record = self.amplifier_once()
+            preserve.assert_not_called()
+            assert_telemetry(
+                record,
+                cause="cancel_error",
+                count=1,
+                statuses={"pending": 1},
+                trigger="rpc_error",
+            )
+
+        # 6. cancel() error when runtime exits during prompt or during cancel.
+        with self.subTest("cancel_error_prompt_runtime_exited"):
+            self.queue({"title": "Runtime crash during prompt", "description": prompt_sentinel})
+            self.behave(
+                no_modes=True,
+                crash=True,
+                crash_stderr=f"fatal {tok_crash}",
+                stream=[["c1", "in_progress"]],
+            )
+            with mock.patch.object(worker, "preserve_work") as preserve:
+                record = self.amplifier_once()
+            preserve.assert_not_called()
+            assert_telemetry(
+                record,
+                cause="cancel_error",
+                count=1,
+                statuses={"in_progress": 1},
+                trigger="runtime_exited",
+            )
+
+        with self.subTest("cancel_error_crash_on_cancel"):
+            self.queue({"title": "Runtime crash during cancel", "description": prompt_sentinel})
+            self.behave(no_modes=True, hang=True, crash_on_cancel=f"boom {tok_bearer}")
+            with mock.patch.object(worker, "preserve_work") as preserve:
+                record = self.amplifier_once(turn_timeout_s=0.4)
+            preserve.assert_not_called()
+            assert_telemetry(
+                record,
+                cause="cancel_error",
+                count=0,
+                statuses={},
+                trigger="timeout",
+            )
+
+        # 7. cancel() after malformed ACP update (protocol_error trigger).
+        with self.subTest("cancel_timeout_after_protocol_error"):
+            self.queue({"title": "Malformed update protocol error", "description": prompt_sentinel})
+            self.behave(no_modes=True, malformed_update=True, ignore_cancel=True)
+            with mock.patch.object(worker, "CANCEL_WAIT_S", 0.3), mock.patch.object(worker, "preserve_work") as preserve:
+                record = self.amplifier_once()
+            preserve.assert_not_called()
+            assert_telemetry(
+                record,
+                cause="cancel_timeout",
+                count=0,
+                statuses={},
+                trigger="protocol_error",
+            )
+
+        # 8. End-to-end trace precheck over the worker's real activity feed summarizes all unconfirmed records safely.
+        from agent_pack.patrol_prechecks import run_trace_precheck
+        from agent_pack.patrols import load_patrol_config
+
+        overlay = self.root / "trace-overlay.toml"
+        overlay.write_text(
+            f"""
+project = "demo_council"
+state_path = {json.dumps(str(self.root / "patrol-state.json"))}
+
+[[patrols]]
+id = "evolution-lab"
+
+[patrols.precheck_config]
+worker_activity_path = {json.dumps(str(self.feed))}
+activity_window = 20
+activity_sample = 10
+""",
+            encoding="utf-8",
+        )
+        patrol_cfg = load_patrol_config(REPO_ROOT / "teams" / "ecosystem-council" / "patrols.base.toml", overlay)
+        lab_patrol = next(p for p in patrol_cfg.patrols if p.id == "evolution-lab")
+        trace = run_trace_precheck(patrol_cfg, lab_patrol)
+        self.assertEqual(trace["recent_worker_outcomes"], {"unconfirmed": 8})
+        self.assertEqual(
+            [(e["unconfirmed_cause"], e["unfinished_tool_count"], e.get("trigger_error_class")) for e in trace["recent_worker_events"]],
+            [
+                ("unfinished_tools", 5, None),
+                ("unfinished_tools", 2, "timeout"),
+                ("cancel_timeout", 1, "timeout"),
+                ("cancel_timeout", 0, "rpc_error"),
+                ("cancel_error", 1, "rpc_error"),
+                ("cancel_error", 1, "runtime_exited"),
+                ("cancel_error", 0, "timeout"),
+                ("cancel_timeout", 0, "protocol_error"),
+            ],
+        )
+        trace_json = json.dumps(trace)
+        for secret in all_forbidden:
+            self.assertNotIn(secret, trace_json)
+
         self.assert_clean()
 
 
