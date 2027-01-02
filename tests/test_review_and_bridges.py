@@ -1,11 +1,16 @@
 """Focused unit tests for public dual/role review and autonomous Bridges 1-3."""
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -31,6 +36,7 @@ from agent_pack.bridges import (
 )
 from agent_pack.cli import main as cli_main
 from agent_pack.review import (
+    MAX_ROLE_ERROR_CHARS,
     ReviewError,
     build_prioritized_diff,
     extract_role_verdict,
@@ -262,7 +268,223 @@ class TestReviewAndBridges(unittest.TestCase):
             self.assertEqual(out["trial_id"], "T-0001")
             self.assertEqual(out["verdicts"], {"simplifier-craft": "trim", "user-sentinel": "approve"})
             self.assertTrue(ledger.is_file())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(report.stat().st_mode), 0o600)
+            rec = json.loads(ledger.read_text(encoding="utf-8").strip())
+            for rname in ("simplifier-craft", "user-sentinel"):
+                self.assertIsInstance(rec["role_reviewers"][rname]["elapsed_s"], float)
+                self.assertGreaterEqual(rec["role_reviewers"][rname]["elapsed_s"], 0.0)
             self.assertIn("Trial #1", report.read_text(encoding="utf-8"))
+
+    def test_run_role_review_isolates_failures_timeouts_redacts_errors_and_records_elapsed_s(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            base, head = _init_git_repo(repo)
+            ledger, report = Path(td) / "ledger.jsonl", Path(td) / "report.md"
+            keys_file = Path(td) / "keys.env"
+            # Dynamically assemble synthetic secrets so tests stay secret-scanner safe.
+            syn_aiza = "AIza" + "SySyntheticKey1234567890"
+            syn_sk = "sk-" + "syntheticSecret1234567890"
+            syn_bearer = "tok_synthetic_bearer_987654321"
+            syn_query = "query_secret_987654"
+            syn_hdr = "hdr_secret_654321"
+            syn_basic = "dXNlcjpzdXBlcnNlY3JldA=="
+            syn_custom = "custom_keys_env_secret_555"
+            keys_file.write_text(f"CUSTOM_REVIEW_KEY={syn_custom}\n", encoding="utf-8")
+
+            roles = [
+                {"name": "role-ok-1", "backend": "vigil", "vigil_home": str(Path(td) / "v1")},
+                {"name": "role-ok-2", "backend": "vigil", "vigil_home": str(Path(td) / "v2")},
+                {"name": "role-ok-3", "backend": "gemini", "model": "gemini-test"},
+                {"name": "role-exc", "backend": "gemini", "model": "gemini-fail"},
+                {"name": "role-hang", "backend": "vigil", "vigil_home": str(Path(td) / "v5")},
+            ]
+            release_hang = threading.Event()
+
+            def fake_ask(spec: dict, prompt: str, keys: dict, timeout_s: float) -> tuple[str, str, str]:
+                name = spec["name"]
+                if name == "role-ok-1":
+                    return name, "vigil", "Verdict: approve\n- Looks solid"
+                if name == "role-ok-2":
+                    time.sleep(0.04)
+                    return name, "vigil", "Verdict: trim\n- Minor cleanup"
+                if name == "role-ok-3":
+                    return name, "gemini-test", "Verdict: request_changes\n- Fix edge case"
+                if name == "role-exc":
+                    raise RuntimeError(
+                        f"upstream 500 for {syn_aiza} {syn_sk} Bearer {syn_bearer} "
+                        f"https://example.test/v1?key={syn_query} x-goog-api-key: {syn_hdr} "
+                        f"Authorization: Basic {syn_basic} raw={syn_custom} " + ("pad " * 200)
+                    )
+                if name == "role-hang":
+                    release_hang.wait(5.0)
+                    return name, "vigil", "Verdict: approve"
+                raise AssertionError(f"unexpected role {name}")
+
+            t0 = time.monotonic()
+            try:
+                with mock.patch("agent_pack.review._ask_role_reviewer", side_effect=fake_ask):
+                    out = run_role_review(
+                        repo, base, head, "org/repo#42", roles,
+                        ledger_path=ledger, report_path=report, keys_file=keys_file, timeout_s=0.06,
+                    )
+            finally:
+                release_hang.set()
+            wall_s = time.monotonic() - t0
+            self.assertLess(wall_s, 2.0, "hung reviewer must not block run_role_review exit")
+
+            self.assertEqual(out["trial_id"], "T-0001")
+            self.assertEqual(
+                out["verdicts"],
+                {
+                    "role-ok-1": "approve",
+                    "role-ok-2": "trim",
+                    "role-ok-3": "request_changes",
+                    "role-exc": "error",
+                    "role-hang": "error",
+                },
+            )
+            self.assertEqual(set(out["errors"]), {"role-exc", "role-hang"})
+
+            ledger_text = ledger.read_text(encoding="utf-8")
+            report_text = report.read_text(encoding="utf-8")
+            for forbidden in (syn_aiza, syn_sk, syn_bearer, syn_query, syn_hdr, syn_basic, syn_custom):
+                self.assertNotIn(forbidden, ledger_text)
+                self.assertNotIn(forbidden, report_text)
+
+            rec = json.loads(ledger_text.strip())
+            rr = rec["role_reviewers"]
+            self.assertEqual(rr["role-ok-1"]["verdict"], "approve")
+            self.assertEqual(rr["role-ok-2"]["verdict"], "trim")
+            self.assertEqual(rr["role-ok-3"]["verdict"], "request_changes")
+            self.assertEqual(rr["role-exc"]["verdict"], "error")
+            self.assertEqual(rr["role-exc"]["model"], "gemini-fail")
+            self.assertEqual(rr["role-exc"]["text"], "")
+            self.assertIn("[redacted]", rr["role-exc"]["error"])
+            self.assertLessEqual(len(rr["role-exc"]["error"]), MAX_ROLE_ERROR_CHARS)
+            self.assertEqual(rr["role-hang"]["verdict"], "error")
+            self.assertIn("TimeoutError", rr["role-hang"]["error"])
+            self.assertLessEqual(len(rr["role-hang"]["error"]), MAX_ROLE_ERROR_CHARS)
+
+            for spec in roles:
+                entry = rr[spec["name"]]
+                self.assertIsInstance(entry["elapsed_s"], float)
+                self.assertGreaterEqual(entry["elapsed_s"], 0.0)
+                self.assertEqual(out["elapsed_s"][spec["name"]], entry["elapsed_s"])
+            self.assertGreaterEqual(rr["role-ok-2"]["elapsed_s"], 0.03)
+            self.assertGreaterEqual(rr["role-hang"]["elapsed_s"], 0.06)
+
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(report.stat().st_mode), 0o600)
+
+    def test_run_role_review_ledger_lock_0600_tail_read_and_concurrency(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            base, head = _init_git_repo(repo)
+            roles = [{"name": "simplifier-craft", "backend": "vigil", "vigil_home": str(Path(td) / "v1")}]
+
+            # 1) Large pre-existing ledger (~1 MB, permissive 0644) is NOT loaded into memory and is tightened to 0600.
+            big_ledger = Path(td) / "big-ledger.jsonl"
+            pad = "x" * 380
+            with big_ledger.open("w", encoding="utf-8") as fh:
+                for i in range(1, 2501):
+                    fh.write(json.dumps({"trial_id": f"T-{i:04d}", "pad": pad}) + "\n")
+            if os.name == "posix":
+                os.chmod(big_ledger, 0o644)
+            big_size = big_ledger.stat().st_size
+            self.assertGreater(big_size, 900_000)
+
+            real_read = os.read
+            real_read_text = Path.read_text
+            bytes_read = 0
+
+            def spy_read(fd: int, n: int) -> bytes:
+                nonlocal bytes_read
+                data = real_read(fd, n)
+                bytes_read += len(data)
+                return data
+
+            def guard_read_text(path_self: Path, *args: object, **kwargs: object) -> str:
+                if path_self.resolve() == big_ledger.resolve():
+                    raise AssertionError("full-file read_text must not be called on ledger")
+                return real_read_text(path_self, *args, **kwargs)
+
+            with mock.patch("agent_pack.review._ask_role_reviewer", return_value=("simplifier-craft", "vigil", "Verdict: approve")), \
+                 mock.patch("agent_pack.review.os.read", side_effect=spy_read), \
+                 mock.patch.object(Path, "read_text", new=guard_read_text):
+                out = run_role_review(repo, base, head, "org/repo#100", roles, ledger_path=big_ledger)
+
+            self.assertEqual(out["trial_id"], "T-2501")
+            self.assertLessEqual(bytes_read, 16_384, f"expected O(1) tail read, read {bytes_read} of {big_size} bytes")
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(big_ledger.stat().st_mode), 0o600)
+
+            # 2) Tail edge cases: missing trailing newline, trailing blank lines, >8 KB last line, and corrupt tail fallback.
+            edge_ledger = Path(td) / "edge-ledger.jsonl"
+            edge_ledger.write_text(json.dumps({"trial_id": "T-0009"}), encoding="utf-8")  # no trailing newline
+            with mock.patch("agent_pack.review._ask_role_reviewer", return_value=("simplifier-craft", "vigil", "Verdict: approve")):
+                out_nl = run_role_review(repo, base, head, "org/repo#101", roles, ledger_path=edge_ledger)
+            self.assertEqual(out_nl["trial_id"], "T-0010")
+            parsed_lines = [json.loads(ln) for ln in edge_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual([r["trial_id"] for r in parsed_lines], ["T-0009", "T-0010"])
+
+            with edge_ledger.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"trial_id": "T-0011", "big": "z" * 18_000}) + "\n\n   \n")
+            with mock.patch("agent_pack.review._ask_role_reviewer", return_value=("simplifier-craft", "vigil", "Verdict: approve")):
+                out_long = run_role_review(repo, base, head, "org/repo#102", roles, ledger_path=edge_ledger)
+            self.assertEqual(out_long["trial_id"], "T-0012")
+
+            with edge_ledger.open("a", encoding="utf-8") as fh:
+                fh.write("{corrupt-tail\n")
+            with mock.patch("agent_pack.review._ask_role_reviewer", return_value=("simplifier-craft", "vigil", "Verdict: approve")):
+                out_corrupt = run_role_review(repo, base, head, "org/repo#103", roles, ledger_path=edge_ledger)
+            self.assertEqual(out_corrupt["trial_id"], "T-0013")
+
+            # 3) Concurrent reviews serialize trial_id assignment and JSONL appends with zero duplicates.
+            conc_ledger, conc_report = Path(td) / "conc-ledger.jsonl", Path(td) / "conc-report.md"
+            workers = 10
+            barrier = threading.Barrier(workers)
+
+            def concurrent_ask(spec: dict, prompt: str, keys: dict, timeout_s: float) -> tuple[str, str, str]:
+                barrier.wait(timeout=5.0)
+                return spec["name"], "vigil", "Verdict: approve\n- ok"
+
+            with mock.patch("agent_pack.review._ask_role_reviewer", side_effect=concurrent_ask):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = [
+                        pool.submit(
+                            run_role_review, repo, base, head, f"org/repo#{i}", roles,
+                            ledger_path=conc_ledger, report_path=conc_report,
+                        )
+                        for i in range(workers)
+                    ]
+                    outs = [f.result(timeout=15) for f in futs]
+
+            expected_ids = [f"T-{i:04d}" for i in range(1, workers + 1)]
+            self.assertEqual(sorted(o["trial_id"] for o in outs), expected_ids)
+            ledger_records = [json.loads(ln) for ln in conc_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual([r["trial_id"] for r in ledger_records], expected_ids)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(conc_ledger.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(conc_report.stat().st_mode), 0o600)
+
+            # 4) Cross-process concurrent appends also serialize trial_id assignment via exclusive file lock.
+            proc_script = (
+                "import sys; from pathlib import Path; "
+                "from agent_pack.review import _append_ledger_record; "
+                "lp = Path(sys.argv[1]); "
+                "[(_append_ledger_record(lp, {'trial_id': '', 'proc': sys.argv[2], 'n': i})) for i in range(4)]"
+            )
+            env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+            procs = [subprocess.Popen([sys.executable, "-c", proc_script, str(conc_ledger), str(p)], env=env) for p in range(4)]
+            for proc in procs:
+                self.assertEqual(proc.wait(timeout=15), 0)
+            all_records = [json.loads(ln) for ln in conc_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual([r["trial_id"] for r in all_records], [f"T-{i:04d}" for i in range(1, workers + 16 + 1)])
 
     def test_merge_gate_veto_incomplete_base_branch_and_trim(self) -> None:
         head = "b" * 40
@@ -293,12 +515,14 @@ class TestReviewAndBridges(unittest.TestCase):
             non_main = {**pr, "baseRefName": "release/v1"}
             self.assertEqual(evaluate_pr(cfg, repo_cfg, non_main, {}, dry_run=True)["status"], "skip_non_base_branch")
 
-            # Missing or unparseable ('comment') veto-role verdict fails CLOSED (never auto-merges)
+            # Missing, unparseable ('comment'), or errored ('error') veto-role verdict fails CLOSED (never auto-merges)
             with mock.patch("agent_pack.bridges.run_cmd", return_value=fake_diff):
                 res_missing = evaluate_pr(cfg, repo_cfg, pr, {}, dry_run=True)
                 res_comment = evaluate_pr(cfg, repo_cfg, pr, {"role_reviews": {f"org/app#12@{head[:9]}": {"trial_id": "T-0", "verdicts": {"user-sentinel": "comment"}}}}, dry_run=True)
+                res_error = evaluate_pr(cfg, repo_cfg, pr, {"role_reviews": {f"org/app#12@{head[:9]}": {"trial_id": "T-0", "verdicts": {"user-sentinel": "error"}}}}, dry_run=True)
             self.assertEqual(res_missing["status"], "blocked_role_incomplete")
             self.assertEqual(res_comment["status"], "blocked_role_incomplete")
+            self.assertEqual(res_error["status"], "blocked_role_incomplete")
 
             # Veto role request_changes blocks auto-merge
             state_veto = {"role_reviews": {f"org/app#12@{head[:9]}": {"trial_id": "T-1", "verdicts": {"user-sentinel": "request_changes", "simplifier-craft": "approve"}}}}
