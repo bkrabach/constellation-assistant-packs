@@ -3024,6 +3024,7 @@ activity_sample = 10
         trace_json = json.dumps(trace)
         for secret in all_forbidden:
             self.assertNotIn(secret, trace_json)
+        self.assert_clean()
 
     def test_docker_sandbox_config_validation(self) -> None:
         fake_home = self.root / "fake_home"

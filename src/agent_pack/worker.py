@@ -1320,11 +1320,9 @@ def run_acp_turn(
             if not reader.is_alive():
                 proc.stdout.close()
             if rm_error is not None:
-                if progress.get("prompted") or had_to_kill:
-                    raise Unconfirmed(
-                        f"Docker container {container_name} could not be removed and may still be running ({rm_error})"
-                    )
-                log.warning("docker rm -f %s failed before prompt: %s", container_name, rm_error)
+                raise Unconfirmed(
+                    f"Docker container {container_name} could not be removed and may still be running ({rm_error})"
+                )
     reply = next(reversed(messages.values()), "")
     return {
         "reply": redact(reply, key).strip(),
