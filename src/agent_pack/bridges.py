@@ -477,14 +477,21 @@ def _collect_pin_matches(cfg: dict[str, Any], rel_path: str, latest_tag: str, st
 
 def _verify_and_closeout(cfg: dict[str, Any], state: dict[str, Any], latest_tag: str, included: list[str], *, dry_run: bool) -> list[dict[str, Any]]:
     verified, merged_prs = state.setdefault("verified_releases", {}), state["merged_prs"]
-    if latest_tag in verified:
-        verdict = str(verified[latest_tag].get("verdict") or "UNKNOWN")
+    raw_vcmd = cfg.get("verify_cmd")
+    vcmd = [str(p) for p in raw_vcmd] if isinstance(raw_vcmd, list) else (shlex.split(str(raw_vcmd)) if raw_vcmd else [])
+    if not (vcmd and vcmd[0].strip()):
+        vcmd = []
+    cached = verified.get(latest_tag) if isinstance(verified.get(latest_tag), dict) else None
+    cached_verdict = str(cached.get("verdict") or "") if cached else ""
+    if cached is not None and cached_verdict != "UNVERIFIED":
+        verdict = cached_verdict or "UNKNOWN"
+    elif not vcmd:
+        verdict = "UNVERIFIED"
     elif dry_run:
         verdict = "DRY_RUN_PASS"
     else:
-        vcmd = cfg.get("verify_cmd")
-        res = run_cmd(vcmd if isinstance(vcmd, list) else shlex.split(str(vcmd)), timeout=int(cfg.get("verify_timeout_s") or 420), check=False) if vcmd else None
-        verdict = "PASS" if (res is None or res.returncode == 0) else f"FAIL(rc={res.returncode})"
+        res = run_cmd(vcmd, timeout=int(cfg.get("verify_timeout_s") or 420), check=False)
+        verdict = "PASS" if res.returncode == 0 else f"FAIL(rc={res.returncode})"
         verified[latest_tag] = {"verdict": verdict, "ts_utc": _now(), "prs": included}
     merge_role, gh_label = str((cfg.get("roles") or {}).get("merge_gate") or "release-shepherd"), str((cfg.get("roles") or {}).get("github_author_label") or "Release Shepherd · AI")
     post_slack(cfg, merge_role, "releases", f"Release `{latest_tag}` includes {', '.join(f'`{k}`' for k in included)} — verification: **{verdict}**.", dry_run=dry_run)
