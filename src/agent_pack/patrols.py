@@ -481,6 +481,27 @@ def _clean_interval(raw: Any, patrol: PatrolSpec) -> float:
     return patrol.base_interval_hours
 
 
+def _clean_duration_s(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0.0:
+        return round(float(raw), 3)
+    return None
+
+
+def _elapsed_s(started: float) -> float:
+    delta = time.monotonic() - started
+    if not math.isfinite(delta) or delta <= 0.0:
+        return 0.0
+    return round(float(delta), 3)
+
+
+def _total_elapsed_s(started: float, *phases: float) -> float:
+    total = _elapsed_s(started)
+    phase_sum = sum(p for p in phases if math.isfinite(p) and p > 0.0)
+    if math.isfinite(phase_sum) and phase_sum > total:
+        return round(phase_sum, 3)
+    return total
+
+
 def next_interval_hours(
     current_interval_hours: float, *, base_interval_hours: float, backoff_step_hours: float,
     max_interval_hours: float, filed_count: int, repo_changed: bool,
@@ -1283,7 +1304,11 @@ def patrol_status(cfg: PatrolConfig, *, now_ts: float | None = None) -> list[dic
             "due": due, "reason": reason, "repo_changed": repo_changed,
             "current_interval_hours": cur_h, "base_interval_hours": patrol.base_interval_hours,
             "max_interval_hours": patrol.max_interval_hours, "last_run_at": p_state.get("last_run_at"),
-            "last_outcome": p_state.get("last_outcome"), "next_due_at": next_due, "watched_repos": len(patrol.repos),
+            "last_outcome": p_state.get("last_outcome"),
+            "last_elapsed_s": _clean_duration_s(p_state.get("last_elapsed_s")),
+            "last_precheck_s": _clean_duration_s(p_state.get("last_precheck_s")),
+            "last_runner_s": _clean_duration_s(p_state.get("last_runner_s")),
+            "next_due_at": next_due, "watched_repos": len(patrol.repos),
         })
     return rows
 
@@ -1313,6 +1338,7 @@ def run_patrol(
 def _run_patrol_locked(
     cfg: PatrolConfig, patrol: PatrolSpec, *, force: bool, dry_run: bool, now_ts: float | None,
 ) -> dict[str, Any]:
+    started = time.monotonic()
     now = time.time() if now_ts is None else now_ts
     now_iso = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
     p_state = dict((_read_state(cfg.state_path).get("patrols") or {}).get(patrol.id) or {})
@@ -1329,7 +1355,10 @@ def _run_patrol_locked(
     try:
         items = _list_beads_items(cfg)
     except PatrolError as exc:
-        rec = _sanitize_record({"id": patrol.id, "outcome": "error", "error": str(exc), "filed_count": 0, "filed": []}, patrol)
+        rec = _sanitize_record({
+            "id": patrol.id, "outcome": "error", "error": str(exc), "filed_count": 0, "filed": [],
+            "elapsed_s": _elapsed_s(started), "precheck_s": 0.0, "runner_s": 0.0,
+        }, patrol)
         if not dry_run:
             _notify(patrol, rec)
         return rec
@@ -1344,23 +1373,45 @@ def _run_patrol_locked(
         }, patrol)
 
     non_resolved = {_normalize_title(str(it.get("title") or "")) for it in items if str(it.get("status") or "").lower() != "resolved" and it.get("title")}
+    precheck_s = 0.0
+    runner_s = 0.0
     try:
         container_mounts = _docker_patrol_mounts(cfg, patrol) if (patrol.sandbox == "docker" and not patrol.runner_cmd) else None
-        precheck_out = "" if (patrol.investigation_mode == "open" and not patrol.precheck_cmd and not patrol.precheck) else _run_precheck(cfg, patrol)
+        if patrol.investigation_mode == "open" and not patrol.precheck_cmd and not patrol.precheck:
+            precheck_out = ""
+        else:
+            precheck_started = time.monotonic()
+            try:
+                precheck_out = _run_precheck(cfg, patrol)
+            finally:
+                precheck_s = _elapsed_s(precheck_started)
         prompt = _build_prompt(
             cfg, patrol,
             active_titles=[str(it.get("title") or "") for it in active_items if it.get("title")],
             precheck_output=precheck_out,
             container_mounts=container_mounts,
         )
-        parsed = _extract_json_object(_invoke_runner(cfg, patrol, prompt, dry_run=dry_run, container_mounts=container_mounts))
+        runner_started = time.monotonic()
+        try:
+            raw_reply = _invoke_runner(cfg, patrol, prompt, dry_run=dry_run, container_mounts=container_mounts)
+        finally:
+            runner_s = _elapsed_s(runner_started)
+        parsed = _extract_json_object(raw_reply)
     except PatrolError as exc:
+        elapsed_s = _total_elapsed_s(started, precheck_s, runner_s)
         rec = _sanitize_record({
             "id": patrol.id, "outcome": "error", "error": str(exc),
             "repo_changed": repo_changed, "current_interval_hours": stored_h, "filed_count": 0, "filed": [],
+            "elapsed_s": elapsed_s, "precheck_s": precheck_s, "runner_s": runner_s,
         }, patrol)
         if not dry_run:
-            _update_patrol_state(cfg, patrol.id, lambda cur: {**cur, "last_run_at": now_iso, "last_run_ts": now, "last_outcome": "error"})
+            _update_patrol_state(
+                cfg, patrol.id,
+                lambda cur: {
+                    **cur, "last_run_at": now_iso, "last_run_ts": now, "last_outcome": "error",
+                    "last_elapsed_s": elapsed_s, "last_precheck_s": precheck_s, "last_runner_s": runner_s,
+                },
+            )
             _notify(patrol, rec)
         return rec
 
@@ -1381,11 +1432,13 @@ def _run_patrol_locked(
         outcome = "completed"
         next_h = next_interval_hours(stored_h, base_interval_hours=patrol.base_interval_hours, backoff_step_hours=patrol.backoff_step_hours, max_interval_hours=patrol.max_interval_hours, filed_count=len(filed), repo_changed=repo_changed)
 
+    elapsed_s = _total_elapsed_s(started, precheck_s, runner_s)
     raw_record: dict[str, Any] = {
         "id": patrol.id, "role": patrol.role, "investigation_mode": patrol.investigation_mode,
         "outcome": outcome, "dry_run": dry_run, "reason": reason, "repo_changed": repo_changed,
         "summary": summary, "filed_count": len(filed), "filed": filed, "rejected": rejected,
         "previous_interval_hours": stored_h, "next_interval_hours": next_h,
+        "elapsed_s": elapsed_s, "precheck_s": precheck_s, "runner_s": runner_s,
     }
     if add_failures > 0:
         raw_record["error"] = f"failed to file {add_failures} finding(s)"
@@ -1396,6 +1449,7 @@ def _run_patrol_locked(
             updated = {
                 **cur, "current_interval_hours": next_h, "last_run_at": now_iso, "last_run_ts": now,
                 "last_outcome": outcome, "last_filed_count": len(filed), "last_summary": str(record.get("summary") or "")[:500],
+                "last_elapsed_s": elapsed_s, "last_precheck_s": precheck_s, "last_runner_s": runner_s,
                 "filed_fingerprints": [*list(cur.get("filed_fingerprints") or []), *new_fps][-MAX_FINGERPRINTS:],
             }
             if add_failures == 0:
