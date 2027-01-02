@@ -164,7 +164,7 @@ Requeue a blocked item with `amplifier-work-tracker block --clear`. Failures bac
 {"reviews": [{"reviewer": "a", "family": "vendor-a", "head_sha": "<REVIEW_HEAD_SHA>", "verdict": "approve"}]}
 ```
 
-The gate passes only when `review_families` distinct families approve that exact commit, each through a different `reviewer`, and no review of it says anything else. Output over 1 MB fails the gate. Prose and verdicts for other commits never count. The activity feed records `head_sha`, `review`, `review_retries`, and per-round `review_rounds` telemetry (`round`, `head_sha`, `passed`, `verdict`, `approvals`, `rejected`, `elapsed_s`), so a later merge can require the same commit (`gh pr merge --match-head-commit`). The hook is trusted operator code: keep it outside the repository and `worktree_root`.
+The gate passes only when `review_families` distinct families approve that exact commit, each through a different `reviewer`, and no review of it says anything else. Output over 1 MB fails the gate. Prose and verdicts for other commits never count. The activity feed records `head_sha`, `review`, `review_retries`, and per-round `review_rounds` telemetry (`round`, `head_sha`, `passed`, `verdict`, `approvals`, `rejected`, `elapsed_s`, `diff_chars`, `files_changed`, and `fix_turn_s` on retry rounds), so a later merge can require the same commit (`gh pr merge --match-head-commit`). The hook is trusted operator code: keep it outside the repository and `worktree_root`.
 
 ### Boundaries
 

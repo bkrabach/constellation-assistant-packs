@@ -79,6 +79,7 @@ _PRESERVED_SCHEMA_KEYS = frozenset({
     "item_id", "route", "elapsed_s", "review_retries", "pr_url", "ts",
     "initial_turn_s", "review_gate_s", "retry_turns_s", "pr_step_s",
     "review_rounds", "round", "verdict", "passed", "head_sha", "approvals",
+    "diff_chars", "files_changed", "fix_turn_s",
     "failure_stage", "exit_code", "error_class", "branch_ref", "branch_pushed",
     "unconfirmed_cause", "unfinished_tool_count", "unfinished_tool_statuses", "trigger_error_class",
     "trial_id", "artifact", "full_diff_chars", "truncated", "role_verdicts",
@@ -741,15 +742,25 @@ def run_trace_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
                     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
                         entry[phase_key] = val
                 if isinstance(ev.get("review_rounds"), list):
-                    entry["review_rounds"] = [
-                        {
+                    rounds_out: list[dict[str, Any]] = []
+                    for r in ev["review_rounds"][:20]:
+                        if not isinstance(r, dict):
+                            continue
+                        row: dict[str, Any] = {
                             "round": r.get("round"),
                             "verdict": r.get("verdict") or ("approved" if r.get("passed") else ("rejected" if r.get("rejected") else "error")),
                             "passed": r.get("passed"),
                             "elapsed_s": r.get("elapsed_s"),
                         }
-                        for r in ev["review_rounds"][:20] if isinstance(r, dict)
-                    ]
+                        for int_key in ("diff_chars", "files_changed"):
+                            ival = r.get(int_key)
+                            if type(ival) is int and ival >= 0:
+                                row[int_key] = ival
+                        fix_s = r.get("fix_turn_s")
+                        if isinstance(fix_s, (int, float)) and not isinstance(fix_s, bool) and math.isfinite(fix_s) and fix_s >= 0:
+                            row["fix_turn_s"] = fix_s
+                        rounds_out.append(row)
+                    entry["review_rounds"] = rounds_out
                 for key in ("failure_stage", "exit_code", "error_class", "branch", "branch_ref", "branch_pushed"):
                     if key in ev:
                         entry[key] = ev[key]
