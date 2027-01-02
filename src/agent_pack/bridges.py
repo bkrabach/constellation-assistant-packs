@@ -153,12 +153,12 @@ def infer_route(cfg: dict[str, Any], source_repo: str, title: str, body: str) ->
     return str(target["name"]), str(target.get("prefix") or "")
 
 
-def already_in_beads(items: list[dict[str, Any]], marker: str, title_core: str) -> str | None:
-    pat = re.compile(rf"(?<!\d){re.escape(marker)}(?!\d)", re.I) if marker else None
-    low_t = title_core.lower()[:60]
+def already_in_beads(items: list[dict[str, Any]], marker: str, title_core: str, *, url: str = "") -> str | None:
+    pat = re.compile(rf"(?<![A-Za-z0-9_/-]){re.escape(marker)}(?!\d)", re.I) if marker else None
+    low_t, low_url = title_core.lower()[:60], url.strip().lower()
     for it in items:
-        t, res = str(it.get("title") or ""), str(it.get("resolution") or "")
-        if (pat and (pat.search(t) or pat.search(res))) or (len(low_t) >= 24 and low_t in t.lower()):
+        blob = "\n".join(str(it.get(k) or "") for k in ("title", "description", "resolution"))
+        if (pat and pat.search(blob)) or (low_url and low_url in blob.lower()) or (len(low_t) >= 24 and low_t in str(it.get("title") or "").lower()):
             return str(it.get("id"))
     return None
 
@@ -192,8 +192,8 @@ def find_dual_approval_receipt(
             continue
         if str(data.get("head_sha") or "") != head_sha:
             continue
-        head_reviews = [r for r in (data.get("reviews") or []) if str(r.get("head_sha") or "") == head_sha]
-        if head_reviews and all(str(r.get("verdict") or "").lower() == "approve" and not (r.get("p1_findings") or []) for r in head_reviews):
+        head_reviews = [r for r in (data.get("reviews") or []) if isinstance(r, dict) and str(r.get("head_sha") or "") == head_sha]
+        if head_reviews and all(str(r.get("verdict") or "").lower() == "approve" and isinstance(r.get("p1_findings"), list) and len(r["p1_findings"]) == 0 for r in head_reviews):
             if required.issubset({str(r.get("family") or "") for r in head_reviews}):
                 return True, path, "dual_approved"
     return False, None, "missing_exact_head_dual_approval"
@@ -206,12 +206,12 @@ def classify_checks(rollup: list[dict[str, Any]] | None) -> tuple[str, list[str]
     for c in rollup:
         name = str(c.get("name") or c.get("context") or "check")
         status, conc = str(c.get("status") or c.get("state") or "").upper(), str(c.get("conclusion") or c.get("state") or "").upper()
-        if status and status not in ("COMPLETED", "SUCCESS", "FAILURE", "ERROR", "NEUTRAL", "SKIPPED"):
+        if status in ("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED") or conc in ("", "PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED"):
             pending.append(name)
-        elif conc in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"):
-            failed.append(f"{name}:{conc}")
-        elif conc in ("", "PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED"):
-            pending.append(name)
+        elif conc == "SUCCESS":
+            continue
+        else:
+            failed.append(f"{name}:{conc or status}")
     return ("failed", failed) if failed else (("pending", pending) if pending else ("green", []))
 
 
@@ -229,7 +229,7 @@ def _handle_github_issue(cfg: dict[str, Any], repo: str, iss: dict[str, Any], st
     if is_design_or_rfc_issue(title, iss.get("labels")):
         seen[key] = {"action": "skipped_rfc_design", "ts": _now(), "author": author, "url": url}
         return {"kind": "skipped_rfc_design", "key": key}
-    if existing := already_in_beads(items, f"#{num}", title):
+    if existing := already_in_beads(items, key, title, url=url):
         seen[key] = {"action": "already_tracked", "item_id": existing, "ts": _now(), "url": url}
         return None
     if mentions_forbidden(cfg, f"{title}\n{body}"):
@@ -241,7 +241,7 @@ def _handle_github_issue(cfg: dict[str, Any], repo: str, iss: dict[str, Any], st
         post_slack(cfg, role, chan, f"External GitHub issue {key} by `{author}` (brief-only, not auto-filed): `{title[:90]}` — {url}", dry_run=dry_run)
         return {"kind": "untrusted_brief", "key": key, "author": author}
     target, prefix = infer_route(cfg, repo, title, body)
-    iid = add_beads_item(cfg, title if title.startswith("[") else f"{prefix} {title} (issue #{num})".strip(),
+    iid = add_beads_item(cfg, f"{title} ({key})" if title.startswith("[") else f"{prefix} {title} ({key})".strip(),
                          f"Severity: medium | Repo: {target} | Source: {url} (author `{author}`)\n\n### Original Issue ({key})\n{body[:6000]}\n\nKeep the fix minimal, well-tested, inside `{target}` (never modify `amplifier-core`), and reference `{key}` in the PR.",
                          f"Given {key}, when fixed in {target}, the defect is resolved with regression tests, zero amplifier-core changes, and passing suites.", dry_run=dry_run)
     seen[key] = {"action": "filed", "item_id": iid, "target_repo": target, "ts": _now(), "url": url}
@@ -333,10 +333,13 @@ def _merge_and_record(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[st
     repo, local_path, num = repo_cfg["name"], repo_cfg["path"], int(pr["number"])
     head, branch, url, base_branch = str(pr["headRefOid"]), str(pr["headRefName"]), str(pr["url"]), str(repo_cfg.get("base_branch") or "main")
     run_cmd(["gh", "pr", "merge", str(num), "--repo", repo, f"--{cfg.get('merge_method', 'squash')}", "--delete-branch", "--match-head-commit", head, *(["--admin"] if cfg.get("use_admin", True) else [])], timeout=60)
-    run_cmd(["git", "-C", local_path, "fetch", "origin", base_branch], timeout=45, check=False)
-    if not run_cmd(["git", "-C", local_path, "status", "--porcelain"], timeout=15, check=False).stdout.strip():
-        run_cmd(["git", "-C", local_path, "pull", "--ff-only", "origin", base_branch], timeout=30, check=False)
-    merge_sha = run_cmd(["git", "-C", local_path, "rev-parse", f"origin/{base_branch}"], timeout=15).stdout.strip()
+    merged_info = gh_json(["pr", "view", str(num), "--repo", repo, "--json", "state,mergeCommit"]) or {}
+    merge_sha = str((merged_info.get("mergeCommit") or {}).get("oid") or "").strip()
+    if str(merged_info.get("state") or "").upper() != "MERGED" or not merge_sha:
+        raise RuntimeError(f"could not verify merged commit SHA for {repo}#{num}")
+    if run_cmd(["git", "-C", local_path, "fetch", "origin", base_branch], timeout=45, check=False).returncode == 0:
+        if not run_cmd(["git", "-C", local_path, "status", "--porcelain"], timeout=15, check=False).stdout.strip():
+            run_cmd(["git", "-C", local_path, "pull", "--ff-only", "origin", base_branch], timeout=30, check=False)
     m = re.search(rf"({re.escape(cfg['project'])}-[a-z0-9]+)", branch, re.I)
     item_id, verdicts = (m.group(1) if m else ""), (role_out.get("verdicts") or {})
     state.setdefault("merged_prs", {})[f"{repo}#{num}"] = {
@@ -349,9 +352,11 @@ def _merge_and_record(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[st
 
 def evaluate_pr(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[str, Any], state: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
     repo, num, head, branch, url = repo_cfg["name"], int(pr["number"]), str(pr["headRefOid"]), str(pr["headRefName"]), str(pr["url"])
-    pr_key = f"{repo}#{num}@{head[:9]}"
+    pr_key, base_branch = f"{repo}#{num}@{head[:9]}", str(repo_cfg.get("base_branch") or "main")
     if pr.get("isDraft"):
         return {"pr": pr_key, "status": "skip_draft"}
+    if str(pr.get("baseRefName") or "") != base_branch:
+        return {"pr": pr_key, "status": "skip_non_base_branch", "base": str(pr.get("baseRefName") or ""), "expected": base_branch}
     ok_dual, receipt_path, dual_reason = find_dual_approval_receipt(cfg["reviews_dir"], head)
     if not ok_dual or receipt_path is None:
         return {"pr": pr_key, "status": "waiting_dual_approval", "reason": dual_reason}
@@ -369,10 +374,14 @@ def evaluate_pr(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[str, Any
     role_out = role_cache[pr_key] if pr_key in role_cache else _run_pr_role_review(cfg, repo_cfg, num, branch, head, receipt_path, dry_run)
     if pr_key not in role_cache and not dry_run:
         role_cache[pr_key] = role_out
-    verdicts = role_out.get("verdicts") or {}
-    if vetoes := [f"{r}:{verdicts.get(r)}" for r in sorted(set(cfg.get("veto_roles", []))) if verdicts.get(r) in set(cfg.get("veto_verdicts", ["request_changes", "burn_it_down"]))]:
+    verdicts, veto_roles = (role_out.get("verdicts") or {}), sorted(set(cfg.get("veto_roles", [])))
+    veto_set = set(cfg.get("veto_verdicts", ["request_changes", "burn_it_down"]))
+    if vetoes := [f"{r}:{verdicts.get(r)}" for r in veto_roles if verdicts.get(r) in veto_set]:
         _escalate_pr(cfg, state, pr_key, "sentinel", "user-sentinel", f"VETOED auto-merge on `{repo}#{num}` (`{head[:9]}`): `{', '.join(vetoes)}` (trial `{role_out.get('trial_id')}`). Needs review — {url}", {"reason": "role_veto", "vetoes": vetoes, "trial_id": role_out.get("trial_id")}, dry_run)
         return {"pr": pr_key, "status": "vetoed_by_role", "vetoes": vetoes, "trial_id": role_out.get("trial_id")}
+    if incomplete := [f"{r}:{verdicts.get(r) or 'missing'}" for r in veto_roles if verdicts.get(r) not in ("approve", "trim")]:
+        _escalate_pr(cfg, state, pr_key, "sentinel", "user-sentinel", f"HELD auto-merge on `{repo}#{num}` (`{head[:9]}`): incomplete veto-role review `{', '.join(incomplete)}` — {url}", {"reason": "role_incomplete", "missing": incomplete}, dry_run)
+        return {"pr": pr_key, "status": "blocked_role_incomplete", "missing": incomplete}
     if not dry_run:
         _merge_and_record(cfg, repo_cfg, pr, role_out, state)
     return {"pr": pr_key, "status": "auto_merged" if not dry_run else "would_auto_merge",
@@ -436,15 +445,21 @@ def _verify_and_closeout(cfg: dict[str, Any], state: dict[str, Any], latest_tag:
         verified[latest_tag] = {"verdict": verdict, "ts_utc": _now(), "prs": included}
     merge_role, gh_label = str((cfg.get("roles") or {}).get("merge_gate") or "release-shepherd"), str((cfg.get("roles") or {}).get("github_author_label") or "Release Shepherd · AI")
     post_slack(cfg, merge_role, "releases", f"Release `{latest_tag}` includes {', '.join(f'`{k}`' for k in included)} — verification: **{verdict}**.", dry_run=dry_run)
+    repos_by_name = {str(r.get("name") or ""): r for r in (cfg.get("repos") or [])}
     actions: list[dict[str, Any]] = []
     for key in included:
         info = merged_prs[key]
         if not dry_run:
             info["released_in"], info["release_verified"] = latest_tag, verdict
         if verdict == "PASS" and (src := info.get("source") or {}):
-            plain = f"Fixed in {info.get('url')}, shipped in `{latest_tag}`, and verified (`PASS`)."
-            if src.get("kind") == "github_issue" and src.get("repo") and src.get("number") and not dry_run:
-                run_cmd(["gh", "issue", "comment", str(src["number"]), "--repo", str(src["repo"]), "--body", f"[{gh_label}] {plain}"], timeout=30, check=False)
+            target_repo, src_repo = str(info.get("repo") or ""), str(src.get("repo") or "")
+            target_private = (repos_by_name.get(target_repo) or {}).get("public") is False or bool(PRIVATE_SUFFIX_RE.search(target_repo))
+            src_public = (repos_by_name.get(src_repo) or {}).get("public", True) and not bool(PRIVATE_SUFFIX_RE.search(src_repo))
+            plain = (f"Fixed, shipped in `{latest_tag}`, and verified (`PASS`)."
+                     if (target_private and src.get("kind") == "github_issue" and src_public)
+                     else f"Fixed in {info.get('url')}, shipped in `{latest_tag}`, and verified (`PASS`).")
+            if src.get("kind") == "github_issue" and src_repo and src.get("number") and not dry_run:
+                run_cmd(["gh", "issue", "comment", str(src["number"]), "--repo", src_repo, "--body", f"[{gh_label}] {plain}"], timeout=30, check=False)
             elif src.get("kind") == "slack" and src.get("channel"):
                 post_slack(cfg, merge_role, str(src["channel"]), plain, thread_ts=src.get("thread_ts"), dry_run=dry_run)
         actions.append({"kind": "release_verified", "tag": latest_tag, "pr": key, "verdict": verdict})

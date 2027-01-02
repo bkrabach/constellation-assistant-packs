@@ -80,8 +80,12 @@ def normalize_verdict(raw: Any) -> str:
 
 
 def extract_role_verdict(text: str) -> str:
-    m = re.search(r"verdict[^a-zA-Z0-9_]*`?(approve|request_changes|trim|burn_it_down)`?", text or "", re.I)
-    return m.group(1).lower() if m else "comment"
+    pat = r"verdict\s*[:=-]\s*`?(approve|request[\s_-]+changes|changes[\s_-]+requested|trim|burn[\s_-]+it[\s_-]+down)`?"
+    matches = re.findall(pat, text or "", re.I)
+    if not matches:
+        return "comment"
+    raw = re.sub(r"[\s-]+", "_", matches[-1].strip().lower())
+    return "request_changes" if raw == "changes_requested" else raw
 
 
 def is_test_path(path: str) -> bool:
@@ -119,8 +123,12 @@ def _review_family(family: str, api_key: str, model: str, prompt: str, head_sha:
         }, {"x-api-key": api_key, "anthropic-version": "2023-06-01"}, timeout_s)
         parts = [b.get("text", "") for b in payload.get("content") or [] if b.get("type") == "text"]
     parsed = extract_json_object("\n".join(parts))
-    return {"reviewer": model, "family": family, "head_sha": head_sha, "verdict": normalize_verdict(parsed.get("verdict")),
-            "summary": str(parsed.get("summary") or "").strip(), "p1_findings": parsed.get("p1_findings") if isinstance(parsed.get("p1_findings"), list) else []}
+    if not isinstance(parsed.get("verdict"), str) or not parsed["verdict"].strip():
+        raise ReviewError(f"{family} reviewer response missing string verdict")
+    if not isinstance(parsed.get("p1_findings"), list):
+        raise ReviewError(f"{family} reviewer response missing list p1_findings")
+    return {"reviewer": model, "family": family, "head_sha": head_sha, "verdict": normalize_verdict(parsed["verdict"]),
+            "summary": str(parsed.get("summary") or "").strip(), "p1_findings": parsed["p1_findings"]}
 
 
 def run_dual_review(

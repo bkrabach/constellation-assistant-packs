@@ -12,6 +12,9 @@ from unittest import mock
 from click.testing import CliRunner
 
 from agent_pack.bridges import (
+    _merge_and_record,
+    _verify_and_closeout,
+    already_in_beads,
     check_diff_boundaries,
     classify_checks,
     evaluate_pr,
@@ -26,6 +29,7 @@ from agent_pack.bridges import (
 )
 from agent_pack.cli import main as cli_main
 from agent_pack.review import (
+    ReviewError,
     build_prioritized_diff,
     extract_role_verdict,
     is_test_path,
@@ -106,22 +110,49 @@ class TestReviewAndBridges(unittest.TestCase):
         self.assertIn("private_personal_ref_in_public_repo", check_diff_boundaries(priv_ref, ["src/a.py"], public_repo=True, forbidden_patterns=[]))
         self.assertEqual(check_diff_boundaries(priv_ref, ["src/a.py"], public_repo=False, forbidden_patterns=[]), [])
 
-    def test_already_in_beads_issue_number_boundary(self) -> None:
-        from agent_pack.bridges import already_in_beads
+    def test_already_in_beads_issue_number_boundary_and_multi_repo_scope(self) -> None:
+        items = [{"id": "demo-10", "title": "[App] Fix login (org/a#10)", "resolution": ""}]
+        self.assertIsNone(already_in_beads(items, "org/a#1", "Other bug"))
+        self.assertIsNone(already_in_beads(items, "org/b#10", "Unrelated repo B issue"))
+        self.assertEqual(already_in_beads(items, "org/a#10", "Other bug"), "demo-10")
 
-        items = [{"id": "demo-10", "title": "[App] Fix login (issue #10)", "resolution": ""}]
-        self.assertIsNone(already_in_beads(items, "#1", "Other bug"))
-        self.assertEqual(already_in_beads(items, "#10", "Other bug"), "demo-10")
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {
+                "project": "demo", "work_tracker_bin": "amplifier-work-tracker",
+                "state_path": str(Path(td) / "state.json"), "trusted_github_authors": ["alice"],
+                "forbidden_patterns": ["amplifier-core"], "channels": {}, "roles": {},
+                "repos": [
+                    {"name": "org/a", "path": td, "prefix": "[A]", "watch_issues": True},
+                    {"name": "org/b", "path": td, "prefix": "[B]", "watch_issues": True},
+                ],
+            }
+            fake_items = json.dumps({"items": [{"id": "demo-1", "title": "[A] Bug A (org/a#12)", "resolution": ""}]})
+
+            def fake_gh(args: list[str], **kw: object) -> list[dict]:
+                repo = args[args.index("--repo") + 1]
+                return [{"number": 12, "title": f"Bug in {repo}", "body": "details", "author": {"login": "alice"}, "url": f"https://github.com/{repo}/issues/12", "labels": []}]
+
+            with mock.patch("agent_pack.bridges.run_cmd", return_value=subprocess.CompletedProcess(["x"], 0, stdout=fake_items, stderr="")), \
+                 mock.patch("agent_pack.bridges.gh_json", side_effect=fake_gh):
+                out = run_intake_bridge(cfg, dry_run=True)
+            self.assertEqual([(a["kind"], a["key"]) for a in out["github"]], [("filed_github", "org/b#12")])
 
     def test_find_dual_approval_receipt_strict_matching(self) -> None:
         head = "a" * 40
         with tempfile.TemporaryDirectory() as td:
             rdir = Path(td)
-            # Wrong SHA / P1 present should fail
-            (rdir / f"bad-{head[:9]}.json").write_text(json.dumps({
+            # P1 present or missing p1_findings field must fail
+            (rdir / f"bad1-{head[:9]}.json").write_text(json.dumps({
                 "head_sha": head,
                 "reviews": [
                     {"family": "openai", "head_sha": head, "verdict": "approve", "p1_findings": ["real bug"]},
+                    {"family": "anthropic", "head_sha": head, "verdict": "approve", "p1_findings": []},
+                ],
+            }), encoding="utf-8")
+            (rdir / f"bad2-{head[:9]}.json").write_text(json.dumps({
+                "head_sha": head,
+                "reviews": [
+                    {"family": "openai", "head_sha": head, "verdict": "approve"},
                     {"family": "anthropic", "head_sha": head, "verdict": "approve", "p1_findings": []},
                 ],
             }), encoding="utf-8")
@@ -147,7 +178,11 @@ class TestReviewAndBridges(unittest.TestCase):
         self.assertEqual(classify_checks([]), ("none", ["no_status_checks"]))
         self.assertEqual(classify_checks([{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}]), ("pending", ["ci"]))
         self.assertEqual(classify_checks([{"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"}]), ("failed", ["lint:FAILURE"]))
+        self.assertEqual(classify_checks([{"name": "skip", "status": "COMPLETED", "conclusion": "SKIPPED"}]), ("failed", ["skip:SKIPPED"]))
+        self.assertEqual(classify_checks([{"name": "neut", "status": "COMPLETED", "conclusion": "NEUTRAL"}]), ("failed", ["neut:NEUTRAL"]))
+        self.assertEqual(classify_checks([{"name": "stale", "status": "COMPLETED", "conclusion": "STALE"}]), ("failed", ["stale:STALE"]))
         self.assertEqual(classify_checks([{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}]), ("green", []))
+        self.assertEqual(classify_checks([{"context": "legacy", "state": "SUCCESS"}]), ("green", []))
 
     def test_prioritized_diff_source_first_and_truncation_disclosure(self) -> None:
         self.assertTrue(is_test_path("tests/test_app.py"))
@@ -187,8 +222,23 @@ class TestReviewAndBridges(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(str(path), out["receipt_path"])
 
+            # Malformed p1_findings (string instead of list) must raise ReviewError
+            def bad_post(url: str, body: dict, headers: dict, timeout_s: float) -> dict:
+                if "openai.com" in url:
+                    return {"output_text": json.dumps({"verdict": "approve", "summary": "oops", "p1_findings": "real bug"})}
+                return {"content": [{"type": "text", "text": json.dumps({"verdict": "approve", "summary": "clean", "p1_findings": []})}]}
+
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test", "ANTHROPIC_API_KEY": "sk-ant-test"}), \
+                 mock.patch("agent_pack.review._post_json", side_effect=bad_post):
+                with self.assertRaises(ReviewError):
+                    run_dual_review(repo, base, head, branch="worker/item-1", item_id="item-1", reviews_dir=rdir)
+
     def test_run_role_review_logs_ledger_and_report(self) -> None:
         self.assertEqual(extract_role_verdict("Looks good.\nVerdict: `trim`"), "trim")
+        self.assertEqual(extract_role_verdict("Verdict: approve | request_changes\nFinal Verdict: Request Changes"), "request_changes")
+        self.assertEqual(extract_role_verdict("Verdict: request-changes"), "request_changes")
+        self.assertEqual(extract_role_verdict("Verdict: changes requested"), "request_changes")
+        self.assertEqual(extract_role_verdict("Verdict: burn it down"), "burn_it_down")
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             repo.mkdir()
@@ -206,7 +256,7 @@ class TestReviewAndBridges(unittest.TestCase):
             self.assertTrue(ledger.is_file())
             self.assertIn("Trial #1", report.read_text(encoding="utf-8"))
 
-    def test_merge_gate_veto_blocks_while_non_veto_trim_passes(self) -> None:
+    def test_merge_gate_veto_incomplete_base_branch_and_trim(self) -> None:
         head = "b" * 40
         with tempfile.TemporaryDirectory() as td:
             rdir = Path(td) / "reviews"
@@ -223,13 +273,24 @@ class TestReviewAndBridges(unittest.TestCase):
                 "veto_roles": ["user-sentinel"], "veto_verdicts": ["request_changes", "burn_it_down"],
                 "channels": {}, "roles": {},
             }
-            repo_cfg = {"name": "org/app", "path": td, "public": True}
+            repo_cfg = {"name": "org/app", "path": td, "public": True, "base_branch": "main"}
             pr = {
-                "number": 12, "headRefOid": head, "headRefName": "worker/demo-1-fix", "isDraft": False,
-                "url": "https://github.com/org/app/pull/12", "files": [{"path": "src/a.py"}],
+                "number": 12, "headRefOid": head, "headRefName": "worker/demo-1-fix", "baseRefName": "main",
+                "isDraft": False, "url": "https://github.com/org/app/pull/12", "files": [{"path": "src/a.py"}],
                 "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}],
             }
             fake_diff = subprocess.CompletedProcess(["gh"], 0, stdout="+x = 1\n", stderr="")
+
+            # PR targeting non-base branch is skipped before gates
+            non_main = {**pr, "baseRefName": "release/v1"}
+            self.assertEqual(evaluate_pr(cfg, repo_cfg, non_main, {}, dry_run=True)["status"], "skip_non_base_branch")
+
+            # Missing or unparseable ('comment') veto-role verdict fails CLOSED (never auto-merges)
+            with mock.patch("agent_pack.bridges.run_cmd", return_value=fake_diff):
+                res_missing = evaluate_pr(cfg, repo_cfg, pr, {}, dry_run=True)
+                res_comment = evaluate_pr(cfg, repo_cfg, pr, {"role_reviews": {f"org/app#12@{head[:9]}": {"trial_id": "T-0", "verdicts": {"user-sentinel": "comment"}}}}, dry_run=True)
+            self.assertEqual(res_missing["status"], "blocked_role_incomplete")
+            self.assertEqual(res_comment["status"], "blocked_role_incomplete")
 
             # Veto role request_changes blocks auto-merge
             state_veto = {"role_reviews": {f"org/app#12@{head[:9]}": {"trial_id": "T-1", "verdicts": {"user-sentinel": "request_changes", "simplifier-craft": "approve"}}}}
@@ -244,6 +305,45 @@ class TestReviewAndBridges(unittest.TestCase):
                 res_trim = evaluate_pr(cfg, repo_cfg, pr, state_trim, dry_run=True)
             self.assertEqual(res_trim["status"], "would_auto_merge")
             self.assertEqual(res_trim["role_approvals"], "1/2")
+
+    def test_merge_uses_github_merge_commit_and_closeout_suppresses_private_url(self) -> None:
+        head, merge_oid = "c" * 40, "d" * 40
+        cfg = {"project": "demo", "channels": {}, "roles": {}, "repos": [
+            {"name": "org/public-app", "public": True},
+            {"name": "org/secret-priv", "public": False},
+        ]}
+        repo_cfg = {"name": "org/public-app", "path": "/tmp/nonexistent", "base_branch": "main"}
+        pr = {"number": 5, "headRefOid": head, "headRefName": "worker/demo-5-fix", "url": "https://github.com/org/public-app/pull/5"}
+        state: dict = {"item_sources": {}}
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gh", "pr", "merge"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="fetch failed")
+
+        with mock.patch("agent_pack.bridges.run_cmd", side_effect=fake_run), \
+             mock.patch("agent_pack.bridges.gh_json", return_value={"state": "MERGED", "mergeCommit": {"oid": merge_oid}}):
+            _merge_and_record(cfg, repo_cfg, pr, {"trial_id": "T-9", "verdicts": {"user-sentinel": "approve"}}, state)
+        self.assertEqual(state["merged_prs"]["org/public-app#5"]["merge_sha"], merge_oid)
+
+        # Public source issue routed to private repo must NOT leak private repo URL in GitHub closeout comment
+        posted_cmds: list[list[str]] = []
+        priv_url = "https://github.com/org/secret-priv/pull/99"
+        close_state = {
+            "verified_releases": {"v1.2.3": {"verdict": "PASS"}},
+            "merged_prs": {
+                "org/secret-priv#99": {
+                    "repo": "org/secret-priv", "url": priv_url,
+                    "source": {"kind": "github_issue", "repo": "org/public-app", "number": 42},
+                }
+            },
+        }
+        with mock.patch("agent_pack.bridges.run_cmd", side_effect=lambda cmd, **kw: (posted_cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""))[1]):
+            _verify_and_closeout(cfg, close_state, "v1.2.3", ["org/secret-priv#99"], dry_run=False)
+        self.assertEqual(len(posted_cmds), 1)
+        body = posted_cmds[0][posted_cmds[0].index("--body") + 1]
+        self.assertNotIn("secret-priv", body)
+        self.assertIn("v1.2.3", body)
 
     def test_post_slack_omits_redundant_role_prefix_and_release_ops_miner_depth_cap(self) -> None:
         cfg = {"channels": {"intake": "C999"}, "roles": {"intake": "chief-of-staff"}}
