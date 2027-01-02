@@ -12,6 +12,7 @@ routine engineering judgment open.
 | [Autonomous Delivery](autonomous-delivery.v1.md) | `release-conductor` | Three-channel promotion (`experimental` -> `preview` -> `recommended`), real composition graph, live verification |
 | [Empirical Evolution & Escalation](empirical-evolution-and-escalation.v1.md) | `evolution-lab`, `intent-steward` | Problems-to-Ideas Git corpus, shadow-bench proof before rollout, and narrow human-owner escalation rules |
 | [Public Base & Private Overlay](public-base-private-overlay.v1.md) | `intent-steward`, `user-sentinel`, `simplifier-craft` | Generic public pack foundations, composable local/private overlays, upstreaming reusable capabilities, public-safety boundaries |
+| [Finite Mechanical Fences & Attention Firewall](finite-fences.v1.md) | `simplifier-craft`, `intent-steward`, `user-sentinel` | Eight load-bearing mechanical walls, Trust Reset anti-bloat rule, open investigative freedom, and vetted Yes/No human attention firewall |
 
 ## Shared Engineering References
 

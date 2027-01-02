@@ -3199,6 +3199,45 @@ activity_sample = 10
         self.assertFalse((self.root / "docker_calls.json").exists())
         self.assert_clean()
 
+    def test_pr_reconcile_propagates_verification_errors_and_closes_mismatched_pr(self) -> None:
+        origin = self.add_bare_origin()
+        route = "resolve_on_complete = true\nauto_pr = true\n" + self.reviewer(APPROVE_ALL)
+        # Case A: create fails ambiguously (persisting PR), reconcile finds 1 attributed PR with mismatched headRefOid,
+        # verification fails -> closes mismatched PR with [Agent · AI] comment and propagates pr_verify error.
+        self.queue({"title": "Ambiguous create with mismatched head"})
+        self.behave(shell="echo a > a.txt && git add a.txt && git commit -qm a", reply="Done.")
+        self.gh_state(
+            fail_create="HTTP 502 Bad Gateway",
+            persist_on_fail_create=True,
+            created_url="https://github.com/example/project/pull/188",
+            list_created_override={"headRefOid": "0" * 40},
+            fail_view="HTTP 502 Bad Gateway",
+        )
+        with self.patch_origin_slug(origin):
+            rec_a = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((rec_a["outcome"], rec_a["failure_stage"], rec_a["error_class"]), ("pr_failed", "pr_verify", "pr_verification_failed"))
+        self.assertIn("closed mismatched PR https://github.com/example/project/pull/188", rec_a["pr_error"])
+        close_calls = [c for c in self.gh_calls() if c[:2] == ["pr", "close"]]
+        self.assertEqual(len(close_calls), 1)
+        self.assertTrue(any("[Agent · AI]" in a for a in close_calls[0]))
+
+        # Case B: create fails ambiguously (persisting PR), reconcile finds 1 attributed PR with matching headRefOid,
+        # verification still fails -> propagates 'manual reconciliation required' with PR URL (not stale create_exc).
+        self.queue({"title": "Ambiguous create with persistent view failure"})
+        self.behave(shell="echo b > b.txt && git add b.txt && git commit -qm b", reply="Done.")
+        self.gh_state(
+            fail_create="HTTP 502 Bad Gateway",
+            persist_on_fail_create=True,
+            created_url="https://github.com/example/project/pull/189",
+            fail_view="HTTP 503 Service Unavailable",
+        )
+        with self.patch_origin_slug(origin):
+            rec_b = self.run_once(gh_bin=str(self.gh), route=route)
+        self.assertEqual((rec_b["outcome"], rec_b["failure_stage"]), ("pr_failed", "pr_verify"))
+        self.assertIn("manual reconciliation required", rec_b["pr_error"])
+        self.assertIn("https://github.com/example/project/pull/189", rec_b["pr_error"])
+        self.assert_clean()
+
 
 if __name__ == "__main__":
     unittest.main()

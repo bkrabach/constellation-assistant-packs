@@ -78,6 +78,7 @@ class EcosystemCouncilTeamPackTests(unittest.TestCase):
             "autonomous-delivery.v1.md",
             "empirical-evolution-and-escalation.v1.md",
             "public-base-private-overlay.v1.md",
+            "finite-fences.v1.md",
         }
         self.assertEqual(set(team.charter.contracts.keys()), expected_contracts)
         perf_ref = TEAM_DIR / "charter" / "references" / "performance-engineering.md"
