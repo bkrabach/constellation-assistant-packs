@@ -29,6 +29,7 @@ SKIP_ISSUE_LABELS = frozenset({"rfc", "design", "proposal", "epic", "enhancement
 RFC_TITLE_RE = re.compile(r"^\s*\[(?:rfc|design|proposal|epic)\]", re.I)
 SLACK_TRIGGER_RE = re.compile(r"^(?:(?:<@[A-Z0-9]+>\s*)?(?:bug|fix|intake|todo|issue)\s*:\s*)(.+)$", re.I | re.S)
 _NEG_PREFIX = r"\b(?:zero|no|without|never|don't|do\s+not|not\s+modifying|outside)\s+(?:(?:modify(?:ing)?|touch(?:ing)?|chang(?:e|ing))\s+)?`?"
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _PATH_KEYS = ("state_path", "reviews_dir", "activity_feed_path", "slack_secrets_root", "ledger_path", "report_path")
 _STATE_KEYS = ("seen_issues", "seen_slack_ts", "item_sources", "role_reviews", "escalated_prs", "merged_prs", "verified_releases", "pin_alerts", "ops_offset", "ops_alerts")
 
@@ -211,6 +212,8 @@ def add_beads_item(cfg: dict[str, Any], title: str, description: str, acceptance
 
 def find_dual_approval_receipt(reviews_dir: str | Path, head_sha: str, *, required_families: tuple[str, ...] = ("openai", "anthropic")) -> tuple[bool, Path | None, str]:
     """Verify an exact-head dual-family approval receipt exists with zero P1 findings or rejections."""
+    if not _FULL_SHA_RE.fullmatch(head_sha or ""):
+        return False, None, "invalid_head_sha"
     rdir, required = Path(reviews_dir).expanduser(), set(required_families)
     if not rdir.is_dir():
         return False, None, "reviews_dir_missing"
@@ -337,19 +340,62 @@ def run_intake_bridge(cfg: dict[str, Any], *, init_baseline: bool = False, dry_r
     return {"ts_utc": _now(), "init_baseline": init_baseline, "dry_run": dry_run, "github": gh_actions, "slack": slack_actions}
 
 
-def _run_pr_role_review(cfg: dict[str, Any], repo_cfg: dict[str, Any], num: int, branch: str, head: str, receipt_path: Path, dry_run: bool) -> dict[str, Any]:
+def _fetch_verified_pr_head(local_path: str, base_branch: str, num: int, head: str) -> tuple[str | None, str]:
+    """Fetch pull/{num}/head and verify git rev-parse matches the exact 40-char headRefOid."""
+    if not _FULL_SHA_RE.fullmatch(head):
+        return None, ""
+    pr_ref = f"refs/remotes/origin/pr-{num}"
+    run_cmd(["git", "-C", local_path, "fetch", "origin", base_branch, f"+pull/{num}/head:{pr_ref}"], timeout=45)
+    fetched = run_cmd(["git", "-C", local_path, "rev-parse", pr_ref], timeout=20).stdout.strip()
+    if fetched != head:
+        return None, fetched
+    base_sha = run_cmd(["git", "-C", local_path, "merge-base", f"origin/{base_branch}", head], timeout=20).stdout.strip()
+    if not _FULL_SHA_RE.fullmatch(base_sha):
+        return None, fetched
+    return base_sha, fetched
+
+
+def _is_valid_role_review_entry(cfg: dict[str, Any], role_out: Any, head: str) -> bool:
+    """Return True iff role_out is bound to exact 40-char head_sha with complete veto-role verdicts."""
+    if not isinstance(role_out, dict) or not _FULL_SHA_RE.fullmatch(head):
+        return False
+    if role_out.get("stale") or role_out.get("dry_run") or role_out.get("error"):
+        return False
+    if str(role_out.get("head_sha") or "") != head:
+        return False
+    verdicts = role_out.get("verdicts")
+    if not isinstance(verdicts, dict):
+        return False
+    complete = {"approve", "trim", *(str(v) for v in (cfg.get("veto_verdicts") or ["request_changes", "burn_it_down"]))}
+    return all(verdicts.get(r) in complete for r in sorted(set(cfg.get("veto_roles", []))))
+
+
+def _run_pr_role_review(
+    cfg: dict[str, Any], repo_cfg: dict[str, Any], num: int, branch: str, head: str, receipt_path: Path, dry_run: bool,
+    *, base_sha: str | None = None,
+) -> dict[str, Any]:
     if not cfg.get("role_review_cmd") and not cfg.get("role_reviewers"):
-        return {"trial_id": None, "verdicts": {}}
+        return {"trial_id": None, "head_sha": head, "verdicts": {}}
     local_path, repo, base_branch = repo_cfg["path"], repo_cfg["name"], str(repo_cfg.get("base_branch") or "main")
     if dry_run:
-        return {"trial_id": "dry-run", "verdicts": {n: "approve" for n in ([str(r["name"]) for r in (cfg.get("role_reviewers") or [])] or list(cfg.get("veto_roles") or []))}, "dry_run": True}
-    run_cmd(["git", "-C", local_path, "fetch", "origin", base_branch, f"+pull/{num}/head:refs/remotes/origin/pr-{num}"], timeout=45)
-    base_sha = run_cmd(["git", "-C", local_path, "merge-base", f"origin/{base_branch}", f"refs/remotes/origin/pr-{num}"], timeout=20).stdout.strip()
+        return {"trial_id": "dry-run", "head_sha": head, "verdicts": {n: "approve" for n in ([str(r["name"]) for r in (cfg.get("role_reviewers") or [])] or list(cfg.get("veto_roles") or []))}, "dry_run": True}
+    if base_sha is None:
+        base_sha, fetched = _fetch_verified_pr_head(local_path, base_branch, num, head)
+        if base_sha is None:
+            return {"stale": True, "expected_head": head, "fetched_head": fetched}
+    elif not _FULL_SHA_RE.fullmatch(head) or not _FULL_SHA_RE.fullmatch(base_sha):
+        return {"stale": True, "expected_head": head, "fetched_head": ""}
     ctx = f"Autonomous Merge Gate check on {branch} ({head[:9]})"
     if cmd := cfg.get("role_review_cmd"):
         argv = cmd if isinstance(cmd, list) else shlex.split(str(cmd))
-        return json.loads(run_cmd([*argv, "--repo", local_path, "--base", base_sha, "--ref", f"refs/remotes/origin/pr-{num}", "--artifact", f"{repo}#{num}", "--model-review-log", str(receipt_path), "--context", ctx], timeout=210).stdout)
-    return run_role_review(local_path, base_sha, f"refs/remotes/origin/pr-{num}", f"{repo}#{num}", cfg["role_reviewers"], model_review_log=receipt_path, context=ctx, ledger_path=cfg.get("ledger_path"), report_path=cfg.get("report_path"))
+        out = json.loads(run_cmd([*argv, "--repo", local_path, "--base", base_sha, "--ref", head, "--artifact", f"{repo}#{num}", "--model-review-log", str(receipt_path), "--context", ctx], timeout=210).stdout)
+    else:
+        out = run_role_review(local_path, base_sha, head, f"{repo}#{num}", cfg["role_reviewers"], model_review_log=receipt_path, context=ctx, ledger_path=cfg.get("ledger_path"), report_path=cfg.get("report_path"))
+    if not isinstance(out, dict) or not isinstance(out.get("verdicts"), dict):
+        return {"error": "invalid_role_review_output", "head_sha": head, "verdicts": {}}
+    if out.get("head_sha") and str(out["head_sha"]) != head:
+        return {"stale": True, "expected_head": head, "fetched_head": str(out["head_sha"])}
+    return {**out, "head_sha": head}
 
 
 def _escalate_pr(cfg: dict[str, Any], state: dict[str, Any], pr_key: str, role_key: str, default_role: str, msg: str, meta: dict[str, Any], dry_run: bool) -> None:
@@ -389,7 +435,11 @@ def _merge_and_record(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[st
 
 
 def _check_role_veto(cfg: dict[str, Any], repo: str, num: int, head: str, url: str, role_out: dict[str, Any], state: dict[str, Any], dry_run: bool) -> dict[str, Any] | None:
-    pr_key, verdicts, veto_roles = f"{repo}#{num}@{head[:9]}", (role_out.get("verdicts") or {}), sorted(set(cfg.get("veto_roles", [])))
+    raw_verdicts = role_out.get("verdicts")
+    pr_key, verdicts, veto_roles = f"{repo}#{num}@{head[:9]}", (raw_verdicts if isinstance(raw_verdicts, dict) else {}), sorted(set(cfg.get("veto_roles", [])))
+    if role_out.get("error"):
+        _escalate_pr(cfg, state, pr_key, "sentinel", "user-sentinel", f"HELD auto-merge on `{repo}#{num}` (`{head[:9]}`): role review error `{role_out.get('error')}` — {url}", {"reason": "role_error", "error": str(role_out.get("error"))}, dry_run)
+        return {"pr": pr_key, "status": "blocked_role_incomplete", "error": str(role_out.get("error"))}
     if vetoes := [f"{r}:{verdicts.get(r)}" for r in veto_roles if verdicts.get(r) in set(cfg.get("veto_verdicts", ["request_changes", "burn_it_down"]))]:
         _escalate_pr(cfg, state, pr_key, "sentinel", "user-sentinel", f"VETOED auto-merge on `{repo}#{num}` (`{head[:9]}`): `{', '.join(vetoes)}` (trial `{role_out.get('trial_id')}`). Needs review — {url}", {"reason": "role_veto", "vetoes": vetoes, "trial_id": role_out.get("trial_id")}, dry_run)
         return {"pr": pr_key, "status": "vetoed_by_role", "vetoes": vetoes, "trial_id": role_out.get("trial_id")}
@@ -406,11 +456,17 @@ def evaluate_pr(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[str, Any
         return {"pr": pr_key, "status": "skip_draft"}
     if str(pr.get("baseRefName") or "") != base_branch:
         return {"pr": pr_key, "status": "skip_non_base_branch", "base": str(pr.get("baseRefName") or ""), "expected": base_branch}
+    if not _FULL_SHA_RE.fullmatch(head):
+        return {"pr": pr_key, "status": "blocked_stale_head", "expected_head": head, "fetched_head": ""}
     ok_dual, receipt_path, dual_reason = find_dual_approval_receipt(cfg["reviews_dir"], head)
     if not ok_dual or receipt_path is None:
         return {"pr": pr_key, "status": "waiting_dual_approval", "reason": dual_reason}
-    diff_text = run_cmd(["gh", "pr", "diff", str(num), "--repo", repo], timeout=45).stdout
-    if violations := check_diff_boundaries(diff_text, [str(f.get("path") or "") for f in (pr.get("files") or [])], public_repo=bool(repo_cfg.get("public", True)), forbidden_patterns=cfg.get("forbidden_patterns", [])):
+    base_sha, fetched = _fetch_verified_pr_head(repo_cfg["path"], base_branch, num, head)
+    if base_sha is None:
+        return {"pr": pr_key, "status": "blocked_stale_head", "expected_head": head, "fetched_head": fetched}
+    diff_text = run_cmd(["git", "-C", repo_cfg["path"], "diff", f"{base_sha}..{head}"], timeout=45).stdout
+    changed_files = [p for p in run_cmd(["git", "-C", repo_cfg["path"], "diff", "--no-renames", "--name-only", "-z", f"{base_sha}..{head}"], timeout=20).stdout.split("\0") if p]
+    if violations := check_diff_boundaries(diff_text, changed_files, public_repo=bool(repo_cfg.get("public", True)), forbidden_patterns=cfg.get("forbidden_patterns", [])):
         _escalate_pr(cfg, state, pr_key, "sentinel", "user-sentinel", f"BLOCKED auto-merge on `{repo}#{num}` (`{head[:9]}`): `{', '.join(violations)}` — {url}", {"reason": "boundary_violation", "violations": violations}, dry_run)
         return {"pr": pr_key, "status": "blocked_boundary", "violations": violations}
     ci_state, ci_details = classify_checks(pr.get("statusCheckRollup"))
@@ -419,10 +475,16 @@ def evaluate_pr(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[str, Any
     if ci_state == "failed":
         _escalate_pr(cfg, state, pr_key, "merge_gate", "release-shepherd", f"Hold on `{repo}#{num}` (`{head[:9]}`): CI failed ({', '.join(ci_details[:4])}) — {url}", {"reason": "ci_failed", "details": ci_details}, dry_run)
         return {"pr": pr_key, "status": "blocked_ci_failed", "details": ci_details}
-    role_cache = state.setdefault("role_reviews", {})
-    role_out = role_cache[pr_key] if pr_key in role_cache else _run_pr_role_review(cfg, repo_cfg, num, branch, head, receipt_path, dry_run)
-    if pr_key not in role_cache and not dry_run:
-        role_cache[pr_key] = role_out
+    cache_key, role_cache = f"{repo}#{num}@{head}", state.setdefault("role_reviews", {})
+    cached = role_cache.get(cache_key)
+    if _is_valid_role_review_entry(cfg, cached, head):
+        role_out = {**cached, "verdicts": dict(cached["verdicts"])}
+    else:
+        role_out = _run_pr_role_review(cfg, repo_cfg, num, branch, head, receipt_path, dry_run, base_sha=base_sha)
+        if role_out.get("stale"):
+            return {"pr": pr_key, "status": "blocked_stale_head", "expected_head": head, "fetched_head": role_out.get("fetched_head", "")}
+        if not dry_run and _is_valid_role_review_entry(cfg, role_out, head):
+            role_cache[cache_key] = {**role_out, "head_sha": head, "verdicts": dict(role_out["verdicts"])}
     if veto_res := _check_role_veto(cfg, repo, num, head, url, role_out, state, dry_run):
         return veto_res
     if not dry_run and (stale := _merge_and_record(cfg, repo_cfg, pr, role_out, state)):
