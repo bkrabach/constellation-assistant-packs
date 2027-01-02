@@ -35,7 +35,6 @@ data outside the runtime's sandboxed workspace, so the agent cannot use Git in i
 from __future__ import annotations
 
 import contextlib
-import difflib
 import errno
 import json
 import logging
@@ -73,7 +72,6 @@ MAX_REVIEW_RETRIES = 10
 RECOMMENDED_MAX_REVIEW_RETRIES = 3
 MAX_REVIEW_FEEDBACK_CHARS = 8_000
 MAX_PUBLIC_BLOB_BYTES = 20_000_000
-MAX_DIFF_SCAN_LINES = 20_000
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 FRONTEND_TEXT_ASSET_EXTS = frozenset({".js", ".mjs", ".cjs", ".css", ".map", ".json", ".svg"})
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -141,11 +139,6 @@ PR_JSON_FIELDS = (
     "body",
 )
 REJECTION_VERDICTS = frozenset({"request_changes", "reject", "rejected", "changes_requested"})
-LFS_VERSION_PREFIXES = (
-    "https://git-lfs.github.com/spec/",
-    "https://hawser.github.com/spec/",
-    "https://git-media.io/v/",
-)
 BACKENDS = ("amplifier", "agent-runtime")
 SANDBOXES = ("none", "docker")
 SANDBOX_MEMORY_RE = re.compile(r"[1-9][0-9]*[kmgKMG]?")
@@ -265,14 +258,6 @@ class _InvalidPushTarget(WorkerError):
 
 class _PreflightFailed(WorkerError):
     """Auto-PR pre-flight check failed before starting an agent turn."""
-
-
-class _ConfirmedMismatch(WorkerError):
-    """Live remote refs or PR metadata confirmed a head/base mismatch with the reviewed commit."""
-
-
-class _IndeterminateVerification(WorkerError):
-    """Post-creation verification could not determine match vs. mismatch due to incomplete or transient data."""
 
 
 # Set by SIGTERM/SIGINT. Only the model turn and the idle wait react to it, so cleanup is never cut off.
@@ -509,6 +494,47 @@ def _docker_rm_force(docker_bin: str, container_name: str, env: dict[str, str]) 
         return None
     detail = redact((proc.stderr or proc.stdout).strip())[:200]
     return f"exit {proc.returncode}: {detail}" if detail else f"exit {proc.returncode}"
+
+
+def _build_docker_sandbox_cmd(
+    *,
+    docker_bin: str,
+    image: str,
+    container_name: str,
+    user_spec: str,
+    home_tmpfs: str,
+    memory: str,
+    pids_limit: int,
+    workspace_mount: str | None = None,
+    workspace_tmpfs: str | None = None,
+    tmp_size: str = "4g",
+    env_file: Path | None = None,
+    ro_mounts: list[tuple[Path, str]] | tuple[tuple[Path, str], ...] = (),
+    extra_command: tuple[str, ...] = (),
+) -> list[str]:
+    """Build a hardened ephemeral ``docker run`` command with isolated tmpfs home and explicit mounts."""
+    return [
+        docker_bin, "run", "--rm", "-i", "--init",
+        "--name", container_name,
+        "--user", user_spec,
+        "--memory", memory,
+        "--pids-limit", str(pids_limit),
+        "--tmpfs", f"/tmp:rw,size={tmp_size}",
+        "--tmpfs", home_tmpfs,
+        *(["--tmpfs", workspace_tmpfs] if workspace_tmpfs else []),
+        "-e", "HOME=/home/worker",
+        "-e", "AMPLIFIER_HOME=/home/worker/.amplifier",
+        "-e", "AMPLIFIER_WEB_HOME=/home/worker/.amplifier-unified",
+        "-e", "AMPLIFIER_SESSION_STATE_HOME=/home/worker/.amplifier-sessions",
+        "-e", "AMPLIFIER_TERMINAL_HOME=/home/worker/.amplifier-terminal",
+        "-e", "AMPLIFIER_UNIFIED_IMPORT_HOME=/home/worker/.amplifier-import",
+        *(["-v", workspace_mount] if workspace_mount else []),
+        "-w", "/workspace",
+        *(["--env-file", str(env_file)] if env_file is not None else []),
+        *[arg for host_m, cont_m in ro_mounts for arg in ("-v", f"{host_m}:{cont_m}:ro")],
+        image,
+        *extra_command,
+    ]
 
 
 def load_worker_config(path: str | Path) -> WorkerConfig:
@@ -1125,27 +1151,20 @@ def run_acp_turn(
         user_spec, home_tmpfs = _docker_container_identity(route.sandbox_docker_bin, env)
         safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", route.name).strip(".-")[:32] or "run"
         container_name = f"amp-worker-{safe_slug}-{secrets.token_hex(4)}"
-        command = [
-            route.sandbox_docker_bin, "run", "--rm", "-i", "--init",
-            "--name", container_name,
-            "--user", user_spec,
-            "--memory", route.sandbox_memory,
-            "--pids-limit", str(route.sandbox_pids_limit),
-            "--tmpfs", "/tmp:rw,size=4g",
-            "--tmpfs", home_tmpfs,
-            "-e", "HOME=/home/worker",
-            "-e", "AMPLIFIER_HOME=/home/worker/.amplifier",
-            "-e", "AMPLIFIER_WEB_HOME=/home/worker/.amplifier-unified",
-            "-e", "AMPLIFIER_SESSION_STATE_HOME=/home/worker/.amplifier-sessions",
-            "-e", "AMPLIFIER_TERMINAL_HOME=/home/worker/.amplifier-terminal",
-            "-e", "AMPLIFIER_UNIFIED_IMPORT_HOME=/home/worker/.amplifier-import",
-            "-v", f"{cwd}:/workspace:rw",
-            "-w", "/workspace",
-            *(["--env-file", str(route.sandbox_env_file)] if route.sandbox_env_file is not None else []),
-            *[arg for host_m, cont_m in mounts for arg in ("-v", f"{host_m}:{cont_m}:ro")],
-            route.sandbox_image,
-            *route.sandbox_command,
-        ]
+        command = _build_docker_sandbox_cmd(
+            docker_bin=route.sandbox_docker_bin,
+            image=route.sandbox_image,
+            container_name=container_name,
+            user_spec=user_spec,
+            home_tmpfs=home_tmpfs,
+            memory=route.sandbox_memory,
+            pids_limit=route.sandbox_pids_limit,
+            workspace_mount=f"{cwd}:/workspace:rw",
+            tmp_size="4g",
+            env_file=route.sandbox_env_file,
+            ro_mounts=mounts,
+            extra_command=route.sandbox_command,
+        )
     elif amplifier:
         key, env = "", dict(os.environ)
         bundle = ["--bundle", cfg.amplifier_bundle] if cfg.amplifier_bundle else []
@@ -1735,68 +1754,26 @@ def _check_active(custody: subprocess.Popen | None) -> None:
 
 
 _ERROR_CLASS_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("auth_missing", (
-        "gh auth login", "gh_token", "not logged into", "authentication required", "authentication failed",
-        "bad credentials", "http 401", "status 401", "401 unauthorized", "could not read username",
-        "could not read password", "terminal prompts disabled", "missing auth", "no authentication",
-    )),
-    ("rate_limited", ("http 429", "429 too many", "rate limit", "abuse detection")),
-    ("branch_protection", (
-        "branch protection", "protected branch", "pre-receive hook declined", "remote rejected",
-        "required status check", "repository rule violations",
-    )),
-    ("invalid_target", (
-        "is archived", "no origin push url", "multiple push urls", "embed credentials", "url rewriting",
-        "unambiguous github repository", "forbidden repository", "different repositories",
-        "canonical github repository", "visibility changed", "identity changed",
-    )),
-    ("permission_denied", (
-        "http 403", "status 403", "403 forbidden", "forbidden", "permission denied", "permission to ",
-        "write access", "not accessible by integration", "insufficient github repository permission", "unauthorized",
-    )),
-    ("target_not_found", (
-        "http 404", "status 404", "404 not found", "could not resolve to a repository", "repository not found",
-        "does not appear to be a git repository", "could not read from remote repository",
-    )),
-    ("boundary_violation", (
-        "secret material", "private (-personal)", "git lfs pointer", "opaque or unsupported-encoding",
-        "uninspectable large", "embedded nul", "oversized reviewer", "oversized pr body",
-    )),
-    ("base_diverged", (
-        "not reachable from remote", "merge-base", "does not descend cleanly", "branch moved",
-        "remote default branch changed", "remote branch head moved",
-    )),
-    ("ref_conflict", (
-        "already exists", "stale info", "non-fast-forward", "fetch first",
-        "failed to push some refs", "cannot lock ref", "remote default branch", "could not be resolved",
-    )),
-    ("pr_verification_failed", (
-        "headrefoid", "head/base/repository verification", "disagreed with requested pr url",
-        "attributed pr", "manual reconciliation required",
-    )),
-    ("remote_error", (
-        "http 500", "http 502", "http 503", "http 504",
-        "internal server error", "bad gateway", "service unavailable", "gateway timeout",
-    )),
-    ("network_error", (
-        "could not resolve host", "temporary failure in name resolution", "connection refused",
-        "connection timed out", "connection reset", "network is unreachable", "ssl", "tls",
-        "eof", "broken pipe", "unable to access", "remote end hung up",
-    )),
-    ("invalid_response", (
-        "valid json", "unexpected json", "incomplete repository identity", "did not return a pr url",
-    )),
+    ("auth_missing", ("gh auth login", "gh_token", "not logged into", "authentication", "bad credentials", "401", "could not read username", "could not read password", "terminal prompts disabled")),
+    ("rate_limited", ("429", "rate limit", "abuse detection")),
+    ("branch_protection", ("branch protection", "protected branch", "pre-receive hook declined", "remote rejected", "required status check", "repository rule violations")),
+    ("invalid_target", ("is archived", "no origin push url", "multiple push urls", "embed credentials", "url rewriting", "unambiguous github repository", "forbidden repository", "different repositories", "canonical github repository", "visibility changed", "identity changed")),
+    ("permission_denied", ("403", "forbidden", "permission denied", "permission to ", "write access", "not accessible by integration", "insufficient github repository permission", "unauthorized")),
+    ("target_not_found", ("404", "could not resolve to a repository", "repository not found", "does not appear to be a git repository", "could not read from remote repository")),
+    ("boundary_violation", ("secret material", "private (-personal)", "opaque or unsupported-encoding", "uninspectable large", "embedded nul", "oversized reviewer", "oversized pr body")),
+    ("base_diverged", ("not reachable from remote", "merge-base", "does not descend cleanly", "branch moved", "remote default branch changed", "remote branch head moved")),
+    ("ref_conflict", ("already exists", "stale info", "non-fast-forward", "fetch first", "failed to push some refs", "cannot lock ref", "remote default branch", "could not be resolved")),
+    ("pr_verification_failed", ("headrefoid", "head/base/repository verification", "disagreed with requested pr url", "attributed pr", "manual reconciliation required")),
+    ("remote_error", ("http 500", "http 502", "http 503", "http 504", "internal server error", "bad gateway", "service unavailable", "gateway timeout")),
+    ("network_error", ("could not resolve host", "name resolution", "connection refused", "connection timed out", "connection reset", "network is unreachable", "ssl", "tls", "eof", "broken pipe", "unable to access", "remote end hung up")),
+    ("invalid_response", ("valid json", "unexpected json", "incomplete repository identity", "did not return a pr url")),
 )
 _GIT_STAGES = frozenset({"git_push", "remote_check", "post_push_verify", "preflight_remote"})
 _GH_STAGES = frozenset({"pr_list", "pr_create", "pr_verify", "pr_reconcile", "repo_verification", "preflight_repo"})
 
 
 def _classify_pr_error(
-    message: str,
-    *,
-    exit_code: int | None = None,
-    stage: str | None = None,
-    tool: str | None = None,
+    message: str, *, exit_code: int | None = None, stage: str | None = None, tool: str | None = None,
 ) -> str:
     """Map an auto-PR/git/gh error message and exit code to a stable ``PR_ERROR_CLASSES`` label."""
     low = message.lower()
@@ -1817,13 +1794,8 @@ def _classify_pr_error(
 
 
 def _run_interruptible(
-    argv: list[str],
-    *,
-    cwd: Path | str,
-    env: dict[str, str] | None,
-    timeout_s: float,
-    custody: subprocess.Popen | None,
-    label: str,
+    argv: list[str], *, cwd: Path | str, env: dict[str, str] | None, timeout_s: float,
+    custody: subprocess.Popen | None, label: str,
 ) -> tuple[int, str, str]:
     """Run one subprocess while honoring stop requests and custody loss."""
     _check_active(custody)
@@ -1833,12 +1805,13 @@ def _run_interruptible(
     with tempfile.TemporaryFile("w+", errors="replace") as out, tempfile.TemporaryFile("w+", errors="replace") as err:
         try:
             proc = subprocess.Popen(
-                argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                stdout=out, stderr=err, start_new_session=True,
+                argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
             )
         except (OSError, ValueError) as exc:
-            err_cls = "tool_missing" if isinstance(exc, FileNotFoundError) else None
-            raise WorkerError(f"{label} did not run: {exc}", error_class=err_cls) from exc
+            raise WorkerError(
+                f"{label} did not run: {exc}",
+                error_class="tool_missing" if isinstance(exc, FileNotFoundError) else None,
+            ) from exc
         try:
             while proc.poll() is None:
                 _check_active(custody)
@@ -1853,45 +1826,19 @@ def _run_interruptible(
         return proc.returncode, out.read(), err.read()
 
 
-def _remaining_timeout(deadline: float, label: str, *, failure_stage: str | None = None) -> float:
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise WorkerError(f"{label} exceeded timeout", failure_stage=failure_stage, error_class="timeout")
-    return left
-
-
 def _run_git(
-    *args: str,
-    cwd: Path | str,
-    env: dict[str, str] | None = None,
-    custody: subprocess.Popen | None = None,
-    timeout_s: float = 60.0,
-    deadline: float | None = None,
-    label: str = "git",
-    failure_stage: str | None = None,
+    *args: str, cwd: Path | str, env: dict[str, str] | None = None, custody: subprocess.Popen | None = None,
+    timeout_s: float = 60.0, deadline: float | None = None, label: str = "git", failure_stage: str | None = None,
 ) -> tuple[int, str, str]:
     """Run one Git command through ``_run_interruptible``, bounded by ``deadline`` or ``timeout_s``."""
-    effective_timeout = (
-        _remaining_timeout(deadline, label, failure_stage=failure_stage)
-        if deadline is not None
-        else timeout_s
-    )
+    effective = (deadline - time.monotonic()) if deadline is not None else timeout_s
+    if effective <= 0:
+        raise WorkerError(f"{label} exceeded timeout", failure_stage=failure_stage, error_class="timeout")
     try:
-        return _run_interruptible(
-            _git_prefix(*args),
-            cwd=cwd,
-            env=env,
-            timeout_s=effective_timeout,
-            custody=custody,
-            label=label,
-        )
+        return _run_interruptible(_git_prefix(*args), cwd=cwd, env=env, timeout_s=effective, custody=custody, label=label)
     except WorkerError as exc:
-        if failure_stage and not exc.failure_stage:
-            exc.failure_stage = failure_stage
-        if not exc.error_class:
-            exc.error_class = _classify_pr_error(
-                str(exc), exit_code=exc.exit_code, stage=failure_stage, tool="git",
-            )
+        exc.failure_stage = exc.failure_stage or failure_stage
+        exc.error_class = exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage=failure_stage, tool="git")
         raise
 
 
@@ -1900,7 +1847,6 @@ def _github_repo_slug(url: str) -> str | None:
     raw = url.strip()
     if not raw or any(ch.isspace() for ch in raw):
         return None
-    host = path = ""
     if "://" in raw:
         try:
             parsed = urlsplit(raw)
@@ -1910,8 +1856,7 @@ def _github_repo_slug(url: str) -> str | None:
             return None
         if parsed.scheme == "https" and (parsed.username is not None or parsed.password is not None):
             return None
-        host = (parsed.hostname or "").lower()
-        path = parsed.path
+        host, path = (parsed.hostname or "").lower(), parsed.path
     elif "@" in raw and ":" in raw:
         userinfo, rest = raw.split("@", 1)
         if not userinfo or "/" in userinfo:
@@ -1920,15 +1865,11 @@ def _github_repo_slug(url: str) -> str | None:
         host = host_part.lower()
     else:
         return None
-    if not host or "." not in host:
-        return None
     segments = [seg for seg in path.strip("/").split("/") if seg]
-    if len(segments) != 2:
+    if not host or "." not in host or len(segments) != 2:
         return None
     owner, repo = segments[0], segments[1].removesuffix(".git")
-    if owner in (".", "..") or repo in (".", ".."):
-        return None
-    if not REPO_SEGMENT_RE.fullmatch(owner) or not REPO_SEGMENT_RE.fullmatch(repo):
+    if owner in (".", "..") or repo in (".", "..") or not REPO_SEGMENT_RE.fullmatch(owner) or not REPO_SEGMENT_RE.fullmatch(repo):
         return None
     return f"{host}/{owner}/{repo}"
 
@@ -1944,12 +1885,8 @@ def _has_http_userinfo(url: str) -> bool:
 
 
 def _resolve_push_target(
-    cfg: WorkerConfig,
-    route: Route,
-    *,
-    failure_stage: str = "target_resolution",
-    custody: subprocess.Popen | None = None,
-    deadline: float | None = None,
+    cfg: WorkerConfig, route: Route, *, failure_stage: str = "target_resolution",
+    custody: subprocess.Popen | None = None, deadline: float | None = None,
 ) -> tuple[str, str]:
     """Resolve and validate the exact push URL and GitHub repo slug for ``origin``."""
     repo = str(route.repo_path)
@@ -1958,31 +1895,16 @@ def _resolve_push_target(
         return _InvalidPushTarget(msg, failure_stage=failure_stage, error_class="invalid_target")
 
     def git_out(*args: str, label: str) -> str:
-        rc, stdout, _ = _run_git(
-            "-C", repo, *args,
-            cwd=route.repo_path,
-            custody=custody,
-            deadline=deadline,
-            label=label,
-            failure_stage=failure_stage,
-        )
-        return stdout.strip() if rc == 0 else ""
+        rc, out, _ = _run_git("-C", repo, *args, cwd=route.repo_path, custody=custody, deadline=deadline, label=label, failure_stage=failure_stage)
+        return out.strip() if rc == 0 else ""
 
-    push_urls = [
-        u.strip()
-        for u in git_out("remote", "get-url", "--push", "--all", "origin", label="git remote get-url").splitlines()
-        if u.strip()
-    ]
-    fetch_urls = [
-        u.strip()
-        for u in git_out("remote", "get-url", "--all", "origin", label="git remote get-url").splitlines()
-        if u.strip()
-    ]
+    push_urls = [u.strip() for u in git_out("remote", "get-url", "--push", "--all", "origin", label="git remote get-url").splitlines() if u.strip()]
+    fetch_urls = [u.strip() for u in git_out("remote", "get-url", "--all", "origin", label="git remote get-url").splitlines() if u.strip()]
     if not push_urls:
         raise fail("repository has no origin push URL")
     if len(push_urls) != 1:
         raise fail("origin has multiple push URLs; refusing ambiguous push destination")
-    if any(_has_http_userinfo(url) for url in (*push_urls, *fetch_urls)):
+    if any(_has_http_userinfo(u) for u in (*push_urls, *fetch_urls)):
         raise fail("origin HTTP(S) URL must not embed credentials; use a credential helper")
     push_url = push_urls[0]
     raw_urls = [
@@ -1991,21 +1913,15 @@ def _resolve_push_target(
         for u in git_out("config", "--get-all", key, label="git config").splitlines()
         if u.strip()
     ]
-    raw_rewrites = git_out(
-        "config", "--null", "--get-regexp", r"^url\..*\.(push)?insteadof$", label="git config",
-    )
-    for entry in raw_rewrites.split("\0"):
+    for entry in git_out("config", "--null", "--get-regexp", r"^url\..*\.(push)?insteadof$", label="git config").split("\0"):
         if "\n" in entry:
             _, prefix = entry.split("\n", 1)
             if prefix and any(u.startswith(prefix) for u in (*raw_urls, push_url)):
-                raise fail(
-                    "origin push URL is subject to Git URL rewriting; refusing ambiguous push destination"
-                )
+                raise fail("origin push URL is subject to Git URL rewriting; refusing ambiguous push destination")
     gh_repo = _github_repo_slug(push_url)
     if not gh_repo:
         raise fail("cannot derive an unambiguous GitHub repository from origin push URL")
-    forbidden = forbidden_match([*push_urls, *fetch_urls, gh_repo], cfg.forbidden_repos)
-    if forbidden:
+    if forbidden := forbidden_match([*push_urls, *fetch_urls, gh_repo], cfg.forbidden_repos):
         raise fail(f"origin remote targets a forbidden repository ({forbidden})")
     for fetch_url in fetch_urls:
         fetch_slug = _github_repo_slug(fetch_url)
@@ -2015,336 +1931,131 @@ def _resolve_push_target(
 
 
 def _is_ancestor(
-    repo: str,
-    ancestor: str,
-    descendant: str,
-    *,
-    custody: subprocess.Popen | None = None,
-    deadline: float | None = None,
-    timeout_s: float = 60.0,
-    failure_stage: str | None = None,
+    repo: str, ancestor: str, descendant: str, *,
+    custody: subprocess.Popen | None = None, deadline: float | None = None,
+    timeout_s: float = 60.0, failure_stage: str | None = None,
 ) -> bool:
     if ancestor == descendant:
         _check_active(custody)
-        if deadline is not None:
-            _remaining_timeout(deadline, "git merge-base", failure_stage=failure_stage)
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            raise WorkerError("git merge-base exceeded timeout", failure_stage=failure_stage, error_class="timeout")
         return True
     rc, _, stderr = _run_git(
         "-C", repo, "merge-base", "--is-ancestor", ancestor, descendant,
-        cwd=repo,
-        custody=custody,
-        timeout_s=timeout_s,
-        deadline=deadline,
-        label="git merge-base",
-        failure_stage=failure_stage,
+        cwd=repo, custody=custody, timeout_s=timeout_s, deadline=deadline, label="git merge-base", failure_stage=failure_stage,
     )
-    if rc == 0:
-        return True
-    if rc == 1:
-        return False
+    if rc in (0, 1):
+        return rc == 0
     detail = redact(stderr).strip()[:300]
     raise WorkerError(
         f"git merge-base failed (exit {rc}): {detail}",
-        failure_stage=failure_stage,
-        exit_code=rc,
+        failure_stage=failure_stage, exit_code=rc,
         error_class=_classify_pr_error(detail, exit_code=rc, stage=failure_stage, tool="git"),
     )
 
 
 def _commit_exists(
-    repo: str,
-    sha: str,
-    *,
-    custody: subprocess.Popen | None = None,
-    deadline: float | None = None,
-    timeout_s: float = 60.0,
-    failure_stage: str | None = None,
+    repo: str, sha: str, *, custody: subprocess.Popen | None = None,
+    deadline: float | None = None, timeout_s: float = 60.0, failure_stage: str | None = None,
 ) -> bool:
     rc, _, _ = _run_git(
         "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}",
-        cwd=repo,
-        custody=custody,
-        timeout_s=timeout_s,
-        deadline=deadline,
-        label="git cat-file",
-        failure_stage=failure_stage,
+        cwd=repo, custody=custody, timeout_s=timeout_s, deadline=deadline, label="git cat-file", failure_stage=failure_stage,
     )
     return rc == 0
 
 
-def _inspect_remote_refs(
-    repo: str,
-    push_url: str,
-    branch: str | None,
-    push_env: dict[str, str],
-    custody: subprocess.Popen | None,
-    *,
-    timeout_s: float = PR_TIMEOUT_S,
-    deadline: float | None = None,
-    failure_stage: str = "remote_check",
+def _remote_refs(
+    repo: str, push_url: str, branch: str | None, push_env: dict[str, str], custody: subprocess.Popen | None, *,
+    timeout_s: float = PR_TIMEOUT_S, deadline: float | None = None, failure_stage: str = "remote_check",
 ) -> tuple[str, str, str]:
-    """Return ``(base_branch, remote_base_sha, remote_branch_sha)`` in one ``ls-remote`` lookup."""
+    """Return ``(base_branch, remote_base_sha, remote_branch_sha)`` in one ``ls-remote`` lookup (fetching base if missing)."""
     remote_ref = f"refs/heads/{branch}" if branch else ""
     effective_deadline = deadline if deadline is not None else time.monotonic() + timeout_s
 
     def run_git(*args: str, label: str) -> tuple[int, str, str]:
         return _run_git(
-            *args,
-            cwd=repo,
-            env=push_env,
-            custody=custody,
-            deadline=effective_deadline,
-            label=label,
-            failure_stage=failure_stage,
+            *args, cwd=repo, env=push_env, custody=custody,
+            deadline=effective_deadline, label=label, failure_stage=failure_stage,
         )
 
     def query() -> tuple[str, str, str]:
         refs = ("HEAD", remote_ref) if remote_ref else ("HEAD",)
-        rc, stdout, stderr = run_git("-C", repo, "ls-remote", "--symref", push_url, *refs, label="git ls-remote")
+        rc, out, err = run_git("-C", repo, "ls-remote", "--symref", push_url, *refs, label="git ls-remote")
         if rc != 0:
-            detail = redact((stderr or stdout).strip())[:400]
+            detail = redact((err or out).strip())[:400]
             raise WorkerError(
                 f"git ls-remote failed (exit {rc}): {detail}",
-                failure_stage=failure_stage,
-                exit_code=rc,
+                failure_stage=failure_stage, exit_code=rc,
                 error_class=_classify_pr_error(detail, exit_code=rc, stage=failure_stage, tool="git"),
             )
         base_branch = base_sha = branch_sha = ""
-        for line in stdout.splitlines():
+        for line in out.splitlines():
             if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
                 base_branch = line.removeprefix("ref: refs/heads/").removesuffix("\tHEAD").strip()
             elif line.endswith("\tHEAD"):
-                candidate = line.split("\t", 1)[0].strip()
-                if SHA_RE.fullmatch(candidate):
-                    base_sha = candidate
+                cand = line.split("\t", 1)[0].strip()
+                if SHA_RE.fullmatch(cand):
+                    base_sha = cand
             elif remote_ref and line.endswith(f"\t{remote_ref}"):
-                candidate = line.split("\t", 1)[0].strip()
-                if SHA_RE.fullmatch(candidate):
-                    branch_sha = candidate
+                cand = line.split("\t", 1)[0].strip()
+                if SHA_RE.fullmatch(cand):
+                    branch_sha = cand
         if not base_branch or not base_sha:
-            raise WorkerError(
-                "cannot determine remote default base branch and tip SHA",
-                failure_stage=failure_stage,
-                error_class="ref_conflict",
-            )
+            raise WorkerError("cannot determine remote default base branch and tip SHA", failure_stage=failure_stage, error_class="ref_conflict")
         return base_branch, base_sha, branch_sha
 
     base_branch, base_sha, branch_sha = query()
     if not _commit_exists(repo, base_sha, custody=custody, deadline=effective_deadline, failure_stage=failure_stage):
-        rc, stdout, stderr = run_git(
+        rc, out, err = run_git(
             "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-            push_url, f"refs/heads/{base_branch}",
-            label="git fetch",
+            push_url, f"refs/heads/{base_branch}", label="git fetch",
         )
         if rc != 0:
-            detail = redact((stderr or stdout).strip())[:400]
+            detail = redact((err or out).strip())[:400]
             raise WorkerError(
                 f"git fetch {base_branch} failed (exit {rc}): {detail}",
-                failure_stage=failure_stage,
-                exit_code=rc,
+                failure_stage=failure_stage, exit_code=rc,
                 error_class=_classify_pr_error(detail, exit_code=rc, stage=failure_stage, tool="git"),
             )
-        new_branch, new_sha, branch_sha = query()
-        if new_branch != base_branch:
-            raise _ConfirmedMismatch(
-                f"remote default branch changed from {base_branch} to {new_branch} during fetch",
-                failure_stage=failure_stage,
-                error_class="base_diverged",
-            )
-        if not _commit_exists(repo, new_sha, custody=custody, deadline=effective_deadline, failure_stage=failure_stage):
-            raise WorkerError(
-                f"remote base commit {new_sha[:12]} is unavailable locally after fetch",
-                failure_stage=failure_stage,
-                error_class="git_error",
-            )
-        base_sha = new_sha
+        base_branch, base_sha, branch_sha = query()
+        if not _commit_exists(repo, base_sha, custody=custody, deadline=effective_deadline, failure_stage=failure_stage):
+            raise WorkerError(f"remote base commit {base_sha[:12]} is unavailable locally after fetch", failure_stage=failure_stage, error_class="git_error")
     return base_branch, base_sha, branch_sha
 
 
 def _verify_remote_branch_pushed(
-    repo: str,
-    push_url: str,
-    branch: str,
-    head: str,
-    push_env: dict[str, str],
-    custody: subprocess.Popen | None,
-    *,
+    repo: str, push_url: str, branch: str, head: str, push_env: dict[str, str], custody: subprocess.Popen | None, *,
     timeout_s: float | None = None,
 ) -> bool | None:
     """Bounded remote-ref check after an ambiguous push; returns True, False, or None if inconclusive."""
     remote_ref = f"refs/heads/{branch}"
     effective_timeout = PREFLIGHT_TIMEOUT_S if timeout_s is None else timeout_s
     try:
-        rc, stdout, _ = _run_git(
+        rc, out, _ = _run_git(
             "-C", repo, "ls-remote", push_url, remote_ref,
-            cwd=repo,
-            env=push_env,
-            custody=custody,
-            timeout_s=effective_timeout,
-            label="git ls-remote",
-            failure_stage="git_push",
+            cwd=repo, env=push_env, custody=custody, timeout_s=effective_timeout, label="git ls-remote", failure_stage="git_push",
         )
     except (WorkerError, OSError, subprocess.SubprocessError):
         return None
     if rc != 0:
         return None
-    matched_shas: list[str] = []
-    for line in stdout.splitlines():
+    matched: list[str] = []
+    for line in out.splitlines():
         if not line.strip():
             continue
         sha, sep, ref = line.partition("\t")
         if not sep or not SHA_RE.fullmatch(sha.strip()):
             return None
         if ref == remote_ref:
-            matched_shas.append(sha.strip())
-    if not matched_shas:
+            matched.append(sha.strip())
+    if not matched:
         return False
-    if len(matched_shas) > 1:
-        return None
-    return matched_shas[0] == head
-
-
-def _has_private_repo_ref(text: str) -> bool:
-    """Check for private ``-personal`` / ``_personal`` repository references."""
-    return bool(PRIVATE_SUFFIX_RE.search(text))
-
-
-def _has_secret(text: str) -> bool:
-    return bool(SECRET_RE.search(text))
-
-
-def _blob_matches(data: bytes, predicate) -> bool:
-    """Check raw bytes as UTF-8 and all byte alignments of UTF-16LE/BE and UTF-32LE/BE."""
-    if predicate(data.decode("utf-8", errors="replace")):
-        return True
-    for width, enc in ((2, "utf-16-le"), (2, "utf-16-be"), (4, "utf-32-le"), (4, "utf-32-be")):
-        for offset in range(width):
-            chunk = data[offset:]
-            usable = len(chunk) - (len(chunk) % width)
-            if usable >= width and predicate(chunk[:usable].decode(enc, errors="replace")):
-                return True
-    return False
-
-
-def _is_lfs_pointer(data: bytes) -> bool:
-    if len(data) > 4096 or b"\0" in data:
-        return False
-    fields: dict[str, str] = {}
-    for line in data.removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="ignore").splitlines():
-        if " " in line:
-            key, val = line.split(" ", 1)
-            fields.setdefault(key, val.strip())
-    return fields.get("version", "").startswith(LFS_VERSION_PREFIXES) and fields.get("oid", "").startswith("sha256:")
-
-
-def _is_frontend_text_asset(rel_path: str) -> bool:
-    return bool(rel_path) and Path(rel_path).suffix.lower() in FRONTEND_TEXT_ASSET_EXTS
-
-
-def _split_lf_lines(text: str) -> list[str]:
-    if not text:
-        return []
-    parts = text.split("\n")
-    lines = [part + "\n" for part in parts[:-1]]
-    if parts[-1]:
-        lines.append(parts[-1])
-    return lines
-
-
-def _text_introduces_pattern(old_text: str, new_text: str, pattern: re.Pattern[str]) -> bool:
-    """True if ``new_text`` has any ``pattern`` match not inside a single untouched line block from ``old_text``."""
-    matches = [match.span() for match in pattern.finditer(new_text)]
-    if not matches or old_text == new_text:
-        return False
-    old_lines = _split_lf_lines(old_text)
-    new_lines = _split_lf_lines(new_text)
-    min_len = min(len(old_lines), len(new_lines))
-    prefix = 0
-    while prefix < min_len and old_lines[prefix] == new_lines[prefix]:
-        prefix += 1
-    suffix = 0
-    while suffix < min_len - prefix and old_lines[-1 - suffix] == new_lines[-1 - suffix]:
-        suffix += 1
-    offsets = [0] * (len(new_lines) + 1)
-    pos = 0
-    for idx, line in enumerate(new_lines):
-        pos += len(line)
-        offsets[idx + 1] = pos
-    prefix_end = offsets[prefix]
-    suffix_start = offsets[len(new_lines) - suffix]
-    # Keep prefix and suffix as separate equal blocks (never merge across an edit/deletion boundary).
-    remaining = [
-        (start, end)
-        for start, end in matches
-        if not ((prefix > 0 and end <= prefix_end) or (suffix > 0 and start >= suffix_start))
-    ]
-    if not remaining:
-        return False
-    mid_old = old_lines[prefix : len(old_lines) - suffix]
-    mid_new = new_lines[prefix : len(new_lines) - suffix]
-    if not mid_old or not mid_new or len(mid_old) + len(mid_new) > MAX_DIFF_SCAN_LINES:
-        return True
-    equal_spans: list[tuple[int, int]] = []
-    for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, mid_old, mid_new, autojunk=False).get_opcodes():
-        if tag == "equal" and j2 > j1:
-            equal_spans.append((offsets[prefix + j1], offsets[prefix + j2]))
-    span_idx = 0
-    for start, end in remaining:
-        while span_idx < len(equal_spans) and equal_spans[span_idx][1] <= start:
-            span_idx += 1
-        if span_idx >= len(equal_spans):
-            return True
-        eq_start, eq_end = equal_spans[span_idx]
-        if not (eq_start <= start and end <= eq_end):
-            return True
-    return False
-
-
-def _blob_introduces_pattern(
-    repo: str,
-    *,
-    pattern: re.Pattern[str],
-    old_mode: str,
-    new_mode: str,
-    old_sha: str,
-    new_sha: str,
-    status: str,
-    new_blob: bytes,
-) -> bool:
-    """True if ``new_blob`` introduces a ``pattern`` match (full scan for new/non-UTF-8 files; diff scan for modified UTF-8 text)."""
-    if not _blob_matches(new_blob, pattern.search):
-        return False
-    is_modified_regular = (
-        status == "M"
-        and old_mode in REGULAR_FILE_MODES
-        and new_mode in REGULAR_FILE_MODES
-        and bool(old_sha.strip("0"))
-        and bool(SHA_RE.fullmatch(old_sha))
-    )
-    if not is_modified_regular:
-        return True
-    if old_sha == new_sha:
-        return False
-    if b"\0" in new_blob:
-        return True
-    try:
-        new_text = new_blob.decode("utf-8")
-    except UnicodeDecodeError:
-        return True
-    if not pattern.search(new_text):
-        return True
-    old_blob = _read_git_object(repo, "blob", old_sha)
-    if b"\0" in old_blob:
-        return True
-    try:
-        old_text = old_blob.decode("utf-8")
-    except UnicodeDecodeError:
-        return True
-    return _text_introduces_pattern(old_text, new_text, pattern)
+    return matched[0] == head if len(matched) == 1 else None
 
 
 def _is_inspectable_public_blob(data: bytes, *, allow_sparse_controls: bool = False) -> bool:
-    """True for inspectable UTF-8 or BOM-marked UTF-16/UTF-32 text (blocks opaque/compressed blobs)."""
+    """True for inspectable UTF-8 (or BOM UTF-16/UTF-32) text; allows sparse controls on built frontend assets."""
     if not data:
         return True
     if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
@@ -2363,131 +2074,14 @@ def _is_inspectable_public_blob(data: bytes, *, allow_sparse_controls: bool = Fa
         return False
     if allow_sparse_controls and enc == "utf-8":
         max_controls = len(text) // MAX_FRONTEND_CONTROL_CHAR_DENOM
-        count = 0
-        for _ in CONTROL_CHAR_RE.finditer(text):
-            count += 1
-            if count > max_controls:
-                return False
-        return True
+        return sum(1 for _ in CONTROL_CHAR_RE.finditer(text)) <= max_controls
     return CONTROL_CHAR_RE.search(text) is None
-
-
-def _gh_json(
-    cfg: WorkerConfig,
-    cwd: Path,
-    custody: subprocess.Popen | None,
-    expected: type,
-    *args: str,
-    timeout_s: float = PR_TIMEOUT_S,
-    failure_stage: str | None = None,
-) -> object:
-    try:
-        rc, stdout, stderr = _gh(cfg, cwd, custody, *args, timeout_s=timeout_s)
-    except WorkerError as exc:
-        if failure_stage and not exc.failure_stage:
-            exc.failure_stage = failure_stage
-        if not exc.error_class:
-            exc.error_class = _classify_pr_error(str(exc), exit_code=exc.exit_code, stage=failure_stage, tool="gh")
-        raise
-    label = f"gh {' '.join(args[:2])}".strip()
-    if rc != 0:
-        detail = redact((stderr or stdout).strip())[:400]
-        raise WorkerError(
-            f"{label} failed (exit {rc}): {detail}",
-            failure_stage=failure_stage,
-            exit_code=rc,
-            error_class=_classify_pr_error(detail, exit_code=rc, stage=failure_stage, tool="gh"),
-        )
-    try:
-        data = json.loads(stdout)
-    except ValueError as exc:
-        raise WorkerError(
-            f"{label} did not return valid JSON", failure_stage=failure_stage, error_class="invalid_response",
-        ) from exc
-    if not isinstance(data, expected):
-        raise WorkerError(
-            f"{label} returned unexpected JSON type", failure_stage=failure_stage, error_class="invalid_response",
-        )
-    return data
-
-
-def _verify_canonical_repo(
-    cfg: WorkerConfig,
-    repo: Path,
-    gh_repo: str,
-    custody: subprocess.Popen | None,
-    *,
-    timeout_s: float = PR_TIMEOUT_S,
-    failure_stage: str = "repo_verification",
-    check_writable: bool = False,
-) -> tuple[str, bool]:
-    """Verify canonical GitHub repo identity before pushing; return ``(repo_id, is_private)``."""
-    info = _gh_json(
-        cfg, repo, custody, dict, "repo", "view", gh_repo, "--json", ",".join(REPO_JSON_FIELDS),
-        timeout_s=timeout_s, failure_stage=failure_stage,
-    )
-    assert isinstance(info, dict)
-    repo_id = info.get("id")
-    name_with_owner, canonical_url, is_private = info.get("nameWithOwner"), info.get("url"), info.get("isPrivate")
-    if (
-        not isinstance(repo_id, (str, int))
-        or isinstance(repo_id, bool)
-        or not str(repo_id).strip()
-        or not isinstance(name_with_owner, str)
-        or not isinstance(canonical_url, str)
-        or type(is_private) is not bool
-    ):
-        raise WorkerError(
-            "gh repo view returned incomplete repository identity metadata",
-            failure_stage=failure_stage,
-            error_class="invalid_response",
-        )
-    canonical_slug = _github_repo_slug(canonical_url)
-    expected_owner_repo = gh_repo.split("/", 1)[1] if gh_repo.count("/") == 2 else ""
-    if not canonical_slug or canonical_slug.casefold() != gh_repo.casefold():
-        raise _InvalidPushTarget(
-            "origin repository identity does not match canonical GitHub repository",
-            failure_stage=failure_stage,
-            error_class="invalid_target",
-        )
-    if name_with_owner.strip().casefold() != expected_owner_repo.casefold():
-        raise _InvalidPushTarget(
-            "origin repository name does not match canonical GitHub repository",
-            failure_stage=failure_stage,
-            error_class="invalid_target",
-        )
-    forbidden = forbidden_match([canonical_slug, name_with_owner], cfg.forbidden_repos)
-    if forbidden:
-        raise _InvalidPushTarget(
-            f"canonical repository targets a forbidden repository ({forbidden})",
-            failure_stage=failure_stage,
-            error_class="invalid_target",
-        )
-    if check_writable:
-        if info.get("isArchived") is True:
-            raise _PreflightFailed(
-                f"origin repository {gh_repo} is archived and cannot accept pull requests",
-                failure_stage=failure_stage,
-                error_class="invalid_target",
-            )
-        perm = info.get("viewerPermission")
-        if isinstance(perm, str) and perm.strip().upper() in {"NONE", "READ", "TRIAGE"}:
-            raise _PreflightFailed(
-                f"insufficient GitHub repository permission ({perm.strip().upper()}) for {gh_repo}",
-                failure_stage=failure_stage,
-                error_class="permission_denied",
-            )
-    return str(repo_id).strip(), is_private
 
 
 def _read_git_object(repo: str, kind: str, sha: str) -> bytes:
     size_text = _git("-C", repo, "cat-file", "-s", sha)
     if not size_text.isdigit() or int(size_text) > MAX_PUBLIC_BLOB_BYTES:
-        raise WorkerError(
-            f"refusing to publish uninspectable large {kind} object",
-            failure_stage="boundary_check",
-            error_class="boundary_violation",
-        )
+        raise WorkerError(f"refusing to publish uninspectable large {kind} object", failure_stage="boundary_check", error_class="boundary_violation")
     try:
         proc = subprocess.run([*_git_prefix("-C", repo), "cat-file", kind, sha], capture_output=True, timeout=60)
     except subprocess.TimeoutExpired as exc:
@@ -2495,63 +2089,45 @@ def _read_git_object(repo: str, kind: str, sha: str) -> bytes:
     except OSError as exc:
         raise WorkerError(f"could not read {kind} {sha[:12]}: {exc}", failure_stage="boundary_check", error_class="git_error") from exc
     if proc.returncode != 0:
-        raise WorkerError(
-            f"could not read {kind} {sha[:12]} for publication boundary check",
-            failure_stage="boundary_check",
-            exit_code=proc.returncode,
-            error_class="git_error",
-        )
+        raise WorkerError(f"could not read {kind} {sha[:12]} for publication boundary check", failure_stage="boundary_check", exit_code=proc.returncode, error_class="git_error")
     return proc.stdout
 
 
 def _check_publication_boundaries(
-    repo: str,
-    gh_repo: str,
-    *,
-    is_private: bool,
-    base: str,
-    head: str,
-    item_id: str,
-    branch_prefix: str,
-    branch: str,
-    pr_title: str,
-    pr_body: str,
+    repo: str, gh_repo: str, *, is_private: bool, base: str, head: str,
+    item_id: str, branch_prefix: str, branch: str, pr_title: str, pr_body: str,
     custody: subprocess.Popen | None = None,
 ) -> None:
-    """Enforce pre-push secret checks (always) and ``-personal`` checks (non-private / public repos)."""
-
+    """Enforce pre-push diff-based secret checks (always) and ``-personal`` + text-blob checks (public repos)."""
     def reject(msg: str) -> WorkerError:
         return WorkerError(msg, failure_stage="boundary_check", error_class="boundary_violation")
 
     commits = [line.strip() for line in _git("-C", repo, "rev-list", f"{base}..{head}").splitlines() if line.strip()]
     if not commits:
         raise reject("refusing to publish without verifiable commits in the reviewed range")
-    repo_name = gh_repo.rsplit("/", 1)[-1].lower()
-    check_private = not (is_private and repo_name.endswith("-personal"))
+    check_private = not (is_private and gh_repo.rsplit("/", 1)[-1].lower().endswith("-personal"))
 
     def check_text(label: str, text: str, *, secrets_check: bool = True) -> None:
-        if secrets_check and _has_secret(text):
+        if secrets_check and SECRET_RE.search(text):
             raise reject(f"refusing to publish secret material in {label}")
-        if check_private and _has_private_repo_ref(text):
-            raise reject(
-                f"refusing to publish private (-personal) reference in {label} to public repository {gh_repo}"
-            )
+        if check_private and PRIVATE_SUFFIX_RE.search(text):
+            raise reject(f"refusing to publish private (-personal) reference in {label} to public repository {gh_repo}")
 
     check_text("item id", item_id, secrets_check=False)
     check_text("branch prefix", branch_prefix, secrets_check=False)
     for label, content in (("branch name", branch), ("PR title", pr_title), ("PR body", pr_body)):
         check_text(label, content)
+    check_text("commit message", _git("-C", repo, "log", "--format=%B", f"{base}..{head}"))
 
-    seen_entries: set[tuple[str, str, str, str, str, bool]] = set()
+    seen_blobs: set[tuple[str, str, bool]] = set()
     for commit in commits:
         _check_active(custody)
-        raw_commit = _read_git_object(repo, "commit", commit)
-        if _blob_matches(raw_commit, _has_secret):
-            raise reject("refusing to publish secret material in commit object")
-        if check_private and _blob_matches(raw_commit, _has_private_repo_ref):
-            raise reject(
-                f"refusing to publish private (-personal) reference in commit object to public repository {gh_repo}"
-            )
+        # 1. Diff-based scan of newly added lines in this commit (avoids false positives on untouched legacy lines).
+        patch = _git("-C", repo, "diff-tree", "-p", "--unified=0", "--no-color", "--no-renames", "--no-textconv", "--no-ext-diff", "--root", "-m", commit)
+        for line in patch.splitlines():
+            if line.startswith("+") and not line.startswith("+++ "):
+                check_text("blob content", line[1:])
+        # 2. Tree-entry path, size, binary/non-UTF-8 secret check, and public-repo inspectability check.
         raw = _git("-C", repo, "diff-tree", "--no-commit-id", "--root", "-r", "-t", "-m", "-z", "--no-renames", commit)
         parts = [p for p in raw.split("\0") if p] if raw else []
         if len(parts) % 2 != 0:
@@ -2561,189 +2137,141 @@ def _check_publication_boundaries(
             fields = meta.lstrip(":").split()
             if len(fields) < 5:
                 raise reject("could not inspect commit tree entries for publication boundary check")
-            old_mode, new_mode, old_sha, new_sha, status = fields[0], fields[1], fields[2], fields[3], fields[4]
+            new_mode, new_sha, status = fields[1], fields[3], fields[4]
             if new_mode in ("040000", "160000") or not new_sha.strip("0"):
                 continue
-            allow_sparse_controls = new_mode in REGULAR_FILE_MODES and _is_frontend_text_asset(rel_path)
-            entry_key = (old_mode, new_mode, old_sha, new_sha, status, allow_sparse_controls)
-            if entry_key in seen_entries:
+            allow_sparse = new_mode in REGULAR_FILE_MODES and Path(rel_path).suffix.lower() in FRONTEND_TEXT_ASSET_EXTS
+            blob_key = (new_sha, status, allow_sparse)
+            if blob_key in seen_blobs:
                 continue
-            seen_entries.add(entry_key)
+            seen_blobs.add(blob_key)
             _check_active(custody)
             blob = _read_git_object(repo, "blob", new_sha)
-            if _is_lfs_pointer(blob):
-                raise reject("refusing to publish Git LFS pointer without verified LFS object upload")
-            if _blob_introduces_pattern(
-                repo,
-                pattern=SECRET_RE,
-                old_mode=old_mode,
-                new_mode=new_mode,
-                old_sha=old_sha,
-                new_sha=new_sha,
-                status=status,
-                new_blob=blob,
-            ):
-                raise reject("refusing to publish secret material in blob content")
-            if check_private:
-                if _blob_introduces_pattern(
-                    repo,
-                    pattern=PRIVATE_SUFFIX_RE,
-                    old_mode=old_mode,
-                    new_mode=new_mode,
-                    old_sha=old_sha,
-                    new_sha=new_sha,
-                    status=status,
-                    new_blob=blob,
-                ):
-                    raise reject(
-                        f"refusing to publish private (-personal) reference in blob content to public repository {gh_repo}"
-                    )
-                if not _is_inspectable_public_blob(blob, allow_sparse_controls=allow_sparse_controls):
-                    raise reject(
-                        f"refusing to auto-publish opaque or unsupported-encoding blob ({rel_path}) to public repository {gh_repo}"
-                    )
+            is_utf8 = b"\0" not in blob
+            if is_utf8:
+                try:
+                    blob.decode("utf-8")
+                except UnicodeDecodeError:
+                    is_utf8 = False
+            if status != "M" or not is_utf8:
+                check_text("blob content", blob.decode("utf-8", errors="replace"))
+            if check_private and not _is_inspectable_public_blob(blob, allow_sparse_controls=allow_sparse):
+                raise reject(f"refusing to auto-publish opaque or unsupported-encoding blob ({rel_path}) to public repository {gh_repo}")
+
+
+def _gh(
+    cfg: WorkerConfig, cwd: Path, custody: subprocess.Popen | None, *args: str, timeout_s: float = PR_TIMEOUT_S,
+) -> tuple[int, str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GH_HOST")}
+    env["GH_PROMPT_DISABLED"] = "1"
+    verb = args[0] if args else "gh"
+    return _run_interruptible([cfg.gh_bin, *args], cwd=cwd, env=env, timeout_s=timeout_s, custody=custody, label=f"gh {verb}")
+
+
+def _gh_json(
+    cfg: WorkerConfig, cwd: Path, custody: subprocess.Popen | None, expected: type, *args: str,
+    timeout_s: float = PR_TIMEOUT_S, failure_stage: str | None = None,
+) -> object:
+    try:
+        rc, out, err = _gh(cfg, cwd, custody, *args, timeout_s=timeout_s)
+    except WorkerError as exc:
+        exc.failure_stage = exc.failure_stage or failure_stage
+        exc.error_class = exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage=failure_stage, tool="gh")
+        raise
+    label = f"gh {' '.join(args[:2])}".strip()
+    if rc != 0:
+        detail = redact((err or out).strip())[:400]
+        raise WorkerError(
+            f"{label} failed (exit {rc}): {detail}",
+            failure_stage=failure_stage, exit_code=rc,
+            error_class=_classify_pr_error(detail, exit_code=rc, stage=failure_stage, tool="gh"),
+        )
+    try:
+        data = json.loads(out)
+    except ValueError as exc:
+        raise WorkerError(f"{label} did not return valid JSON", failure_stage=failure_stage, error_class="invalid_response") from exc
+    if not isinstance(data, expected):
+        raise WorkerError(f"{label} returned unexpected JSON type", failure_stage=failure_stage, error_class="invalid_response")
+    return data
+
+
+def _verify_canonical_repo(
+    cfg: WorkerConfig, repo: Path, gh_repo: str, custody: subprocess.Popen | None, *,
+    timeout_s: float = PR_TIMEOUT_S, failure_stage: str = "repo_verification", check_writable: bool = False,
+) -> tuple[str, bool]:
+    """Verify canonical GitHub repo identity; return ``(repo_id, is_private)``."""
+    info = _gh_json(
+        cfg, repo, custody, dict, "repo", "view", gh_repo, "--json", ",".join(REPO_JSON_FIELDS),
+        timeout_s=timeout_s, failure_stage=failure_stage,
+    )
+    assert isinstance(info, dict)
+    repo_id, nwo, url, is_private = info.get("id"), info.get("nameWithOwner"), info.get("url"), info.get("isPrivate")
+    if (
+        not isinstance(repo_id, (str, int)) or isinstance(repo_id, bool) or not str(repo_id).strip()
+        or not isinstance(nwo, str) or not isinstance(url, str) or type(is_private) is not bool
+    ):
+        raise WorkerError("gh repo view returned incomplete repository identity metadata", failure_stage=failure_stage, error_class="invalid_response")
+    canonical_slug = _github_repo_slug(url)
+    expected_nwo = gh_repo.split("/", 1)[1] if gh_repo.count("/") == 2 else ""
+    if not canonical_slug or canonical_slug.casefold() != gh_repo.casefold() or nwo.strip().casefold() != expected_nwo.casefold():
+        raise _InvalidPushTarget("origin repository identity does not match canonical GitHub repository", failure_stage=failure_stage, error_class="invalid_target")
+    if forbidden := forbidden_match([canonical_slug, nwo], cfg.forbidden_repos):
+        raise _InvalidPushTarget(f"canonical repository targets a forbidden repository ({forbidden})", failure_stage=failure_stage, error_class="invalid_target")
+    if check_writable:
+        if info.get("isArchived") is True:
+            raise _PreflightFailed(f"origin repository {gh_repo} is archived and cannot accept pull requests", failure_stage=failure_stage, error_class="invalid_target")
+        perm = info.get("viewerPermission")
+        if isinstance(perm, str) and perm.strip().upper() in {"NONE", "READ", "TRIAGE"}:
+            raise _PreflightFailed(f"insufficient GitHub repository permission ({perm.strip().upper()}) for {gh_repo}", failure_stage=failure_stage, error_class="permission_denied")
+    return str(repo_id).strip(), is_private
 
 
 def _preflight_auto_pr(
     cfg: WorkerConfig, route: Route, custody: subprocess.Popen | None,
 ) -> tuple[str, str, str, bool]:
-    """Verify canonical auto-PR target, auth, base ancestry, and remote pushability within ``PREFLIGHT_TIMEOUT_S``."""
+    """Fail fast on canonical auto-PR target, auth, base ancestry, and dry-run push within ``PREFLIGHT_TIMEOUT_S``."""
     deadline = time.monotonic() + PREFLIGHT_TIMEOUT_S
-
-    def remaining(stage: str) -> float:
+    try:
+        push_url, gh_repo = _resolve_push_target(cfg, route, failure_stage="preflight_target", custody=custody, deadline=deadline)
         left = deadline - time.monotonic()
         if left <= 0:
-            raise _PreflightFailed(
-                f"auto-PR pre-flight exceeded {PREFLIGHT_TIMEOUT_S:g}s",
-                failure_stage=stage,
-                error_class="timeout",
-            )
-        return left
-
-    try:
-        push_url, gh_repo = _resolve_push_target(
-            cfg,
-            route,
-            failure_stage="preflight_target",
-            custody=custody,
-            deadline=deadline,
-        )
+            raise _PreflightFailed(f"auto-PR pre-flight exceeded {PREFLIGHT_TIMEOUT_S:g}s", failure_stage="preflight_repo", error_class="timeout")
         repo_id, is_private = _verify_canonical_repo(
-            cfg,
-            route.repo_path,
-            gh_repo,
-            custody,
-            timeout_s=remaining("preflight_repo"),
-            failure_stage="preflight_repo",
-            check_writable=True,
+            cfg, route.repo_path, gh_repo, custody, timeout_s=left, failure_stage="preflight_repo", check_writable=True,
         )
     except _InvalidPushTarget as exc:
-        raise Refused(
-            str(exc),
-            failure_stage=exc.failure_stage or "preflight_target",
-            exit_code=exc.exit_code,
-            error_class=exc.error_class or "invalid_target",
-        ) from exc
+        raise Refused(str(exc), failure_stage=exc.failure_stage or "preflight_target", exit_code=exc.exit_code, error_class=exc.error_class or "invalid_target") from exc
     except _PreflightFailed:
         raise
     except WorkerError as exc:
         stage = exc.failure_stage or "preflight_repo"
-        tool = "git" if stage == "preflight_target" else "gh"
-        raise _PreflightFailed(
-            str(exc),
-            failure_stage=stage,
-            exit_code=exc.exit_code,
-            error_class=exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage=stage, tool=tool),
-        ) from exc
+        raise _PreflightFailed(str(exc), failure_stage=stage, exit_code=exc.exit_code, error_class=exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage=stage)) from exc
 
     repo = str(route.repo_path)
     push_env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
     try:
-        rc, stdout, stderr = _run_git(
-            "-C", repo, "rev-parse", "--verify", "HEAD^{commit}",
-            cwd=route.repo_path,
-            custody=custody,
-            deadline=deadline,
-            label="git rev-parse",
-            failure_stage="preflight_remote",
-        )
+        rc, out, err = _run_git("-C", repo, "rev-parse", "--verify", "HEAD^{commit}", cwd=route.repo_path, custody=custody, deadline=deadline, label="git rev-parse", failure_stage="preflight_remote")
         if rc != 0:
-            detail = redact((stderr or stdout).strip())[:400]
-            raise _PreflightFailed(
-                f"git rev-parse failed (exit {rc}): {detail}",
-                failure_stage="preflight_remote",
-                exit_code=rc,
-                error_class=_classify_pr_error(detail, exit_code=rc, stage="preflight_remote", tool="git"),
-            )
-        local_head = stdout.strip()
-        base_branch, remote_base_sha, _ = _inspect_remote_refs(
-            repo,
-            push_url,
-            None,
-            push_env,
-            custody,
-            deadline=deadline,
-            failure_stage="preflight_remote",
-        )
-        if not _is_ancestor(
-            repo,
-            local_head,
-            remote_base_sha,
-            custody=custody,
-            deadline=deadline,
-            failure_stage="preflight_remote",
-        ):
-            raise _PreflightFailed(
-                f"local base {local_head[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})",
-                failure_stage="preflight_remote",
-                error_class="base_diverged",
-            )
-        rc, stdout, stderr = _run_git(
+            detail = redact((err or out).strip())[:400]
+            raise _PreflightFailed(f"git rev-parse failed (exit {rc}): {detail}", failure_stage="preflight_remote", exit_code=rc, error_class=_classify_pr_error(detail, exit_code=rc, stage="preflight_remote", tool="git"))
+        local_head = out.strip()
+        base_branch, remote_base_sha, _ = _remote_refs(repo, push_url, None, push_env, custody, deadline=deadline, failure_stage="preflight_remote")
+        if not _is_ancestor(repo, local_head, remote_base_sha, custody=custody, deadline=deadline, failure_stage="preflight_remote"):
+            raise _PreflightFailed(f"local base {local_head[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})", failure_stage="preflight_remote", error_class="base_diverged")
+        rc, out, err = _run_git(
             "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
             "-C", repo, "push", "--dry-run", "--no-follow-tags", "--recurse-submodules=no",
             push_url, f"{remote_base_sha}:refs/heads/{base_branch}",
-            cwd=route.repo_path,
-            env=push_env,
-            custody=custody,
-            deadline=deadline,
-            label="git push --dry-run",
-            failure_stage="preflight_remote",
+            cwd=route.repo_path, env=push_env, custody=custody, deadline=deadline, label="git push --dry-run", failure_stage="preflight_remote",
         )
         if rc != 0:
-            detail = redact((stderr or stdout).strip())[:400]
-            raise _PreflightFailed(
-                f"git push pre-flight check failed (exit {rc}): {detail}",
-                failure_stage="preflight_remote",
-                exit_code=rc,
-                error_class=_classify_pr_error(detail, exit_code=rc, stage="preflight_remote", tool="git"),
-            )
+            detail = redact((err or out).strip())[:400]
+            raise _PreflightFailed(f"git push pre-flight check failed (exit {rc}): {detail}", failure_stage="preflight_remote", exit_code=rc, error_class=_classify_pr_error(detail, exit_code=rc, stage="preflight_remote", tool="git"))
     except _PreflightFailed:
         raise
     except WorkerError as exc:
-        raise _PreflightFailed(
-            str(exc),
-            failure_stage=exc.failure_stage or "preflight_remote",
-            exit_code=exc.exit_code,
-            error_class=exc.error_class or _classify_pr_error(
-                str(exc), exit_code=exc.exit_code, stage="preflight_remote", tool="git",
-            ),
-        ) from exc
+        raise _PreflightFailed(str(exc), failure_stage=exc.failure_stage or "preflight_remote", exit_code=exc.exit_code, error_class=exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage="preflight_remote", tool="git")) from exc
     return push_url, gh_repo, repo_id, is_private
-
-
-def _gh(
-    cfg: WorkerConfig,
-    cwd: Path,
-    custody: subprocess.Popen | None,
-    *args: str,
-    timeout_s: float = PR_TIMEOUT_S,
-) -> tuple[int, str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GH_HOST")}
-    env["GH_PROMPT_DISABLED"] = "1"
-    verb = args[0] if args else "gh"
-    return _run_interruptible(
-        [cfg.gh_bin, *args], cwd=cwd, env=env, timeout_s=timeout_s, custody=custody, label=f"gh {verb}",
-    )
 
 
 def _normalize_pr_url(url: str) -> str | None:
@@ -2760,13 +2288,12 @@ def _pr_url_in_repo(url: str, gh_repo: str) -> bool:
     norm = _normalize_pr_url(url)
     if not norm or gh_repo.count("/") != 2:
         return False
-    expected_host, expected_owner, expected_repo = gh_repo.split("/", 2)
-    return norm.startswith(f"https://{expected_host.lower()}/{expected_owner.lower()}/{expected_repo.lower()}/pull/")
+    host, owner, repo = gh_repo.split("/", 2)
+    return norm.startswith(f"https://{host.lower()}/{owner.lower()}/{repo.lower()}/pull/")
 
 
 def _pr_head_repo_matches(entry: dict, gh_repo: str) -> bool:
-    _, expected_owner, expected_repo = gh_repo.split("/", 2)
-    expected_slug = f"{expected_owner}/{expected_repo}"
+    _, owner, repo = gh_repo.split("/", 2)
     head_repo = entry.get("headRepository")
     if not isinstance(head_repo, dict):
         return False
@@ -2776,103 +2303,60 @@ def _pr_head_repo_matches(entry: dict, gh_repo: str) -> bool:
     if isinstance(owner_login, str) and isinstance(repo_name, str) and owner_login.strip() and repo_name.strip():
         actual = f"{owner_login.strip()}/{repo_name.strip()}"
     else:
-        raw_nwo = head_repo.get("nameWithOwner")
-        actual = raw_nwo.strip() if isinstance(raw_nwo, str) else ""
-    return actual.casefold() == expected_slug.casefold()
+        actual = head_repo.get("nameWithOwner", "").strip() if isinstance(head_repo.get("nameWithOwner"), str) else ""
+    return actual.casefold() == f"{owner}/{repo}".casefold()
 
 
-def _pr_matches(entry: object, gh_repo: str, branch: str, head: str, base_branch: str) -> str | None:
-    if not isinstance(entry, dict):
+def _pr_matches(entry: object, gh_repo: str, branch: str, head: str | None, base_branch: str) -> str | None:
+    if not isinstance(entry, dict) or not isinstance(entry.get("url"), str):
         return None
-    url = entry.get("url")
-    if not isinstance(url, str):
+    url = entry["url"].strip()
+    if not _pr_url_in_repo(url, gh_repo) or str(entry.get("state") or "").upper() != "OPEN":
         return None
-    candidate = url.strip()
-    if not _pr_url_in_repo(candidate, gh_repo):
+    if entry.get("headRefName") != branch or entry.get("baseRefName") != base_branch:
         return None
-    if str(entry.get("state") or "").upper() != "OPEN":
+    if head is not None and entry.get("headRefOid") != head:
         return None
-    if entry.get("headRefName") != branch or entry.get("headRefOid") != head or entry.get("baseRefName") != base_branch:
-        return None
-    if not _pr_head_repo_matches(entry, gh_repo):
-        return None
-    return candidate
+    return url if _pr_head_repo_matches(entry, gh_repo) else None
 
 
 def _list_open_prs(
-    cfg: WorkerConfig,
-    repo: Path,
-    gh_repo: str,
-    branch: str,
-    custody: subprocess.Popen | None,
-    *,
-    failure_stage: str = "pr_list",
+    cfg: WorkerConfig, repo: Path, gh_repo: str, branch: str, custody: subprocess.Popen | None, *, failure_stage: str = "pr_list",
 ) -> list[object]:
-    entries = _gh_json(
-        cfg, repo, custody, list,
-        "pr", "list", f"--repo={gh_repo}", f"--head={branch}", "--state=open", "--json", ",".join(PR_JSON_FIELDS),
-        failure_stage=failure_stage,
-    )
+    entries = _gh_json(cfg, repo, custody, list, "pr", "list", f"--repo={gh_repo}", f"--head={branch}", "--state=open", "--json", ",".join(PR_JSON_FIELDS), failure_stage=failure_stage)
     assert isinstance(entries, list)
     return entries
 
 
 def _view_pr(
-    cfg: WorkerConfig,
-    repo: Path,
-    gh_repo: str,
-    url: str,
-    custody: subprocess.Popen | None,
-    *,
-    failure_stage: str = "pr_verify",
+    cfg: WorkerConfig, repo: Path, gh_repo: str, url: str, custody: subprocess.Popen | None, *, failure_stage: str = "pr_verify",
 ) -> dict:
-    entry = _gh_json(
-        cfg, repo, custody, dict, "pr", "view", url, f"--repo={gh_repo}", "--json", ",".join(PR_JSON_FIELDS),
-        failure_stage=failure_stage,
-    )
+    entry = _gh_json(cfg, repo, custody, dict, "pr", "view", url, f"--repo={gh_repo}", "--json", ",".join(PR_JSON_FIELDS), failure_stage=failure_stage)
     assert isinstance(entry, dict)
     return entry
 
 
 def _extract_pr_url(text: str) -> str | None:
     for line in reversed(text.splitlines()):
-        candidate = line.strip()
-        if candidate.startswith("https://") and not any(ch.isspace() for ch in candidate):
-            return candidate
+        cand = line.strip()
+        if cand.startswith("https://") and not any(ch.isspace() for ch in cand):
+            return cand
     return None
 
 
 def _build_pr_metadata(
-    cfg: WorkerConfig,
-    item: dict,
-    branch: str,
-    base_branch: str,
-    gh_repo: str,
-    push_url: str,
-    head: str,
-    gate: dict,
-    attempt_marker: str,
+    cfg: WorkerConfig, item: dict, branch: str, base_branch: str, gh_repo: str, push_url: str,
+    head: str, gate: dict, attempt_marker: str,
 ) -> tuple[str, str]:
     raw_approvals = [str(entry) for entry in gate.get("approvals", ())]
-    if any(
-        "\0" in val
-        for val in (item["id"], str(item.get("title") or ""), branch, base_branch, gh_repo, push_url, *raw_approvals)
-    ):
-        raise WorkerError(
-            "refusing to open PR with embedded NUL character in PR metadata",
-            failure_stage="boundary_check",
-            error_class="boundary_violation",
-        )
+    if any("\0" in val for val in (item["id"], str(item.get("title") or ""), branch, base_branch, gh_repo, push_url, *raw_approvals)):
+        raise WorkerError("refusing to open PR with embedded NUL character in PR metadata", failure_stage="boundary_check", error_class="boundary_violation")
     if len(raw_approvals) > 20 or any(len(val) > 200 for val in raw_approvals):
-        raise WorkerError(
-            "refusing to open PR with oversized reviewer metadata",
-            failure_stage="boundary_check",
-            error_class="boundary_violation",
-        )
+        raise WorkerError("refusing to open PR with oversized reviewer metadata", failure_stage="boundary_check", error_class="boundary_violation")
     pr_title = redact(item["title"]).replace("\n", " ").strip()[:180] or f"{item['id']}: automated changes"
     approvals = [redact(val).strip() for val in raw_approvals if val.strip()]
     body_lines = [
-        f"[Agent · AI] Opened automatically by autonomous worker (`{redact(cfg.actor)}`) after passing independent review.",
+        f"[Agent \u00b7 AI] Opened automatically by autonomous worker (`{redact(cfg.actor)}`) after passing independent review.",
         "",
         f"- Work item: `{redact(item['id'])}`",
         f"- Branch: `{branch}`",
@@ -2883,370 +2367,43 @@ def _build_pr_metadata(
     body_lines.append(attempt_marker)
     pr_body = "\n".join(body_lines)
     if "\0" in pr_title or "\0" in pr_body or len(pr_body) > 4000:
-        raise WorkerError(
-            "refusing to open PR with invalid or oversized PR body",
-            failure_stage="boundary_check",
-            error_class="boundary_violation",
-        )
+        raise WorkerError("refusing to open PR with invalid or oversized PR body", failure_stage="boundary_check", error_class="boundary_violation")
     return pr_title, pr_body
 
 
-def _assert_repo_unchanged(
-    cfg: WorkerConfig,
-    repo: Path,
-    gh_repo: str,
-    expected_id: str,
-    expected_private: bool,
-    custody: subprocess.Popen | None,
-    stage: str,
-) -> None:
-    repo_id, is_private = _verify_canonical_repo(
-        cfg, repo, gh_repo, custody, failure_stage="repo_verification",
-    )
-    if is_private != expected_private:
-        raise WorkerError(
-            f"origin repository visibility changed {stage}",
-            failure_stage="repo_verification",
-            error_class="invalid_target",
-        )
-    if repo_id != expected_id:
-        raise WorkerError(
-            f"origin repository identity changed {stage}",
-            failure_stage="repo_verification",
-            error_class="invalid_target",
-        )
-
-
-def _verify_live_refs(
-    repo: str,
-    push_url: str,
-    branch: str,
-    base_branch: str,
-    base: str,
-    head: str,
-    push_env: dict[str, str],
-    custody: subprocess.Popen | None,
-    *,
-    require_branch: bool = True,
-    check_default_head: bool = True,
-    failure_stage: str = "post_push_verify",
-) -> None:
-    """Revalidate remote base merge-base and (optionally) feature branch SHA and default HEAD via Git."""
-    if check_default_head:
-        cur_base_branch, cur_base_sha, cur_branch_sha = _inspect_remote_refs(
-            repo, push_url, branch, push_env, custody, failure_stage=failure_stage,
-        )
-        if cur_base_branch != base_branch:
-            raise _ConfirmedMismatch(
-                f"remote default branch changed from {base_branch} to {cur_base_branch}; refusing to publish unreviewed diff",
-                failure_stage=failure_stage,
-                error_class="base_diverged",
-            )
-    else:
-        base_ref, branch_ref = f"refs/heads/{base_branch}", f"refs/heads/{branch}"
-
-        def run_git_explicit(argv: list[str], label: str) -> tuple[int, str, str]:
-            try:
-                return _run_interruptible(
-                    argv, cwd=repo, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label=label,
-                )
-            except WorkerError as exc:
-                if not exc.failure_stage:
-                    exc.failure_stage = failure_stage
-                if not exc.error_class:
-                    exc.error_class = _classify_pr_error(str(exc), exit_code=exc.exit_code, stage=failure_stage, tool="git")
-                raise
-
-        def query_explicit() -> tuple[str, str]:
-            argv = _git_prefix("-C", repo, "ls-remote", push_url, base_ref, branch_ref)
-            rc, stdout, stderr = run_git_explicit(argv, "git ls-remote")
-            if rc != 0:
-                detail = redact((stderr or stdout).strip())[:400]
-                raise WorkerError(
-                    f"git ls-remote failed (exit {rc}): {detail}",
-                    failure_stage=failure_stage,
-                    exit_code=rc,
-                    error_class=_classify_pr_error(detail, exit_code=rc, stage=failure_stage, tool="git"),
-                )
-            b_sha = br_sha = ""
-            for line in stdout.splitlines():
-                sha, _, ref = line.partition("\t")
-                if SHA_RE.fullmatch(sha.strip()):
-                    if ref == base_ref:
-                        b_sha = sha.strip()
-                    elif ref == branch_ref:
-                        br_sha = sha.strip()
-            return b_sha, br_sha
-
-        cur_base_sha, cur_branch_sha = query_explicit()
-        if require_branch and cur_branch_sha and cur_branch_sha != head:
-            raise _ConfirmedMismatch(
-                "remote branch head moved away from the reviewed commit",
-                failure_stage=failure_stage,
-                error_class="base_diverged",
-            )
-        if not cur_base_sha:
-            raise WorkerError(
-                f"remote base branch {base_branch} could not be resolved",
-                failure_stage=failure_stage,
-                error_class="ref_conflict",
-            )
-        if not _commit_exists(repo, cur_base_sha, custody=custody, failure_stage=failure_stage):
-            fetch_argv = _git_prefix(
-                "-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                push_url, base_ref,
-            )
-            rc, stdout, stderr = run_git_explicit(fetch_argv, "git fetch")
-            if rc != 0:
-                detail = redact((stderr or stdout).strip())[:400]
-                raise WorkerError(
-                    f"git fetch {base_branch} failed (exit {rc}): {detail}",
-                    failure_stage=failure_stage,
-                    exit_code=rc,
-                    error_class=_classify_pr_error(detail, exit_code=rc, stage=failure_stage, tool="git"),
-                )
-            refreshed_base_sha, refreshed_branch_sha = query_explicit()
-            if require_branch and refreshed_branch_sha and refreshed_branch_sha != head:
-                raise _ConfirmedMismatch(
-                    "remote branch head moved away from the reviewed commit",
-                    failure_stage=failure_stage,
-                    error_class="base_diverged",
-                )
-            cur_base_sha, cur_branch_sha = refreshed_base_sha, refreshed_branch_sha
-            if not cur_base_sha or not _commit_exists(repo, cur_base_sha, custody=custody, failure_stage=failure_stage):
-                raise WorkerError(
-                    f"remote base commit {(cur_base_sha or 'missing')[:12]} is unavailable locally after fetch",
-                    failure_stage=failure_stage,
-                    error_class="git_error",
-                )
-    if require_branch and cur_branch_sha and cur_branch_sha != head:
-        raise _ConfirmedMismatch(
-            "remote branch head moved away from the reviewed commit",
-            failure_stage=failure_stage,
-            error_class="base_diverged",
-        )
-    if (
-        not _is_ancestor(repo, base, cur_base_sha, custody=custody, failure_stage=failure_stage)
-        or _git("-C", repo, "merge-base", "--all", head, cur_base_sha).splitlines() != [base]
-    ):
-        raise _ConfirmedMismatch(
-            f"PR merge-base with remote {base_branch} changed; refusing to publish unreviewed diff",
-            failure_stage=failure_stage,
-            error_class="base_diverged",
-        )
-    if require_branch and not cur_branch_sha:
-        raise WorkerError(
-            f"remote branch {branch} could not be resolved",
-            failure_stage=failure_stage,
-            error_class="ref_conflict",
-        )
-
-
-def _is_attributed_open_pr(entry: object, gh_repo: str, branch: str, base_branch: str, attempt_marker: str) -> str | None:
-    if not isinstance(entry, dict):
-        return None
-    url = entry.get("url")
-    if not isinstance(url, str) or not _pr_url_in_repo(url.strip(), gh_repo):
-        return None
-    if str(entry.get("state") or "").upper() != "OPEN":
-        return None
-    if entry.get("headRefName") != branch or entry.get("baseRefName") != base_branch:
-        return None
-    if not _pr_head_repo_matches(entry, gh_repo):
-        return None
-    body = entry.get("body")
-    return url.strip() if isinstance(body, str) and attempt_marker in body else None
-
-
-def _close_mismatched_pr(
-    cfg: WorkerConfig, repo: Path, gh_repo: str, url: str, custody: subprocess.Popen | None,
+def _verify_created_pr(
+    cfg: WorkerConfig, repo: Path, gh_repo: str, raw_url: str, branch: str, head: str,
+    base_branch: str, attempt_marker: str, custody: subprocess.Popen | None,
 ) -> str:
-    if not _pr_url_in_repo(url, gh_repo):
-        return "not closed (URL did not match target repository)"
-    rc, stdout, stderr = _gh(
-        cfg, repo, custody, "pr", "close", url, f"--repo={gh_repo}",
-        "--comment=Closed automatically: PR head/base no longer matches the independently reviewed commit.",
-    )
-    if rc == 0:
-        return f"closed mismatched PR {url}"
-    return f"failed to close mismatched PR {url} (exit {rc}): {redact((stderr or stdout).strip())[:200]}"
-
-
-def _confirmed_pr_mismatch(entry: dict, head: str, check_pr_refs) -> tuple[str, bool]:
-    """Return ``(mismatch_reason, indeterminate)`` for an attributed PR entry."""
-    head_oid = entry.get("headRefOid")
-    missing_head_oid = not isinstance(head_oid, str) or not SHA_RE.fullmatch(head_oid)
-    if not missing_head_oid and head_oid != head:
-        return "PR headRefOid did not match reviewed commit", False
-    try:
-        check_pr_refs()
-    except _ConfirmedMismatch as exc:
-        return str(exc), False
-    except WorkerError as exc:
-        return str(exc), True
-    if missing_head_oid:
-        return "PR metadata is missing a valid headRefOid", True
-    return "", False
-
-
-def _verify_pr_entry_or_close(
-    cfg: WorkerConfig,
-    repo: Path,
-    gh_repo: str,
-    raw_url: str,
-    entry: dict,
-    branch: str,
-    head: str,
-    base_branch: str,
-    attempt_marker: str,
-    custody: subprocess.Popen | None,
-    check_pr_refs,
-) -> str:
-    req_norm = _normalize_pr_url(raw_url)
+    """Verify a newly created PR via ``gh pr view``; auto-close if positively attributed and head mismatches."""
+    entry = _view_pr(cfg, repo, gh_repo, raw_url, custody, failure_stage="pr_verify")
     entry_url = entry.get("url") if isinstance(entry.get("url"), str) else ""
+    req_norm = _normalize_pr_url(raw_url)
     if req_norm is None or _normalize_pr_url(entry_url) != req_norm:
-        raise WorkerError(
-            f"viewed PR URL disagreed with requested PR URL ({raw_url}); refusing to accept or close automatically",
-            failure_stage="pr_verify",
-            error_class="pr_verification_failed",
-        )
-    attributed = _is_attributed_open_pr(entry, gh_repo, branch, base_branch, attempt_marker)
-    if attributed:
-        reason, indeterminate = _confirmed_pr_mismatch(entry, head, check_pr_refs)
-        if not reason:
-            return attributed
-        if indeterminate:
-            raise _IndeterminateVerification(
-                f"{reason} ({attributed}; manual reconciliation required)",
-                failure_stage="pr_verify",
-                error_class="pr_verification_failed",
-            )
-        close_note = _close_mismatched_pr(cfg, repo, gh_repo, attributed, custody)
-        raise WorkerError(
-            f"created PR failed head/base/repository verification: {reason} ({close_note})",
-            failure_stage="pr_verify",
-            error_class="pr_verification_failed",
-        )
-    matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
-    if matched:
-        check_pr_refs()
+        raise WorkerError(f"viewed PR URL disagreed with requested PR URL ({raw_url})", failure_stage="pr_verify", error_class="pr_verification_failed")
+    if matched := _pr_matches(entry, gh_repo, branch, head, base_branch):
         return matched
-    raise WorkerError(
-        f"created PR failed head/base/repository verification (not closed: PR {raw_url} was not positively attributed)",
-        failure_stage="pr_verify",
-        error_class="pr_verification_failed",
+    # Only auto-close a mismatched PR when it carries this attempt's marker and headRefOid is a confirmed mismatch.
+    attributed = (
+        _pr_matches(entry, gh_repo, branch, None, base_branch)
+        and isinstance(entry.get("body"), str)
+        and attempt_marker in entry["body"]
     )
-
-
-def _reconcile_ambiguous_create(
-    cfg: WorkerConfig,
-    repo: Path,
-    gh_repo: str,
-    branch: str,
-    head: str,
-    base_branch: str,
-    attempt_marker: str,
-    pre_existing_urls: set[str],
-    custody: subprocess.Popen | None,
-    check_pr_refs,
-    *,
-    expected_url: str | None = None,
-    create_error: str | None = None,
-    origin_stage: str = "pr_create",
-    origin_exit_code: int | None = None,
-    origin_error_class: str | None = None,
-) -> str:
-    """Single bounded, non-recursive reconciliation for an ambiguous create or post-creation view failure."""
-    _check_active(custody)
-    try:
-        entries = _list_open_prs(cfg, repo, gh_repo, branch, custody, failure_stage="pr_reconcile")
-    except WorkerError as exc:
-        prefix = f"{create_error}; " if create_error else ""
-        stage = origin_stage if origin_exit_code is not None or origin_error_class else "pr_reconcile"
-        exit_code = origin_exit_code if origin_exit_code is not None else exc.exit_code
-        err_cls = origin_error_class or exc.error_class or _classify_pr_error(
-            str(exc), exit_code=exit_code, stage=stage, tool="gh",
+    head_oid = entry.get("headRefOid")
+    if attributed and isinstance(head_oid, str) and SHA_RE.fullmatch(head_oid) and head_oid != head:
+        rc, out, err = _gh(
+            cfg, repo, custody, "pr", "close", entry_url.strip(), f"--repo={gh_repo}",
+            "--comment=Closed automatically: PR head/base no longer matches the independently reviewed commit.",
         )
-        raise WorkerError(
-            f"{prefix}reconciliation failed ({exc}); manual reconciliation required",
-            failure_stage=stage,
-            exit_code=exit_code,
-            error_class=err_cls,
-        ) from exc
-    attributed = [
-        (url, entry) for entry in entries
-        if isinstance(entry, dict)
-        and (url := _is_attributed_open_pr(entry, gh_repo, branch, base_branch, attempt_marker))
-        and url not in pre_existing_urls
-    ]
-    if len(attributed) == 1:
-        target_url, list_entry = attributed[0]
-        if expected_url is not None:
-            exp_norm = _normalize_pr_url(expected_url)
-            if exp_norm is None or _normalize_pr_url(target_url) != exp_norm:
-                raise WorkerError(
-                    f"reconciled PR URL ({target_url}) disagreed with requested PR URL ({expected_url}); "
-                    "refusing to accept or close automatically (manual reconciliation required)",
-                    failure_stage="pr_reconcile",
-                    error_class="pr_verification_failed",
-                )
-        try:
-            view_entry = _view_pr(cfg, repo, gh_repo, target_url, custody, failure_stage="pr_verify")
-        except WorkerError as view_exc:
-            reason, indeterminate = _confirmed_pr_mismatch(list_entry, head, check_pr_refs)
-            if reason and not indeterminate:
-                close_note = _close_mismatched_pr(cfg, repo, gh_repo, target_url, custody)
-                raise WorkerError(
-                    f"created PR failed verification after persistent view failure ({view_exc}; {reason}; {close_note})",
-                    failure_stage="pr_verify",
-                    error_class="pr_verification_failed",
-                ) from view_exc
-            raise WorkerError(
-                f"{view_exc} (could not verify state of created PR {target_url}; manual reconciliation required)",
-                failure_stage="pr_verify",
-                exit_code=view_exc.exit_code,
-                error_class=view_exc.error_class or _classify_pr_error(
-                    str(view_exc), exit_code=view_exc.exit_code, stage="pr_verify", tool="gh",
-                ),
-            ) from view_exc
-        try:
-            return _verify_pr_entry_or_close(
-                cfg, repo, gh_repo, target_url, view_entry, branch, head, base_branch, attempt_marker, custody, check_pr_refs,
-            )
-        except _IndeterminateVerification as indet:
-            raise WorkerError(
-                str(indet),
-                failure_stage=indet.failure_stage or "pr_verify",
-                exit_code=indet.exit_code,
-                error_class=indet.error_class or "pr_verification_failed",
-            ) from indet
-    prefix = f"{create_error}; " if create_error else "gh pr create did not return a PR URL; "
-    if len(attributed) > 1:
-        raise WorkerError(
-            f"{prefix}multiple attributed PRs found during reconciliation (manual reconciliation required)",
-            failure_stage="pr_reconcile",
-            error_class="pr_verification_failed",
-        )
-    raise WorkerError(
-        f"{prefix}no attributed PR found during reconciliation (manual reconciliation required)",
-        failure_stage=origin_stage,
-        exit_code=origin_exit_code,
-        error_class=origin_error_class or "pr_verification_failed",
-    )
+        note = f"closed mismatched PR {entry_url.strip()}" if rc == 0 else f"failed to close mismatched PR (exit {rc}): {redact((err or out).strip())[:160]}"
+        raise WorkerError(f"created PR failed head/base/repository verification: headRefOid mismatch ({note})", failure_stage="pr_verify", error_class="pr_verification_failed")
+    raise WorkerError(f"created PR failed head/base/repository verification ({raw_url})", failure_stage="pr_verify", error_class="pr_verification_failed")
 
 
 def open_pull_request(
-    cfg: WorkerConfig,
-    route: Route,
-    item: dict,
-    branch: str,
-    *,
-    base: str,
-    head: str,
-    gate: dict,
-    expected_target: tuple[str, str, str, bool] | None = None,
-    custody: subprocess.Popen | None = None,
-    state: dict[str, object] | None = None,
+    cfg: WorkerConfig, route: Route, item: dict, branch: str, *,
+    base: str, head: str, gate: dict, expected_target: tuple[str, str, str, bool] | None = None,
+    custody: subprocess.Popen | None = None, state: dict[str, object] | None = None,
 ) -> str:
     """Push the exact reviewed ``head`` SHA to ``origin`` and open (or reuse) a verified PR."""
     def mark(stage_name: str) -> None:
@@ -3257,118 +2414,48 @@ def open_pull_request(
         state["pushed"] = False
     mark("branch_validation")
     if not gate.get("passed") or not SHA_RE.fullmatch(head) or not SHA_RE.fullmatch(base):
-        raise WorkerError(
-            "refusing to open a pull request without a passing review bound to a commit SHA",
-            failure_stage="branch_validation",
-            error_class="pr_verification_failed",
-        )
+        raise WorkerError("refusing to open a pull request without a passing review bound to a commit SHA", failure_stage="branch_validation", error_class="pr_verification_failed")
     repo = str(route.repo_path)
     mark("target_resolution")
     push_url, gh_repo = _resolve_push_target(cfg, route, failure_stage="target_resolution", custody=custody)
-    if expected_target is not None:
-        exp_url, exp_repo, exp_id, exp_private = expected_target
-        if push_url != exp_url or gh_repo.casefold() != exp_repo.casefold():
-            raise WorkerError(
-                "origin repository identity changed during worker execution",
-                failure_stage="target_resolution",
-                error_class="invalid_target",
-            )
+    if expected_target is not None and (push_url != expected_target[0] or gh_repo.casefold() != expected_target[1].casefold()):
+        raise WorkerError("origin repository identity changed during worker execution", failure_stage="target_resolution", error_class="invalid_target")
+
     mark("branch_validation")
     if _git("-C", repo, "rev-parse", "--verify", f"refs/heads/{branch}") != head:
         raise WorkerError("branch moved before push", failure_stage="branch_validation", error_class="base_diverged")
     if not _is_ancestor(repo, base, head, custody=custody, failure_stage="branch_validation"):
-        raise WorkerError(
-            "reviewed head does not descend cleanly from the reviewed base commit",
-            failure_stage="branch_validation",
-            error_class="base_diverged",
-        )
+        raise WorkerError("reviewed head does not descend cleanly from the reviewed base commit", failure_stage="branch_validation", error_class="base_diverged")
 
     mark("repo_verification")
-    repo_id, is_private = _verify_canonical_repo(
-        cfg, route.repo_path, gh_repo, custody, failure_stage="repo_verification",
-    )
-    if expected_target is not None and (repo_id != exp_id or is_private != exp_private):
-        raise WorkerError(
-            "origin repository identity changed during worker execution",
-            failure_stage="repo_verification",
-            error_class="invalid_target",
-        )
+    repo_id, is_private = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody, failure_stage="repo_verification")
+    if expected_target is not None and (repo_id != expected_target[2] or is_private != expected_target[3]):
+        raise WorkerError("origin repository identity changed during worker execution", failure_stage="repo_verification", error_class="invalid_target")
+
+    # Never send a secret or private (-personal) branch name over the wire in ls-remote to a public repo.
+    check_private = not (is_private and gh_repo.rsplit("/", 1)[-1].lower().endswith("-personal"))
+    if SECRET_RE.search(branch):
+        raise WorkerError("refusing to publish secret material in branch name", failure_stage="boundary_check", error_class="boundary_violation")
+    if check_private and any(PRIVATE_SUFFIX_RE.search(v) for v in (item["id"], route.branch_prefix, branch)):
+        raise WorkerError(f"refusing to publish private (-personal) reference in branch name to public repository {gh_repo}", failure_stage="boundary_check", error_class="boundary_violation")
 
     mark("remote_check")
     push_env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
-    base_branch, remote_base_sha, _ = _inspect_remote_refs(
-        repo, push_url, None, push_env, custody, failure_stage="remote_check",
-    )
+    base_branch, remote_base_sha, remote_branch_sha = _remote_refs(repo, push_url, branch, push_env, custody, failure_stage="remote_check")
     if branch == base_branch:
-        raise WorkerError(
-            f"refusing to push directly to remote default branch {base_branch}",
-            failure_stage="remote_check",
-            error_class="ref_conflict",
-        )
-    if not _is_ancestor(repo, base, remote_base_sha, custody=custody, failure_stage="remote_check"):
-        raise WorkerError(
-            f"reviewed base {base[:12]} is not reachable from remote {base_branch} ({remote_base_sha[:12]})",
-            failure_stage="remote_check",
-            error_class="base_diverged",
-        )
-    if _git("-C", repo, "merge-base", "--all", head, remote_base_sha).splitlines() != [base]:
-        raise WorkerError(
-            f"PR merge-base with remote {base_branch} does not match reviewed base {base[:12]}; refusing to publish unreviewed diff",
-            failure_stage="remote_check",
-            error_class="base_diverged",
-        )
+        raise WorkerError(f"refusing to push directly to remote default branch {base_branch}", failure_stage="remote_check", error_class="ref_conflict")
+    if remote_branch_sha and remote_branch_sha != head:
+        raise WorkerError(f"remote branch {branch} already exists at {remote_branch_sha[:12]}; refusing to overwrite", failure_stage="remote_check", error_class="ref_conflict")
+    if not _is_ancestor(repo, base, remote_base_sha, custody=custody, failure_stage="remote_check") or _git("-C", repo, "merge-base", "--all", head, remote_base_sha).splitlines() != [base]:
+        raise WorkerError(f"PR merge-base with remote {base_branch} does not match reviewed base {base[:12]}; refusing to publish unreviewed diff", failure_stage="remote_check", error_class="base_diverged")
 
     mark("boundary_check")
     attempt_marker = f"<!-- agent-pack-pr-attempt: {secrets.token_hex(16)} -->"
-    pr_title, pr_body = _build_pr_metadata(
-        cfg, item, branch, base_branch, gh_repo, push_url, head, gate, attempt_marker,
-    )
+    pr_title, pr_body = _build_pr_metadata(cfg, item, branch, base_branch, gh_repo, push_url, head, gate, attempt_marker)
     _check_publication_boundaries(
-        repo,
-        gh_repo,
-        is_private=is_private,
-        base=base,
-        head=head,
-        item_id=item["id"],
-        branch_prefix=route.branch_prefix,
-        branch=branch,
-        pr_title=pr_title,
-        pr_body=pr_body,
-        custody=custody,
+        repo, gh_repo, is_private=is_private, base=base, head=head,
+        item_id=item["id"], branch_prefix=route.branch_prefix, branch=branch, pr_title=pr_title, pr_body=pr_body, custody=custody,
     )
-
-    check_live_refs = lambda: _verify_live_refs(
-        repo, push_url, branch, base_branch, base, head, push_env, custody,
-        require_branch=True, check_default_head=True, failure_stage="post_push_verify",
-    )
-    check_pr_refs = lambda: _verify_live_refs(
-        repo, push_url, branch, base_branch, base, head, push_env, custody,
-        require_branch=True, check_default_head=False, failure_stage="pr_verify",
-    )
-    # Revalidate live base merge-base, check remote feature branch (only after branch name passes boundary checks),
-    # and revalidate canonical identity/visibility immediately before push.
-    mark("remote_check")
-    cur_base_branch, cur_base_sha, remote_branch_sha = _inspect_remote_refs(
-        repo, push_url, branch, push_env, custody, failure_stage="remote_check",
-    )
-    if remote_branch_sha and remote_branch_sha != head:
-        raise WorkerError(
-            f"remote branch {branch} already exists at {remote_branch_sha[:12]}; refusing to overwrite",
-            failure_stage="remote_check",
-            error_class="ref_conflict",
-        )
-    if (
-        cur_base_branch != base_branch
-        or not _is_ancestor(repo, base, cur_base_sha, custody=custody, failure_stage="remote_check")
-        or _git("-C", repo, "merge-base", "--all", head, cur_base_sha).splitlines() != [base]
-    ):
-        raise WorkerError(
-            f"PR merge-base with remote {cur_base_branch or base_branch} changed before push; refusing to publish unreviewed diff",
-            failure_stage="remote_check",
-            error_class="base_diverged",
-        )
-    mark("repo_verification")
-    _assert_repo_unchanged(cfg, route.repo_path, gh_repo, repo_id, is_private, custody, "before push")
 
     mark("git_push")
     remote_ref = f"refs/heads/{branch}"
@@ -3381,137 +2468,73 @@ def open_pull_request(
         push_argv = _git_prefix(
             "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
             "-C", repo, "push", "--no-follow-tags", "--recurse-submodules=no",
-            f"--force-with-lease={remote_ref}:",
-            push_url, f"{head}:{remote_ref}",
+            f"--force-with-lease={remote_ref}:", push_url, f"{head}:{remote_ref}",
         )
         try:
-            rc, stdout, stderr = _run_interruptible(
-                push_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git push",
-            )
+            rc, out, err = _run_interruptible(push_argv, cwd=route.repo_path, env=push_env, timeout_s=PR_TIMEOUT_S, custody=custody, label="git push")
         except (WorkerError, OSError, subprocess.SubprocessError) as exc:
             if isinstance(exc, WorkerError):
-                if not exc.failure_stage:
-                    exc.failure_stage = "git_push"
-                if not exc.error_class:
-                    exc.error_class = _classify_pr_error(
-                        str(exc), exit_code=exc.exit_code, stage="git_push", tool="git",
-                    )
+                exc.failure_stage = exc.failure_stage or "git_push"
+                exc.error_class = exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage="git_push", tool="git")
             if state is not None:
-                if isinstance(exc, WorkerError) and exc.error_class == "tool_missing":
-                    state["pushed"] = False
-                else:
-                    state["pushed"] = _verify_remote_branch_pushed(
-                        repo, push_url, branch, head, push_env, custody,
-                    )
+                state["pushed"] = False if (isinstance(exc, WorkerError) and exc.error_class == "tool_missing") else _verify_remote_branch_pushed(repo, push_url, branch, head, push_env, custody)
             raise
         if rc != 0:
-            detail = redact((stderr or stdout).strip())[:400]
+            detail = redact((err or out).strip())[:400]
             if state is not None:
-                state["pushed"] = _verify_remote_branch_pushed(
-                    repo, push_url, branch, head, push_env, custody,
-                )
-            raise WorkerError(
-                f"git push failed (exit {rc}): {detail}",
-                failure_stage="git_push",
-                exit_code=rc,
-                error_class=_classify_pr_error(detail, exit_code=rc, stage="git_push", tool="git"),
-            )
+                state["pushed"] = _verify_remote_branch_pushed(repo, push_url, branch, head, push_env, custody)
+            raise WorkerError(f"git push failed (exit {rc}): {detail}", failure_stage="git_push", exit_code=rc, error_class=_classify_pr_error(detail, exit_code=rc, stage="git_push", tool="git"))
         if state is not None:
             state["pushed"] = True
 
-    mark("post_push_verify")
-    check_live_refs()
     mark("pr_list")
     pre_entries = _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody, failure_stage="pr_list")
-    pre_existing_urls = {
-        entry["url"].strip()
-        for entry in pre_entries
-        if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].strip()
-    }
-    existing = next(
-        (matched for entry in pre_entries if (matched := _pr_matches(entry, gh_repo, branch, head, base_branch))),
-        None,
-    )
-    # Revalidate live remote refs and canonical identity/visibility right before PR reuse or creation.
-    mark("post_push_verify")
-    check_live_refs()
-    mark("repo_verification")
-    _assert_repo_unchanged(cfg, route.repo_path, gh_repo, repo_id, is_private, custody, "before PR creation")
-    if existing:
+    pre_urls = {e["url"].strip() for e in pre_entries if isinstance(e, dict) and isinstance(e.get("url"), str) and e["url"].strip()}
+    if existing := next((m for e in pre_entries if (m := _pr_matches(e, gh_repo, branch, head, base_branch))), None):
         mark("pr_verify")
-        entry = _view_pr(cfg, route.repo_path, gh_repo, existing, custody, failure_stage="pr_verify")
-        matched = _pr_matches(entry, gh_repo, branch, head, base_branch)
-        if not matched or _normalize_pr_url(matched) != _normalize_pr_url(existing):
-            raise WorkerError(
-                "existing PR failed head/base/repository verification",
-                failure_stage="pr_verify",
-                error_class="pr_verification_failed",
-            )
-        check_pr_refs()
-        return matched
+        return _verify_created_pr(cfg, route.repo_path, gh_repo, existing, branch, head, base_branch, attempt_marker, custody)
 
     mark("pr_create")
-    argv = [
-        "pr", "create",
-        f"--repo={gh_repo}",
-        f"--base={base_branch}",
-        f"--head={branch}",
-        f"--title={pr_title}",
-        f"--body={pr_body}",
-    ]
+    argv = ["pr", "create", f"--repo={gh_repo}", f"--base={base_branch}", f"--head={branch}", f"--title={pr_title}", f"--body={pr_body}"]
     if route.auto_pr_draft:
         argv.append("--draft")
+    create_exc: WorkerError | None = None
+    raw_url: str | None = None
     try:
-        rc, stdout, stderr = _gh(cfg, route.repo_path, custody, *argv)
+        rc, out, err = _gh(cfg, route.repo_path, custody, *argv)
+        if rc != 0:
+            detail = redact((err or out).strip())[:400]
+            create_exc = WorkerError(f"gh pr create failed (exit {rc}): {detail}", failure_stage="pr_create", exit_code=rc, error_class=_classify_pr_error(detail, exit_code=rc, stage="pr_create", tool="gh"))
+        else:
+            raw_url = _extract_pr_url(out)
+            if not raw_url:
+                create_exc = WorkerError("gh pr create did not return a PR URL", failure_stage="pr_create", error_class="invalid_response")
     except WorkerError as exc:
-        return _reconcile_ambiguous_create(
-            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
-            pre_existing_urls, custody, check_pr_refs, create_error=str(exc),
-            origin_stage="pr_create",
-            origin_exit_code=exc.exit_code,
-            origin_error_class=exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage="pr_create", tool="gh"),
-        )
-    if rc != 0:
-        detail = redact((stderr or stdout).strip())[:400]
-        err = f"gh pr create failed (exit {rc}): {detail}"
-        return _reconcile_ambiguous_create(
-            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
-            pre_existing_urls, custody, check_pr_refs, create_error=err,
-            origin_stage="pr_create",
-            origin_exit_code=rc,
-            origin_error_class=_classify_pr_error(detail, exit_code=rc, stage="pr_create", tool="gh"),
-        )
-    raw_url = _extract_pr_url(stdout)
-    if not raw_url:
-        return _reconcile_ambiguous_create(
-            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
-            pre_existing_urls, custody, check_pr_refs,
-            origin_stage="pr_create",
-            origin_error_class="invalid_response",
-        )
-    mark("pr_verify")
-    try:
-        entry = _view_pr(cfg, route.repo_path, gh_repo, raw_url, custody, failure_stage="pr_verify")
-    except WorkerError as view_exc:
-        return _reconcile_ambiguous_create(
-            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
-            pre_existing_urls, custody, check_pr_refs, expected_url=raw_url, create_error=str(view_exc),
-            origin_stage="pr_verify",
-            origin_exit_code=view_exc.exit_code,
-            origin_error_class=view_exc.error_class or _classify_pr_error(str(view_exc), exit_code=view_exc.exit_code, stage="pr_verify", tool="gh"),
-        )
-    try:
-        return _verify_pr_entry_or_close(
-            cfg, route.repo_path, gh_repo, raw_url, entry, branch, head, base_branch, attempt_marker, custody, check_pr_refs,
-        )
-    except _IndeterminateVerification as indet:
-        return _reconcile_ambiguous_create(
-            cfg, route.repo_path, gh_repo, branch, head, base_branch, attempt_marker,
-            pre_existing_urls, custody, check_pr_refs, expected_url=raw_url, create_error=str(indet),
-            origin_stage="pr_verify",
-            origin_exit_code=indet.exit_code,
-            origin_error_class=indet.error_class or "pr_verification_failed",
-        )
+        exc.failure_stage = exc.failure_stage or "pr_create"
+        exc.error_class = exc.error_class or _classify_pr_error(str(exc), exit_code=exc.exit_code, stage="pr_create", tool="gh")
+        create_exc = exc
+
+    if raw_url:
+        mark("pr_verify")
+        return _verify_created_pr(cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, attempt_marker, custody)
+
+    # Single bounded reconciliation when gh pr create failed or returned ambiguous output.
+    mark("pr_reconcile")
+    with contextlib.suppress(WorkerError):
+        post_entries = _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody, failure_stage="pr_reconcile")
+        attributed = [
+            url for e in post_entries
+            if isinstance(e, dict)
+            and (url := _pr_matches(e, gh_repo, branch, None, base_branch))
+            and url not in pre_urls
+            and isinstance(e.get("body"), str)
+            and attempt_marker in e["body"]
+        ]
+        if len(attributed) == 1:
+            mark("pr_verify")
+            return _verify_created_pr(cfg, route.repo_path, gh_repo, attributed[0], branch, head, base_branch, attempt_marker, custody)
+    assert create_exc is not None
+    raise create_exc
 
 
 # --- settlement -------------------------------------------------------------

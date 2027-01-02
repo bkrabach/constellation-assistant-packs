@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import secrets
 import selectors
 import signal
 import subprocess
@@ -24,17 +25,19 @@ from typing import Any, Mapping
 from .patrol_prechecks import (
     BUILTIN_PRECHECKS,
     HOME_PATH_RE,
-    PRIVATE_TOKEN_RE,
+    _PRESERVED_SCHEMA_KEYS,
+    _apply_leak_patterns,
     _git_origin_url,
+    _is_local_git_repo,
     _is_private_target,
     _repo_display_slug,
     _repo_private_entries,
     _resolve_argv,
     _resolve_path,
     _resolve_repo_list,
-    _sanitize_path_text,
+    _safe_git,
     _sanitize_public_text,
-    _unique_key,
+    _sanitize_tree,
     parse_precheck_config,
     run_builtin_precheck,
 )
@@ -42,6 +45,15 @@ from .worker import (
     ALWAYS_FORBIDDEN,
     PRIVATE_SUFFIX_RE,
     PROJECT_RE,
+    SANDBOX_MEMORY_RE,
+    SANDBOXES,
+    WorkerError,
+    _build_docker_sandbox_cmd,
+    _docker_container_identity,
+    _docker_host_env,
+    _docker_rm_force,
+    _validate_sandbox_env_file,
+    _validate_sandbox_ro_mount,
     forbidden_match,
     mentioned_repo,
     redact,
@@ -64,14 +76,19 @@ NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 VALID_SEVERITIES = frozenset({"high", "medium", "low"})
 VALID_VISIBILITIES = frozenset({"public", "private"})
 VALID_RUNNERS = frozenset({"acp", "vigil"})
+VALID_INVESTIGATION_MODES = frozenset({"precheck", "open"})
 MAX_FINGERPRINTS, MAX_PRECHECK_CHARS, MAX_REPLY_CHARS, TRACKER_TIMEOUT_S = 500, 32_000, 40_000, 60
 
+PATROL_SANDBOX_KEYS = frozenset({
+    "sandbox", "sandbox_image", "sandbox_docker_bin", "sandbox_memory",
+    "sandbox_pids_limit", "sandbox_env_file", "sandbox_command",
+})
 SCHEDULE_KEYS = frozenset({
     "runner", "runner_cmd", "vigil_home", "vigil_workdir", "vigil_bin", "vigil_fallback_bin",
-    "notify_cmd", "notify_visibility", "workdir",
+    "notify_cmd", "notify_visibility", "workdir", "investigation_mode",
     "base_interval_hours", "backoff_step_hours", "max_interval_hours",
     "max_items_per_run", "busy_queue_threshold", "timeout_s",
-})
+}) | PATROL_SANDBOX_KEYS
 CONFIG_KEYS = SCHEDULE_KEYS | frozenset({
     "schema", "project", "work_tracker_bin", "amplifier_bin", "amplifier_bundle",
     "notify_on_quiet", "state_path", "repos", "forbidden_repos", "private_repos",
@@ -100,6 +117,7 @@ class PatrolSpec:
     prompt: str
     prompt_overlay: str = ""
     enabled: bool = True
+    investigation_mode: str = "precheck"
     repos: tuple[str, ...] = ()
     reference_files: tuple[Path, ...] = ()
     precheck: str = ""
@@ -111,6 +129,13 @@ class PatrolSpec:
     vigil_workdir: Path | None = None
     vigil_bin: str = ""
     vigil_fallback_bin: str = ""
+    sandbox: str = "none"
+    sandbox_image: str = ""
+    sandbox_docker_bin: str = "docker"
+    sandbox_memory: str = "4g"
+    sandbox_pids_limit: int = 256
+    sandbox_env_file: Path | None = None
+    sandbox_command: tuple[str, ...] = ()
     notify_cmd: tuple[str, ...] = ()
     notify_visibility: str = "public"
     private_repos: tuple[str, ...] = ()
@@ -160,14 +185,12 @@ def _str_list(raw: Any, name: str) -> list[str]:
 
 def _expand_path_template(entry: tuple[str, Path], *, patrol_id: str, role: str) -> Path:
     template, anchor = entry
-    expanded = template.replace("{id}", patrol_id).replace("{role}", role)
-    return _resolve_path(expanded, anchor)
+    return _resolve_path(template.replace("{id}", patrol_id).replace("{role}", role), anchor)
 
 
 def _check_path_not_in_forbidden_repo(path: Path, forbidden: tuple[str, ...], label: str) -> None:
     resolved = path.expanduser().resolve()
-    candidates = (resolved, *resolved.parents)
-    for anc in candidates:
+    for anc in (resolved, *resolved.parents):
         if anc.name and (hit := forbidden_match([anc.name], forbidden)):
             raise PatrolConfigError(f"{label} must not reside inside forbidden repository {hit!r}")
         if (anc / ".git").exists():
@@ -178,25 +201,46 @@ def _check_path_not_in_forbidden_repo(path: Path, forbidden: tuple[str, ...], la
 
 def _parse_schedule(raw: dict[str, Any], anchor: Path, prefix: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    if "runner" in raw:
-        val = raw["runner"]
-        _need(isinstance(val, str) and val.strip() in VALID_RUNNERS, f"{prefix}.runner must be one of {sorted(VALID_RUNNERS)}")
-        out["runner"] = val.strip()
-    for key in ("runner_cmd", "notify_cmd"):
+    for key, valid in (("runner", VALID_RUNNERS), ("notify_visibility", VALID_VISIBILITIES), ("investigation_mode", VALID_INVESTIGATION_MODES), ("sandbox", SANDBOXES)):
         if key in raw:
-            out[key] = _resolve_argv(_str_list(raw[key], f"{prefix}.{key}"), anchor)
+            val = raw[key]
+            _need(isinstance(val, str) and val.strip() in valid, f"{prefix}.{key} must be one of {sorted(valid)}")
+            out[key] = val.strip()
+    for key in ("runner_cmd", "notify_cmd", "sandbox_command"):
+        if key in raw:
+            out[key] = _resolve_argv(_str_list(raw[key], f"{prefix}.{key}"), anchor) if key != "sandbox_command" else tuple(_str_list(raw[key], f"{prefix}.{key}"))
     for key in ("vigil_home", "vigil_workdir"):
         if key in raw:
             _need(isinstance(raw[key], str) and raw[key].strip(), f"{prefix}.{key} must be a non-empty string")
             out[key] = (raw[key].strip(), anchor)
-    for key in ("vigil_bin", "vigil_fallback_bin"):
+    for key in ("vigil_bin", "vigil_fallback_bin", "sandbox_docker_bin"):
         if key in raw:
             _need(isinstance(raw[key], str) and raw[key].strip(), f"{prefix}.{key} must be a non-empty string")
             out[key] = _resolve_argv([raw[key].strip()], anchor)[0]
-    if "notify_visibility" in raw:
-        val = raw["notify_visibility"]
-        _need(isinstance(val, str) and val.strip() in VALID_VISIBILITIES, f"{prefix}.notify_visibility must be one of {sorted(VALID_VISIBILITIES)}")
-        out["notify_visibility"] = val.strip()
+    if "sandbox_image" in raw:
+        img = raw["sandbox_image"]
+        _need(isinstance(img, str) and (img == "" or (not img.startswith("-") and not any(ch.isspace() or ord(ch) < 32 for ch in img))), f"{prefix}.sandbox_image must be a valid image reference")
+        out["sandbox_image"] = img.strip()
+    if "sandbox_memory" in raw:
+        mem = raw["sandbox_memory"]
+        _need(isinstance(mem, str) and SANDBOX_MEMORY_RE.fullmatch(mem.strip()), f"{prefix}.sandbox_memory must match ^[1-9][0-9]*[kmgKMG]?$")
+        out["sandbox_memory"] = mem.strip()
+    if "sandbox_pids_limit" in raw:
+        pids = raw["sandbox_pids_limit"]
+        _need(type(pids) is int and 16 <= pids <= 4096, f"{prefix}.sandbox_pids_limit must be an integer in [16, 4096]")
+        out["sandbox_pids_limit"] = int(pids)
+    if "sandbox_env_file" in raw:
+        _need(isinstance(raw["sandbox_env_file"], str) and raw["sandbox_env_file"].strip(), f"{prefix}.sandbox_env_file must be a non-empty string")
+        raw_env = Path(raw["sandbox_env_file"].strip()).expanduser()
+        if not raw_env.is_absolute():
+            raw_env = anchor / raw_env
+        _need(not raw_env.is_symlink(), f"{prefix}.sandbox_env_file must not be a symlink")
+        resolved_env = raw_env.resolve()
+        try:
+            _validate_sandbox_env_file(resolved_env)
+        except WorkerError as exc:
+            raise PatrolConfigError(f"{prefix}.{exc}") from exc
+        out["sandbox_env_file"] = resolved_env
     if "workdir" in raw:
         _need(isinstance(raw["workdir"], str) and raw["workdir"].strip(), f"{prefix}.workdir must be a non-empty string")
         out["workdir"] = _resolve_path(raw["workdir"].strip(), anchor)
@@ -240,9 +284,8 @@ def _parse_patrol_entry(raw: Any, anchor: Path, label: str, seen: set[str]) -> d
     if "reference_files" in raw:
         item["reference_files"] = tuple(_resolve_path(f, anchor) for f in _str_list(raw["reference_files"], f"{prefix}.reference_files"))
     if "precheck" in raw:
-        val = raw["precheck"]
-        _need(isinstance(val, str), f"{prefix}.precheck must be a string")
-        cleaned = val.strip()
+        _need(isinstance(raw["precheck"], str), f"{prefix}.precheck must be a string")
+        cleaned = raw["precheck"].strip()
         _need(cleaned == "" or cleaned in BUILTIN_PRECHECKS, f"{prefix}.precheck must be empty or one of {sorted(BUILTIN_PRECHECKS)}")
         item["precheck"] = cleaned
     if "precheck_config" in raw:
@@ -277,14 +320,12 @@ def _prepare_layer(path: Path, label: str, *, require_schema: bool) -> tuple[dic
     if "state_path" in data:
         _need(isinstance(data["state_path"], str) and data["state_path"].strip(), f"{label}.state_path must be a non-empty string")
         top["state_path"] = _resolve_path(data["state_path"].strip(), anchor)
-    if "repos" in data:
-        top["repos"] = _resolve_repo_list(_str_list(data["repos"], f"{label}.repos"), anchor)
-    if "forbidden_repos" in data:
-        top["forbidden_repos"] = tuple(_str_list(data["forbidden_repos"], f"{label}.forbidden_repos"))
-    if "private_repos" in data:
-        top["private_repos"] = _resolve_repo_list(_str_list(data["private_repos"], f"{label}.private_repos"), anchor)
-    if "private_markers" in data:
-        top["private_markers"] = tuple(_str_list(data["private_markers"], f"{label}.private_markers"))
+    for key in ("repos", "private_repos"):
+        if key in data:
+            top[key] = _resolve_repo_list(_str_list(data[key], f"{label}.{key}"), anchor)
+    for key in ("forbidden_repos", "private_markers"):
+        if key in data:
+            top[key] = tuple(_str_list(data[key], f"{label}.{key}"))
 
     patrols: list[dict[str, Any]] = []
     if "patrols" in data:
@@ -345,7 +386,6 @@ def load_patrol_config(base_path: str | Path, overlay_path: str | Path | None = 
     _check_path_not_in_forbidden_repo(default_workdir, forbidden, "workdir")
     _need(bool(merged_patrols), "at least one [[patrols]] entry is required")
 
-    # Project-wide union of private markers across all patrols (plus overlay-only forbidden repos)
     top_repos = merged_top.get("repos", ())
     top_priv_repos = tuple(dict.fromkeys((*base_top.get("private_repos", ()), *ov_priv_repos)))
     all_priv_entries: list[str] = [
@@ -364,59 +404,60 @@ def load_patrol_config(base_path: str | Path, overlay_path: str | Path | None = 
 
     specs: list[PatrolSpec] = []
     for pid, p in merged_patrols.items():
+        def pick(key: str, default: Any = None) -> Any:
+            return p.get(key, merged_top.get(key, default))
+
         _need(bool(p.get("prompt")), f"patrol {pid!r} must declare a non-empty prompt")
         role = p.get("role") or pid
-        base_h = float(p.get("base_interval_hours", merged_top.get("base_interval_hours", 4.0)))
-        max_h = float(p.get("max_interval_hours", merged_top.get("max_interval_hours", 24.0)))
+        base_h, max_h = float(pick("base_interval_hours", 4.0)), float(pick("max_interval_hours", 24.0))
         _need(max_h >= base_h, f"patrol {pid!r}: max_interval_hours ({max_h:g}) must be >= base_interval_hours ({base_h:g})")
         p_workdir = p.get("workdir", default_workdir)
         _check_path_not_in_forbidden_repo(p_workdir, forbidden, f"patrol {pid!r} workdir")
         repos = p["repos"] if "repos" in p else top_repos
         priv_repos = tuple(dict.fromkeys((
-            *top_priv_repos,
-            *p.get("private_repos", ()),
+            *top_priv_repos, *p.get("private_repos", ()),
             *(item for r in repos for entries in (_repo_private_entries(r),) if entries for item in (r, *entries)),
         )))
-        runner = p.get("runner", merged_top.get("runner", "acp"))
-        runner_cmd = p.get("runner_cmd", merged_top.get("runner_cmd", ()))
-        raw_vigil_home = p.get("vigil_home", merged_top.get("vigil_home"))
-        vigil_home = _expand_path_template(raw_vigil_home, patrol_id=pid, role=role) if raw_vigil_home is not None else None
+        runner, runner_cmd = pick("runner", "acp"), pick("runner_cmd", ())
+        sandbox, sandbox_image = pick("sandbox", "none"), pick("sandbox_image", "")
+        raw_vh, raw_vw = pick("vigil_home"), pick("vigil_workdir")
+        vigil_home = _expand_path_template(raw_vh, patrol_id=pid, role=role) if raw_vh is not None else None
+        vigil_workdir = _expand_path_template(raw_vw, patrol_id=pid, role=role) if raw_vw is not None else None
         if vigil_home is not None:
             _check_path_not_in_forbidden_repo(vigil_home, forbidden, f"patrol {pid!r} vigil_home")
-        raw_vigil_workdir = p.get("vigil_workdir", merged_top.get("vigil_workdir"))
-        vigil_workdir = _expand_path_template(raw_vigil_workdir, patrol_id=pid, role=role) if raw_vigil_workdir is not None else None
         if vigil_workdir is not None:
             _check_path_not_in_forbidden_repo(vigil_workdir, forbidden, f"patrol {pid!r} vigil_workdir")
-        _need(runner != "vigil" or bool(runner_cmd) or vigil_home is not None, f"patrol {pid!r}: runner='vigil' requires vigil_home")
+        _need(sandbox != "docker" or bool(runner_cmd) or bool(sandbox_image), f"patrol {pid!r}: sandbox='docker' requires sandbox_image")
+        _need(runner != "vigil" or sandbox == "docker" or bool(runner_cmd) or vigil_home is not None, f"patrol {pid!r}: runner='vigil' requires vigil_home")
+        env_file = pick("sandbox_env_file")
+        if sandbox == "docker" and not runner_cmd:
+            for r in repos:
+                if (local_dir := _is_local_git_repo(r)) is not None:
+                    try:
+                        host_m, _ = _validate_sandbox_ro_mount(f"{local_dir}:/repos/check", forbidden)
+                    except WorkerError as exc:
+                        raise PatrolConfigError(f"patrol {pid!r}: {exc}") from exc
+                    _need(
+                        env_file is None or not (env_file.is_relative_to(host_m) or host_m.is_relative_to(env_file)),
+                        f"patrol {pid!r}: watched repo overlaps sandbox_env_file",
+                    )
         specs.append(PatrolSpec(
-            id=pid,
-            role=role,
-            title_prefix=p.get("title_prefix") or "[Patrol]",
-            prompt=p["prompt"],
-            prompt_overlay=p.get("prompt_overlay", ""),
-            enabled=p.get("enabled", True),
-            repos=repos,
-            reference_files=p.get("reference_files", ()),
-            precheck=p.get("precheck", ""),
-            precheck_config=MappingProxyType(dict(p.get("precheck_config") or {})),
+            id=pid, role=role, title_prefix=p.get("title_prefix") or "[Patrol]",
+            prompt=p["prompt"], prompt_overlay=p.get("prompt_overlay", ""), enabled=p.get("enabled", True),
+            investigation_mode=pick("investigation_mode", "precheck"),
+            repos=repos, reference_files=p.get("reference_files", ()),
+            precheck=p.get("precheck", ""), precheck_config=MappingProxyType(dict(p.get("precheck_config") or {})),
             precheck_cmd=p.get("precheck_cmd", ()),
-            runner=runner,
-            runner_cmd=runner_cmd,
-            vigil_home=vigil_home,
-            vigil_workdir=vigil_workdir,
-            vigil_bin=p.get("vigil_bin", merged_top.get("vigil_bin", "")),
-            vigil_fallback_bin=p.get("vigil_fallback_bin", merged_top.get("vigil_fallback_bin", "")),
-            notify_cmd=p.get("notify_cmd", merged_top.get("notify_cmd", ())),
-            notify_visibility=p.get("notify_visibility", merged_top.get("notify_visibility", "public")),
-            private_repos=priv_repos,
-            private_markers=project_private_markers,
-            workdir=p_workdir,
-            base_interval_hours=base_h,
-            backoff_step_hours=float(p.get("backoff_step_hours", merged_top.get("backoff_step_hours", 2.0))),
-            max_interval_hours=max_h,
-            max_items_per_run=int(p.get("max_items_per_run", merged_top.get("max_items_per_run", 2))),
-            busy_queue_threshold=int(p.get("busy_queue_threshold", merged_top.get("busy_queue_threshold", 4))),
-            timeout_s=float(p.get("timeout_s", merged_top.get("timeout_s", 600.0))),
+            runner=runner, runner_cmd=runner_cmd, vigil_home=vigil_home, vigil_workdir=vigil_workdir,
+            vigil_bin=pick("vigil_bin", ""), vigil_fallback_bin=pick("vigil_fallback_bin", ""),
+            sandbox=sandbox, sandbox_image=sandbox_image, sandbox_docker_bin=pick("sandbox_docker_bin", "docker"),
+            sandbox_memory=pick("sandbox_memory", "4g"), sandbox_pids_limit=int(pick("sandbox_pids_limit", 256)),
+            sandbox_env_file=pick("sandbox_env_file"), sandbox_command=pick("sandbox_command", ()),
+            notify_cmd=pick("notify_cmd", ()), notify_visibility=pick("notify_visibility", "public"),
+            private_repos=priv_repos, private_markers=project_private_markers, workdir=p_workdir,
+            base_interval_hours=base_h, backoff_step_hours=float(pick("backoff_step_hours", 2.0)),
+            max_interval_hours=max_h, max_items_per_run=int(pick("max_items_per_run", 2)),
+            busy_queue_threshold=int(pick("busy_queue_threshold", 4)), timeout_s=float(pick("timeout_s", 600.0)),
         ))
 
     return PatrolConfig(
@@ -424,14 +465,10 @@ def load_patrol_config(base_path: str | Path, overlay_path: str | Path | None = 
         work_tracker_bin=merged_top.get("work_tracker_bin", "amplifier-work-tracker"),
         amplifier_bin=merged_top.get("amplifier_bin", "amplifier-unified"),
         amplifier_bundle=merged_top.get("amplifier_bundle", ""),
-        state_path=default_state,
-        workdir=default_workdir,
-        forbidden_repos=forbidden,
-        private_markers=project_private_markers,
+        state_path=default_state, workdir=default_workdir,
+        forbidden_repos=forbidden, private_markers=project_private_markers,
         notify_on_quiet=bool(merged_top.get("notify_on_quiet", False)),
-        patrols=tuple(specs),
-        base_path=resolved_base,
-        overlay_path=resolved_overlay,
+        patrols=tuple(specs), base_path=resolved_base, overlay_path=resolved_overlay,
     )
 
 
@@ -445,13 +482,8 @@ def _clean_interval(raw: Any, patrol: PatrolSpec) -> float:
 
 
 def next_interval_hours(
-    current_interval_hours: float,
-    *,
-    base_interval_hours: float,
-    backoff_step_hours: float,
-    max_interval_hours: float,
-    filed_count: int,
-    repo_changed: bool,
+    current_interval_hours: float, *, base_interval_hours: float, backoff_step_hours: float,
+    max_interval_hours: float, filed_count: int, repo_changed: bool,
 ) -> float:
     """Reset to base interval on work found or repo change; otherwise back off linearly to max."""
     if filed_count > 0 or repo_changed:
@@ -463,24 +495,17 @@ def collect_repo_heads(repos: tuple[str, ...]) -> dict[str, str]:
     """Read HEAD SHAs for any local Git repositories in ``repos``."""
     heads: dict[str, str] = {}
     for repo in repos:
-        path = Path(repo)
-        if not path.is_dir() or not (path / ".git").exists():
+        if (local_dir := _is_local_git_repo(repo)) is None:
             continue
-        cmd = ["git", "--no-replace-objects", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", "-C", str(path), "rev-parse", "HEAD"]
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=10)
-            if proc.returncode == 0 and proc.stdout.strip():
-                heads[repo] = proc.stdout.strip()
+        rc, out = _safe_git(local_dir, ["rev-parse", "HEAD"], timeout_s=10.0)
+        if rc == 0 and out:
+            heads[repo] = out
     return heads
 
 
 def should_run_patrol(
-    patrol: PatrolSpec,
-    patrol_state: dict[str, Any],
-    *,
-    now_ts: float,
-    current_repo_heads: dict[str, str],
-    force: bool = False,
+    patrol: PatrolSpec, patrol_state: dict[str, Any], *, now_ts: float,
+    current_repo_heads: dict[str, str], force: bool = False,
 ) -> tuple[bool, str, bool]:
     """Return ``(due, reason, repo_changed)`` for one patrol."""
     prev = patrol_state.get("repo_heads")
@@ -509,8 +534,7 @@ def should_run_patrol(
 def _file_lock(lock_path: Path, *, nonblocking: bool):
     """Acquire a cross-process file lock (POSIX flock or Windows msvcrt), yielding True if acquired."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    open_flags = os.O_CREAT | os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0)
-    fd = os.open(lock_path, open_flags, 0o600)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
     try:
         if os.name == "posix":
             os.fchmod(fd, 0o600)
@@ -522,9 +546,8 @@ def _file_lock(lock_path: Path, *, nonblocking: bool):
     locked = False
     try:
         if fcntl is not None:
-            flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
             try:
-                fcntl.flock(fh.fileno(), flags)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
                 locked = True
             except BlockingIOError:
                 locked = False
@@ -534,9 +557,8 @@ def _file_lock(lock_path: Path, *, nonblocking: bool):
                 fh.write(b"0")
                 fh.flush()
             fh.seek(0)
-            mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
             try:
-                msvcrt.locking(fh.fileno(), mode, 1)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK, 1)
                 locked = True
             except OSError:
                 locked = False
@@ -590,8 +612,7 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
 
 def _update_patrol_state(cfg: PatrolConfig, patrol_id: str, updater) -> dict[str, Any]:
     _check_path_not_in_forbidden_repo(cfg.state_path, cfg.forbidden_repos, "state_path")
-    lock_path = cfg.state_path.with_suffix(cfg.state_path.suffix + ".lock")
-    with _file_lock(lock_path, nonblocking=False):
+    with _file_lock(cfg.state_path.with_suffix(cfg.state_path.suffix + ".lock"), nonblocking=False):
         state = _read_state(cfg.state_path)
         patrols = state.setdefault("patrols", {})
         updated = updater(dict(patrols.get(patrol_id) or {}))
@@ -604,9 +625,7 @@ def _update_patrol_state(cfg: PatrolConfig, patrol_id: str, updater) -> dict[str
 
 
 def _safe_exc(label: str, exc: Exception) -> str:
-    if isinstance(exc, subprocess.TimeoutExpired):
-        return f"{label} timed out after {exc.timeout:g}s"
-    return f"{label} failed: {type(exc).__name__}"
+    return f"{label} timed out after {exc.timeout:g}s" if isinstance(exc, subprocess.TimeoutExpired) else f"{label} failed: {type(exc).__name__}"
 
 
 def _list_beads_items(cfg: PatrolConfig) -> list[dict[str, Any]]:
@@ -656,11 +675,11 @@ def _finding_fingerprint(repo: str, title: str) -> str:
 
 def _public_watched_repo_map(patrol: PatrolSpec) -> dict[str, str]:
     """Map local absolute paths of non-private watched repos to clean public slugs."""
-    mapping: dict[str, str] = {}
-    for repo in patrol.repos:
-        if not _is_private_target(repo, patrol.private_repos) and (Path(repo).is_absolute() or repo.startswith(("~", "./", "../"))):
-            mapping[repo.rstrip("/\\")] = _repo_display_slug(repo)
-    return mapping
+    return {
+        repo.rstrip("/\\"): _repo_display_slug(repo)
+        for repo in patrol.repos
+        if not _is_private_target(repo, patrol.private_repos) and (Path(repo).is_absolute() or repo.startswith(("~", "./", "../")))
+    }
 
 
 def _relativize_watched_paths(text: str, repo_map: dict[str, str]) -> str:
@@ -671,92 +690,24 @@ def _relativize_watched_paths(text: str, repo_map: dict[str, str]) -> str:
 
 
 def _private_leak_kind(
-    text: str,
-    private_markers: tuple[str, ...],
-    compiled_leak_patterns: tuple[re.Pattern[str], ...] = (),
+    text: str, private_markers: tuple[str, ...], compiled_leak_patterns: tuple[re.Pattern[str], ...] = (),
 ) -> str | None:
     if PRIVATE_SUFFIX_RE.search(text):
         return "private_repo_ref"
     if HOME_PATH_RE.search(text):
         return "local_home_path"
-    for marker in private_markers:
-        if len(marker) >= 3 and re.search(re.escape(marker), text, re.IGNORECASE):
-            return "private_marker"
-    if compiled_leak_patterns:
-        lines = text.splitlines() or [text]
-        for pat_re in compiled_leak_patterns:
-            if pat_re.search(text):
-                return "leak_pattern"
-            for line in lines:
-                stripped = line.strip()
-                if pat_re.search(line) or (stripped and pat_re.search(stripped)):
-                    return "leak_pattern"
-                if "/" in line and any(seg and pat_re.search(seg) for seg in line.split("/")):
-                    return "leak_pattern"
-                if any(pat_re.search(tok) for tok in stripped.split()):
-                    return "leak_pattern"
+    if any(len(m) >= 3 and re.search(re.escape(m), text, re.IGNORECASE) for m in private_markers):
+        return "private_marker"
+    if compiled_leak_patterns and _apply_leak_patterns(text, compiled_leak_patterns) != text:
+        return "leak_pattern"
     return None
 
 
-_TRUSTED_RECORD_OUTCOMES = frozenset({
-    "completed",
-    "dry_run",
-    "error",
-    "partial_failure",
-    "skipped_busy",
-    "skipped_disabled",
-    "skipped_not_due",
-    "skipped_running",
-})
-_TRUSTED_RECORD_REASONS = frozenset({
-    "never_run",
-    "forced",
-    "due",
-    "repo_changed",
-    "not_due",
-    "disabled",
-    "clock_step",
-    "patrol already running",
-})
+_TRUSTED_RECORD_OUTCOMES = frozenset({"completed", "dry_run", "error", "partial_failure", "skipped_busy", "skipped_disabled", "skipped_not_due", "skipped_running"})
+_TRUSTED_RECORD_REASONS = frozenset({"never_run", "forced", "due", "repo_changed", "not_due", "disabled", "clock_step", "patrol already running"})
 _TRUSTED_BUSY_REASON_RE = re.compile(r"^active queue \d+ >= threshold \d+$")
-_TRUSTED_REJECT_REASONS = frozenset({
-    "invalid_entry",
-    "missing_title",
-    "depth_limit",
-    "forbidden_repo",
-    "private_leak",
-    "duplicate",
-    "capped",
-    "add_failed",
-})
-_TRUSTED_LEAK_KINDS = frozenset({
-    "private_repo_ref",
-    "local_home_path",
-    "private_marker",
-    "leak_pattern",
-})
-_PRESERVED_SCHEMA_KEYS = frozenset({
-    "precheck", "recent_commits", "public_repo_private_leaks",
-    "recent_forbidden_repo_touches", "non_0600_config_or_state_files",
-    "recent_agent_prs", "complete", "leaks", "diagnostics", "scanned_files",
-    "number", "state", "branch", "has_ai_attribution",
-    "pin_drift", "overlay_tools_candidates_for_public_promotion", "public_modules", "open_prs",
-    "live_host_profile", "symbol_refs", "open_dependabot_prs",
-    "recent_worker_outcomes", "recent_worker_events", "recent_role_review_trials",
-    "id", "role", "outcome", "dry_run", "reason", "repo_changed", "summary",
-    "filed_count", "filed", "rejected", "previous_interval_hours", "next_interval_hours",
-    "error", "active_queue", "status", "patrol_id", "kind", "raw",
-    "name", "source_repo", "pin_file", "target_repo", "pinned_revision",
-    "target_head", "unpinned_commit_count", "unpinned_commits",
-    "repo", "pattern", "matches", "title", "createdAt", "headRefName",
-    "item_id", "route", "elapsed_s", "review_retries", "pr_url", "ts",
-    "initial_turn_s", "review_gate_s", "retry_turns_s", "pr_step_s",
-    "review_rounds", "round", "verdict", "passed", "head_sha", "approvals",
-    "failure_stage", "exit_code", "error_class", "branch_ref", "branch_pushed",
-    "unconfirmed_cause", "unfinished_tool_count", "unfinished_tool_statuses", "trigger_error_class",
-    "trial_id", "artifact", "full_diff_chars", "truncated", "role_verdicts",
-    "severity", "private_target",
-})
+_TRUSTED_REJECT_REASONS = frozenset({"invalid_entry", "missing_title", "depth_limit", "forbidden_repo", "private_leak", "duplicate", "capped", "add_failed"})
+_TRUSTED_LEAK_KINDS = frozenset({"private_repo_ref", "local_home_path", "private_marker", "leak_pattern"})
 
 
 def _compile_leak_patterns(patrol: PatrolSpec) -> tuple[re.Pattern[str], ...]:
@@ -764,75 +715,25 @@ def _compile_leak_patterns(patrol: PatrolSpec) -> tuple[re.Pattern[str], ...]:
     return tuple(re.compile(p, re.IGNORECASE) for p in raw_pats if isinstance(p, str) and p)
 
 
-def _sanitize_value(
-    val: Any,
-    *,
-    public: bool,
-    private_markers: tuple[str, ...],
-    compiled_leak_patterns: tuple[re.Pattern[str], ...] = (),
-) -> Any:
-    if isinstance(val, str):
-        return _sanitize_public_text(val, private_markers, compiled_leak_patterns) if public else redact(val)
-    if isinstance(val, list):
-        return [
-            _sanitize_value(
-                x,
-                public=public,
-                private_markers=private_markers,
-                compiled_leak_patterns=compiled_leak_patterns,
-            )
-            for x in val
-        ]
-    if isinstance(val, dict):
-        out: dict[Any, Any] = {}
-        for k, v in val.items():
-            if isinstance(k, str) and k not in _PRESERVED_SCHEMA_KEYS:
-                safe_k: Any = (
-                    _sanitize_path_text(k, private_markers, compiled_leak_patterns)
-                    if public
-                    else redact(k)
-                )
-                if safe_k in out:
-                    safe_k = _unique_key(out, safe_k)
-            else:
-                safe_k = k
-            out[safe_k] = _sanitize_value(
-                v,
-                public=public,
-                private_markers=private_markers,
-                compiled_leak_patterns=compiled_leak_patterns,
-            )
-        return out
-    return val
-
-
 def _sanitize_record(record: dict[str, Any], patrol: PatrolSpec) -> dict[str, Any]:
     """Centralized output-boundary sanitizer for CLI, persisted state, and notify_cmd."""
-    sanitized = _sanitize_value(
-        record,
-        public=(patrol.notify_visibility == "public"),
-        private_markers=patrol.private_markers,
-        compiled_leak_patterns=_compile_leak_patterns(patrol),
+    sanitized = _sanitize_tree(
+        record, public=(patrol.notify_visibility == "public"),
+        private_markers=patrol.private_markers, compiled_leak_patterns=_compile_leak_patterns(patrol),
     )
     if isinstance(sanitized, dict):
-        raw_outcome = record.get("outcome")
-        if isinstance(raw_outcome, str) and raw_outcome in _TRUSTED_RECORD_OUTCOMES:
+        if isinstance(raw_outcome := record.get("outcome"), str) and raw_outcome in _TRUSTED_RECORD_OUTCOMES:
             sanitized["outcome"] = raw_outcome
-        raw_reason = record.get("reason")
-        if isinstance(raw_reason, str) and (
-            raw_reason in _TRUSTED_RECORD_REASONS or _TRUSTED_BUSY_REASON_RE.fullmatch(raw_reason)
-        ):
+        if isinstance(raw_reason := record.get("reason"), str) and (raw_reason in _TRUSTED_RECORD_REASONS or _TRUSTED_BUSY_REASON_RE.fullmatch(raw_reason)):
             sanitized["reason"] = raw_reason
-        raw_rejected = record.get("rejected")
-        san_rejected = sanitized.get("rejected")
-        if isinstance(raw_rejected, list) and isinstance(san_rejected, list):
-            for raw_item, san_item in zip(raw_rejected, san_rejected):
+        if isinstance(raw_mode := record.get("investigation_mode"), str) and raw_mode in VALID_INVESTIGATION_MODES:
+            sanitized["investigation_mode"] = raw_mode
+        if isinstance(record.get("rejected"), list) and isinstance(sanitized.get("rejected"), list):
+            for raw_item, san_item in zip(record["rejected"], sanitized["rejected"]):
                 if isinstance(raw_item, dict) and isinstance(san_item, dict):
-                    rr = raw_item.get("reason")
-                    if isinstance(rr, str) and rr in _TRUSTED_REJECT_REASONS:
+                    if isinstance(rr := raw_item.get("reason"), str) and rr in _TRUSTED_REJECT_REASONS:
                         san_item["reason"] = rr
-                    rk = raw_item.get("kind")
-                    if isinstance(rk, str) and rk in _TRUSTED_LEAK_KINDS:
+                    if isinstance(rk := raw_item.get("kind"), str) and rk in _TRUSTED_LEAK_KINDS:
                         san_item["kind"] = rk
     return sanitized
 
@@ -851,32 +752,64 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     raise PatrolError("patrol reply did not contain a valid JSON object with a 'findings' list")
 
 
-def _build_prompt(cfg: PatrolConfig, patrol: PatrolSpec, *, active_titles: list[str], precheck_output: str) -> str:
+def _docker_patrol_mounts(cfg: PatrolConfig, patrol: PatrolSpec) -> list[tuple[str, str, Path, str]]:
+    """Build validated read-only container mount entries ``(orig_repo, slug, host_path, container_path)``."""
+    is_public = patrol.notify_visibility == "public"
+    mounts: list[tuple[str, str, Path, str]] = []
+    for idx, repo in enumerate(patrol.repos):
+        if is_public and _is_private_target(repo, patrol.private_repos):
+            continue
+        local_dir = _is_local_git_repo(repo)
+        if local_dir is None:
+            continue
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", local_dir.name).strip(".-")[:48] or f"repo-{idx}"
+        container_path = f"/repos/{idx}-{safe_name}"
+        try:
+            host_path, norm_container = _validate_sandbox_ro_mount(f"{local_dir}:{container_path}", cfg.forbidden_repos)
+        except WorkerError as exc:
+            raise PatrolError(f"patrol {patrol.id!r} cannot mount repo {repo!r}: {exc}") from exc
+        if patrol.sandbox_env_file is not None and (
+            patrol.sandbox_env_file.is_relative_to(host_path) or host_path.is_relative_to(patrol.sandbox_env_file)
+        ):
+            raise PatrolError(f"patrol {patrol.id!r}: watched repo overlaps sandbox_env_file")
+        mounts.append((repo, _repo_display_slug(repo), host_path, norm_container))
+    return mounts
+
+
+def _build_prompt(
+    cfg: PatrolConfig, patrol: PatrolSpec, *, active_titles: list[str], precheck_output: str,
+    container_mounts: list[tuple[str, str, Path, str]] | None = None,
+) -> str:
     is_public = patrol.notify_visibility == "public"
     compiled_leak_pats = _compile_leak_patterns(patrol)
     parts = [f"You are running proactive read-only council patrol `{patrol.id}` (role `{patrol.role}`).", patrol.prompt]
+    if patrol.investigation_mode == "open":
+        parts.append(
+            "Open-ended read-only investigation mode: inspect the watched repositories freely, follow your own "
+            "hunches across source files, git history, tests, and docs, and surface only concrete, evidence-backed "
+            "findings. Do not modify any repository files."
+        )
     if patrol.prompt_overlay:
         parts.append(f"Local overlay guidance:\n{patrol.prompt_overlay}")
+    mount_by_repo = {orig: cont for orig, _, _, cont in (container_mounts or ())}
     visible_repos = tuple(r for r in patrol.repos if not (is_public and _is_private_target(r, patrol.private_repos)))
     if visible_repos:
-        repo_lines = [
-            f"- {_repo_display_slug(r)} (local checkout: {r})" if Path(r).is_absolute() else f"- {r}"
-            for r in visible_repos
-        ]
+        repo_lines = []
+        for r in visible_repos:
+            slug = _repo_display_slug(r)
+            if r in mount_by_repo:
+                repo_lines.append(f"- {slug} (read-only mount: {mount_by_repo[r]})")
+            elif Path(r).is_absolute():
+                repo_lines.append(f"- {slug} (local checkout: {r})")
+            else:
+                repo_lines.append(f"- {r}")
         parts.append("Watched repositories (use the repo slug, not local home paths, in output):\n" + "\n".join(repo_lines))
     if patrol.reference_files:
         parts.append("Reference documents:\n" + "\n".join(f"- {p}" for p in patrol.reference_files))
     parts.append("Forbidden repositories (never file items targeting these): " + ", ".join(cfg.forbidden_repos))
     if active_titles:
-        all_private = (
-            not is_public
-            and bool(patrol.repos)
-            and all(_is_private_target(r, patrol.private_repos) for r in patrol.repos)
-        )
-        shown = [
-            redact(t) if all_private else _sanitize_public_text(t, patrol.private_markers, compiled_leak_pats)
-            for t in active_titles[:30]
-        ]
+        all_private = not is_public and bool(patrol.repos) and all(_is_private_target(r, patrol.private_repos) for r in patrol.repos)
+        shown = [redact(t) if all_private else _sanitize_public_text(t, patrol.private_markers, compiled_leak_pats) for t in active_titles[:30]]
         parts.append("Existing active items (do not duplicate):\n" + "\n".join(f"- {t}" for t in shown))
     if precheck_output:
         safe = redact(precheck_output).replace("</precheck_output>", "</precheck_output_escaped>")
@@ -902,19 +835,11 @@ def _run_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> str:
         raw_out = proc.stdout.strip()
         if proc.returncode != 0:
             err_blob = f"[precheck exited {proc.returncode}: {redact(proc.stderr).strip()[:400]}]\n{redact(raw_out)}"
-            if is_public:
-                err_blob = _sanitize_public_text(err_blob, patrol.private_markers, compiled_leak_pats)
-            return err_blob[:MAX_PRECHECK_CHARS]
+            return (_sanitize_public_text(err_blob, patrol.private_markers, compiled_leak_pats) if is_public else err_blob)[:MAX_PRECHECK_CHARS]
         if is_public:
             try:
                 parsed = json.loads(raw_out)
-                sanitized = _sanitize_value(
-                    parsed,
-                    public=True,
-                    private_markers=patrol.private_markers,
-                    compiled_leak_patterns=compiled_leak_pats,
-                )
-                return json.dumps(sanitized, indent=2)[:MAX_PRECHECK_CHARS]
+                return json.dumps(_sanitize_tree(parsed, public=True, private_markers=patrol.private_markers, compiled_leak_patterns=compiled_leak_pats), indent=2)[:MAX_PRECHECK_CHARS]
             except ValueError:
                 return _sanitize_public_text(raw_out, patrol.private_markers, compiled_leak_pats)[:MAX_PRECHECK_CHARS]
         return redact(raw_out)[:MAX_PRECHECK_CHARS]
@@ -923,12 +848,7 @@ def _run_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> str:
             payload = run_builtin_precheck(cfg, patrol)
         except Exception as exc:
             return f"[{_safe_exc(f'precheck:{patrol.precheck}', exc)}]"
-        sanitized = _sanitize_value(
-            payload,
-            public=is_public,
-            private_markers=patrol.private_markers,
-            compiled_leak_patterns=compiled_leak_pats,
-        )
+        sanitized = _sanitize_tree(payload, public=is_public, private_markers=patrol.private_markers, compiled_leak_patterns=compiled_leak_pats)
         return redact(json.dumps(sanitized, indent=2))[:MAX_PRECHECK_CHARS]
     return ""
 
@@ -947,8 +867,7 @@ def _handle_acp_incoming(msg: dict[str, Any], messages: dict[str, str], seg: lis
         if msg["method"] == "session/request_permission":
             opts = (msg.get("params") or {}).get("options") or []
             reject = next((o["optionId"] for o in opts if str(o.get("kind", "")).startswith("reject")), None)
-            choice = {"outcome": "selected", "optionId": reject} if reject else {"outcome": "cancelled"}
-            send({"id": msg["id"], "result": {"outcome": choice}})
+            send({"id": msg["id"], "result": {"outcome": {"outcome": "selected", "optionId": reject} if reject else {"outcome": "cancelled"}}})
         else:
             send({"id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
 
@@ -962,15 +881,12 @@ def _validate_timeout_s(raw: Any, name: str = "timeout_s") -> float:
 
 
 def _terminate_and_reap(proc: subprocess.Popen[Any]) -> None:
-    """Terminate a child started in its own session and wait for it to be reaped."""
     for sig, wait_s in ((signal.SIGTERM, 1.0), (getattr(signal, "SIGKILL", signal.SIGTERM), 3.0)):
-        try:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             if hasattr(os, "killpg"):
                 os.killpg(proc.pid, sig)
             elif proc.poll() is None:
                 proc.kill()
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
         if proc.poll() is not None:
             return
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -978,26 +894,15 @@ def _terminate_and_reap(proc: subprocess.Popen[Any]) -> None:
             return
 
 
-def _write_stdin_bounded(
-    stdin: Any,
-    data: bytes,
-    *,
-    deadline: float,
-    timed_out: threading.Event,
-) -> None:
-    """Write ``data`` to a subprocess binary stdin pipe without blocking past ``deadline``."""
+def _write_stdin_bounded(stdin: Any, data: bytes, *, deadline: float, timed_out: threading.Event) -> None:
     if timed_out.is_set() or time.monotonic() >= deadline:
         raise _ExchangeTimeoutError()
     if os.name == "posix":
-        fd = stdin.fileno()
-        view = memoryview(data)
+        fd, view = stdin.fileno(), memoryview(data)
         with selectors.DefaultSelector() as sel:
             sel.register(fd, selectors.EVENT_WRITE)
             while view:
-                if timed_out.is_set():
-                    raise _ExchangeTimeoutError()
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
+                if timed_out.is_set() or (rem := deadline - time.monotonic()) <= 0.0:
                     raise _ExchangeTimeoutError()
                 if not sel.select(timeout=min(0.1, rem)):
                     continue
@@ -1014,13 +919,9 @@ def _write_stdin_bounded(
 
 
 def _run_acp_exchange(
-    command: list[str],
-    *,
-    cwd: Path,
-    prompt: str,
-    timeout_s: float,
-    label: str = "ACP patrol",
-    session_meta: dict[str, Any] | None = None,
+    command: list[str], *, cwd: Path, prompt: str, timeout_s: float, label: str = "ACP patrol",
+    session_meta: dict[str, Any] | None = None, env: dict[str, str] | None = None,
+    require_read_only_mode: bool = True, cleanup_fn=None,
 ) -> str:
     timeout_s = _validate_timeout_s(timeout_s, "timeout_s")
     deadline = time.monotonic() + timeout_s
@@ -1031,11 +932,8 @@ def _run_acp_exchange(
     with tempfile.TemporaryFile("w+", errors="replace") as errors:
         try:
             proc = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=errors,
-                start_new_session=True,
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                env=env, start_new_session=True,
             )
         except OSError as exc:
             raise PatrolError(_safe_exc(label, exc)) from exc
@@ -1045,18 +943,16 @@ def _run_acp_exchange(
             with contextlib.suppress(OSError):
                 os.set_blocking(proc.stdin.fileno(), False)
 
-        kill_lock = threading.Lock()
-        timed_out = threading.Event()
-        finished = threading.Event()
+        kill_lock, timed_out, finished = threading.Lock(), threading.Event(), threading.Event()
 
-        def _on_timeout() -> None:
+        def on_timeout() -> None:
             with kill_lock:
                 if finished.is_set():
                     return
                 timed_out.set()
                 _terminate_and_reap(proc)
 
-        watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), _on_timeout)
+        watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), on_timeout)
         watchdog.daemon = True
         watchdog.start()
 
@@ -1072,8 +968,7 @@ def _run_acp_exchange(
         def send(msg: dict[str, Any], *, write_deadline: float | None = None) -> None:
             assert proc.stdin is not None
             payload = (json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode("utf-8")
-            limit = deadline if write_deadline is None else min(deadline, write_deadline)
-            _write_stdin_bounded(proc.stdin, payload, deadline=limit, timed_out=timed_out)
+            _write_stdin_bounded(proc.stdin, payload, deadline=deadline if write_deadline is None else min(deadline, write_deadline), timed_out=timed_out)
 
         current_stage = "initialize"
 
@@ -1110,6 +1005,7 @@ def _run_acp_exchange(
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
         session_id: str | None = None
+        turn_ok = False
         try:
             call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
             session_params: dict[str, Any] = {"cwd": str(cwd), "mcpServers": []}
@@ -1118,70 +1014,101 @@ def _run_acp_exchange(
             session = call(2, "session/new", session_params)
             session_id = session["sessionId"]
             modes = session.get("modes")
-            if not isinstance(modes, dict):
+            if isinstance(modes, dict):
+                current_mode = modes.get("currentModeId")
+                avail = {m.get("id") for m in (modes.get("availableModes") or []) if isinstance(m, dict)}
+                if current_mode != "read_only":
+                    if "read_only" in avail:
+                        set_res = call(3, "session/set_mode", {"sessionId": session_id, "modeId": "read_only"})
+                        if require_read_only_mode and isinstance(set_res, dict) and set_res.get("currentModeId") not in (None, "read_only"):
+                            raise PatrolError(f"{label} server refused read_only mode (got {set_res.get('currentModeId')!r})")
+                    elif require_read_only_mode:
+                        raise PatrolError(f"{label} server does not offer read_only mode; refusing to run patrol")
+            elif require_read_only_mode:
                 raise PatrolError(f"{label} server offered no session modes; refusing to run without read_only")
-            current_mode = modes.get("currentModeId")
-            avail = {m.get("id") for m in (modes.get("availableModes") or []) if isinstance(m, dict)}
-            if current_mode != "read_only":
-                if "read_only" not in avail:
-                    raise PatrolError(f"{label} server does not offer read_only mode; refusing to run patrol")
-                set_res = call(3, "session/set_mode", {"sessionId": session_id, "modeId": "read_only"})
-                if isinstance(set_res, dict) and set_res.get("currentModeId") not in (None, "read_only"):
-                    raise PatrolError(f"{label} server refused read_only mode (got {set_res.get('currentModeId')!r})")
             call(4, "session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
+            turn_ok = True
         except Exception as exc:
             if timed_out.is_set() or isinstance(exc, _ExchangeTimeoutError):
                 timed_out.set()
                 raise PatrolError(f"{label} exceeded {timeout_s:g}s during {current_stage}") from exc
             if session_id and proc.poll() is None and time.monotonic() < deadline:
                 with contextlib.suppress(OSError, _ExchangeTimeoutError, PatrolError):
-                    send(
-                        {"method": "session/cancel", "params": {"sessionId": session_id}},
-                        write_deadline=min(deadline, time.monotonic() + 0.5),
-                    )
+                    send({"method": "session/cancel", "params": {"sessionId": session_id}}, write_deadline=min(deadline, time.monotonic() + 0.5))
             raise exc if isinstance(exc, PatrolError) else PatrolError(f"{label} exchange failed: {type(exc).__name__}") from exc
         finally:
             watchdog.cancel()
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+            if turn_ok and proc.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2)
             with kill_lock:
                 finished.set()
+                had_to_kill = proc.poll() is None
                 _terminate_and_reap(proc)
+            if cleanup_fn is not None and (not turn_ok or had_to_kill or proc.returncode != 0):
+                cleanup_fn()
             reader.join(timeout=3)
-            for stream in (proc.stdin, proc.stdout if not reader.is_alive() else None):
-                if stream:
-                    with contextlib.suppress(OSError):
-                        stream.close()
+            if not reader.is_alive() and proc.stdout:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
     return next(reversed(messages.values()), "").strip()
 
 
 def _run_acp_prompt(cfg: PatrolConfig, patrol: PatrolSpec, prompt: str) -> str:
     bundle = ["--bundle", cfg.amplifier_bundle] if cfg.amplifier_bundle else []
-    command = [cfg.amplifier_bin, "--workspace", str(patrol.workdir), "acp", "--agent-created", *bundle]
     return _run_acp_exchange(
-        command,
-        cwd=patrol.workdir,
-        prompt=prompt,
-        timeout_s=patrol.timeout_s,
-        label="ACP patrol",
+        [cfg.amplifier_bin, "--workspace", str(patrol.workdir), "acp", "--agent-created", *bundle],
+        cwd=patrol.workdir, prompt=prompt, timeout_s=patrol.timeout_s, label="ACP patrol",
         session_meta={"com.microsoft.amplifier.session": {"agentCreated": True}},
     )
 
 
-def resolve_vigil_bin(
-    vigil_home: str | Path,
-    *,
-    vigil_bin: str = "",
-    fallback_vigil_bin: str = "",
+def _run_docker_patrol_prompt(
+    cfg: PatrolConfig, patrol: PatrolSpec, prompt: str, container_mounts: list[tuple[str, str, Path, str]],
 ) -> str:
+    """Run one patrol turn in an ephemeral Docker container with watched repos mounted strictly read-only."""
+    if patrol.sandbox_env_file is not None:
+        try:
+            _validate_sandbox_env_file(patrol.sandbox_env_file)
+        except WorkerError as exc:
+            raise PatrolError(str(exc)) from exc
+    env = _docker_host_env()
+    try:
+        user_spec, home_tmpfs = _docker_container_identity(patrol.sandbox_docker_bin, env)
+    except WorkerError as exc:
+        raise PatrolError(str(exc)) from exc
+    safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", patrol.id).strip(".-")[:32] or "patrol"
+    container_name = f"amp-patrol-{safe_slug}-{secrets.token_hex(4)}"
+    command = _build_docker_sandbox_cmd(
+        docker_bin=patrol.sandbox_docker_bin,
+        image=patrol.sandbox_image,
+        container_name=container_name,
+        user_spec=user_spec,
+        home_tmpfs=home_tmpfs,
+        memory=patrol.sandbox_memory,
+        pids_limit=patrol.sandbox_pids_limit,
+        workspace_tmpfs="/workspace:rw,size=256m",
+        tmp_size="2g",
+        env_file=patrol.sandbox_env_file,
+        ro_mounts=[(host_m, cont_m) for _, _, host_m, cont_m in container_mounts],
+        extra_command=patrol.sandbox_command,
+    )
+    return _run_acp_exchange(
+        command, cwd=Path("/workspace"), prompt=prompt, timeout_s=patrol.timeout_s,
+        label="Docker patrol", env=env, require_read_only_mode=False,
+        session_meta={"com.microsoft.amplifier.session": {"agentCreated": True}},
+        cleanup_fn=lambda: _docker_rm_force(patrol.sandbox_docker_bin, container_name, env),
+    )
+
+
+def resolve_vigil_bin(vigil_home: str | Path, *, vigil_bin: str = "", fallback_vigil_bin: str = "") -> str:
     """Resolve the Vigil executable for ``vigil_home`` with optional fallback."""
     if vigil_bin:
         return vigil_bin
-    home = Path(vigil_home).expanduser().resolve()
-    venv_bin = home / "venv" / ("Scripts/vigil.exe" if os.name == "nt" else "bin/vigil")
-    if venv_bin.is_file():
-        return str(venv_bin)
-    if fallback_vigil_bin:
-        return fallback_vigil_bin
-    return "vigil"
+    venv_bin = Path(vigil_home).expanduser().resolve() / "venv" / ("Scripts/vigil.exe" if os.name == "nt" else "bin/vigil")
+    return str(venv_bin) if venv_bin.is_file() else (fallback_vigil_bin or "vigil")
 
 
 def _redact_reply(reply: str) -> str:
@@ -1189,17 +1116,12 @@ def _redact_reply(reply: str) -> str:
         parsed = json.loads(reply)
     except ValueError:
         return redact(reply)
-    return json.dumps(_sanitize_value(parsed, public=False, private_markers=()))
+    return json.dumps(_sanitize_tree(parsed, public=False, private_markers=()))
 
 
 def run_vigil_prompt(
-    prompt: str,
-    *,
-    vigil_home: str | Path,
-    workdir: str | Path | None = None,
-    vigil_bin: str = "",
-    fallback_vigil_bin: str = "",
-    timeout_s: float = 600.0,
+    prompt: str, *, vigil_home: str | Path, workdir: str | Path | None = None,
+    vigil_bin: str = "", fallback_vigil_bin: str = "", timeout_s: float = 600.0,
 ) -> str:
     """Run one bounded read-only patrol prompt turn against a Vigil mind over ACP stdio."""
     timeout_s = _validate_timeout_s(timeout_s, "timeout_s")
@@ -1210,32 +1132,28 @@ def run_vigil_prompt(
     if not prompt.strip():
         return json.dumps({"summary": "empty prompt", "findings": []})
     resolved_bin = resolve_vigil_bin(resolved_home, vigil_bin=vigil_bin, fallback_vigil_bin=fallback_vigil_bin)
-    command = [resolved_bin, "acp", "--home", str(resolved_home)]
-    reply = _run_acp_exchange(
-        command,
-        cwd=resolved_cwd,
-        prompt=prompt,
-        timeout_s=timeout_s,
-        label="Vigil ACP patrol",
-        session_meta=None,
-    )
+    reply = _run_acp_exchange([resolved_bin, "acp", "--home", str(resolved_home)], cwd=resolved_cwd, prompt=prompt, timeout_s=timeout_s, label="Vigil ACP patrol", session_meta=None)
     return _redact_reply(reply)
 
 
-def _invoke_runner(cfg: PatrolConfig, patrol: PatrolSpec, prompt: str, *, dry_run: bool) -> str:
+def _invoke_runner(
+    cfg: PatrolConfig, patrol: PatrolSpec, prompt: str, *, dry_run: bool,
+    container_mounts: list[tuple[str, str, Path, str]] | None = None,
+) -> str:
     if not patrol.runner_cmd:
+        if patrol.sandbox == "docker":
+            return _run_docker_patrol_prompt(cfg, patrol, prompt, container_mounts or [])
         if patrol.runner == "vigil":
             assert patrol.vigil_home is not None
             return run_vigil_prompt(
-                prompt,
-                vigil_home=patrol.vigil_home,
-                workdir=patrol.vigil_workdir or patrol.workdir,
-                vigil_bin=patrol.vigil_bin,
-                fallback_vigil_bin=patrol.vigil_fallback_bin,
-                timeout_s=patrol.timeout_s,
+                prompt, vigil_home=patrol.vigil_home, workdir=patrol.vigil_workdir or patrol.workdir,
+                vigil_bin=patrol.vigil_bin, fallback_vigil_bin=patrol.vigil_fallback_bin, timeout_s=patrol.timeout_s,
             )
         return _run_acp_prompt(cfg, patrol, prompt)
-    env = dict(os.environ, PATROL_ID=patrol.id, PATROL_ROLE=patrol.role, PATROL_PROJECT=cfg.project, PATROL_DRY_RUN="1" if dry_run else "0")
+    env = dict(
+        os.environ, PATROL_ID=patrol.id, PATROL_ROLE=patrol.role, PATROL_PROJECT=cfg.project,
+        PATROL_DRY_RUN="1" if dry_run else "0", PATROL_INVESTIGATION_MODE=patrol.investigation_mode,
+    )
     try:
         proc = subprocess.run(list(patrol.runner_cmd), input=prompt, cwd=str(patrol.workdir), capture_output=True, text=True, errors="replace", env=env, timeout=patrol.timeout_s)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1254,13 +1172,8 @@ def _notify(patrol: PatrolSpec, record: dict[str, Any]) -> None:
 
 
 def _filter_and_file_findings(
-    cfg: PatrolConfig,
-    patrol: PatrolSpec,
-    findings: list[Any],
-    *,
-    non_resolved_titles: set[str],
-    seen_fps: set[str],
-    dry_run: bool,
+    cfg: PatrolConfig, patrol: PatrolSpec, findings: list[Any], *,
+    non_resolved_titles: set[str], seen_fps: set[str], dry_run: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], int]:
     filed: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
@@ -1273,12 +1186,10 @@ def _filter_and_file_findings(
         if not isinstance(raw_f, dict):
             rejected.append({"reason": "invalid_entry"})
             continue
-        raw_title = redact(str(raw_f.get("title") or "").strip())
-        raw_repo = redact(str(raw_f.get("repo") or "").strip())
-        raw_desc = redact(str(raw_f.get("description") or "").strip())
-        raw_acc = redact(str(raw_f.get("acceptance") or "").strip())
-        severity = str(raw_f.get("severity") or "medium").strip().lower()
-        severity = severity if severity in VALID_SEVERITIES else "medium"
+        raw_title, raw_repo = redact(str(raw_f.get("title") or "").strip()), redact(str(raw_f.get("repo") or "").strip())
+        raw_desc, raw_acc = redact(str(raw_f.get("description") or "").strip()), redact(str(raw_f.get("acceptance") or "").strip())
+        sev = str(raw_f.get("severity") or "medium").strip().lower()
+        severity = sev if sev in VALID_SEVERITIES else "medium"
         if not raw_title:
             rejected.append({"reason": "missing_title"})
             continue
@@ -1287,12 +1198,11 @@ def _filter_and_file_findings(
             continue
 
         is_private = _is_private_target(raw_repo, patrol.private_repos)
-        repo = raw_repo if is_private else _relativize_watched_paths(raw_repo, repo_map)
-        title = raw_title if is_private else _relativize_watched_paths(raw_title, repo_map)
-        desc = raw_desc if is_private else _relativize_watched_paths(raw_desc, repo_map)
-        acc = raw_acc if is_private else _relativize_watched_paths(raw_acc, repo_map)
-
-        # Build complete outbound payload BEFORE forbidden-repo and public/private checks
+        repo, title, desc, acc = (
+            (raw_repo, raw_title, raw_desc, raw_acc)
+            if is_private
+            else tuple(_relativize_watched_paths(v, repo_map) for v in (raw_repo, raw_title, raw_desc, raw_acc))
+        )
         titled = f"{patrol.title_prefix} {title}" if not title.startswith(patrol.title_prefix) else title
         if repo and not mentioned_repo(titled, (repo,)):
             titled = f"{titled} ({repo})"
@@ -1358,8 +1268,7 @@ def patrol_status(cfg: PatrolConfig, *, now_ts: float | None = None) -> list[dic
     rows: list[dict[str, Any]] = []
     for patrol in cfg.patrols:
         p_state = dict((state.get("patrols") or {}).get(patrol.id) or {})
-        heads = collect_repo_heads(patrol.repos)
-        due, reason, repo_changed = should_run_patrol(patrol, p_state, now_ts=now, current_repo_heads=heads)
+        due, reason, repo_changed = should_run_patrol(patrol, p_state, now_ts=now, current_repo_heads=collect_repo_heads(patrol.repos))
         cur_h = _clean_interval(p_state.get("current_interval_hours"), patrol)
         last_ts = p_state.get("last_run_ts")
         effective_h = patrol.base_interval_hours if repo_changed else cur_h
@@ -1370,6 +1279,7 @@ def patrol_status(cfg: PatrolConfig, *, now_ts: float | None = None) -> list[dic
         )
         rows.append({
             "id": patrol.id, "role": patrol.role, "enabled": patrol.enabled,
+            "investigation_mode": patrol.investigation_mode, "sandbox": patrol.sandbox,
             "due": due, "reason": reason, "repo_changed": repo_changed,
             "current_interval_hours": cur_h, "base_interval_hours": patrol.base_interval_hours,
             "max_interval_hours": patrol.max_interval_hours, "last_run_at": p_state.get("last_run_at"),
@@ -1389,12 +1299,7 @@ def reset_patrols(cfg: PatrolConfig, *, patrol_id: str | None = None) -> list[di
 
 
 def run_patrol(
-    cfg: PatrolConfig,
-    patrol: PatrolSpec,
-    *,
-    force: bool = False,
-    dry_run: bool = False,
-    now_ts: float | None = None,
+    cfg: PatrolConfig, patrol: PatrolSpec, *, force: bool = False, dry_run: bool = False, now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate and execute one patrol with per-patrol locking, backoff, busy-skip, dedup, and guardrails."""
     _check_path_not_in_forbidden_repo(cfg.state_path, cfg.forbidden_repos, "state_path")
@@ -1406,12 +1311,7 @@ def run_patrol(
 
 
 def _run_patrol_locked(
-    cfg: PatrolConfig,
-    patrol: PatrolSpec,
-    *,
-    force: bool,
-    dry_run: bool,
-    now_ts: float | None,
+    cfg: PatrolConfig, patrol: PatrolSpec, *, force: bool, dry_run: bool, now_ts: float | None,
 ) -> dict[str, Any]:
     now = time.time() if now_ts is None else now_ts
     now_iso = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
@@ -1444,10 +1344,16 @@ def _run_patrol_locked(
         }, patrol)
 
     non_resolved = {_normalize_title(str(it.get("title") or "")) for it in items if str(it.get("status") or "").lower() != "resolved" and it.get("title")}
-    prompt = _build_prompt(cfg, patrol, active_titles=[str(it.get("title") or "") for it in active_items if it.get("title")], precheck_output=_run_precheck(cfg, patrol))
-
     try:
-        parsed = _extract_json_object(_invoke_runner(cfg, patrol, prompt, dry_run=dry_run))
+        container_mounts = _docker_patrol_mounts(cfg, patrol) if (patrol.sandbox == "docker" and not patrol.runner_cmd) else None
+        precheck_out = "" if (patrol.investigation_mode == "open" and not patrol.precheck_cmd and not patrol.precheck) else _run_precheck(cfg, patrol)
+        prompt = _build_prompt(
+            cfg, patrol,
+            active_titles=[str(it.get("title") or "") for it in active_items if it.get("title")],
+            precheck_output=precheck_out,
+            container_mounts=container_mounts,
+        )
+        parsed = _extract_json_object(_invoke_runner(cfg, patrol, prompt, dry_run=dry_run, container_mounts=container_mounts))
     except PatrolError as exc:
         rec = _sanitize_record({
             "id": patrol.id, "outcome": "error", "error": str(exc),
@@ -1466,25 +1372,19 @@ def _run_patrol_locked(
 
     if dry_run:
         outcome = "dry_run"
-        next_h = next_interval_hours(
-            stored_h, base_interval_hours=patrol.base_interval_hours, backoff_step_hours=patrol.backoff_step_hours,
-            max_interval_hours=patrol.max_interval_hours, filed_count=len(filed), repo_changed=repo_changed,
-        )
+        next_h = next_interval_hours(stored_h, base_interval_hours=patrol.base_interval_hours, backoff_step_hours=patrol.backoff_step_hours, max_interval_hours=patrol.max_interval_hours, filed_count=len(filed), repo_changed=repo_changed)
     elif add_failures > 0 and not filed:
         outcome, next_h = "error", stored_h
     elif add_failures > 0:
         outcome, next_h = "partial_failure", patrol.base_interval_hours
     else:
         outcome = "completed"
-        next_h = next_interval_hours(
-            stored_h, base_interval_hours=patrol.base_interval_hours, backoff_step_hours=patrol.backoff_step_hours,
-            max_interval_hours=patrol.max_interval_hours, filed_count=len(filed), repo_changed=repo_changed,
-        )
+        next_h = next_interval_hours(stored_h, base_interval_hours=patrol.base_interval_hours, backoff_step_hours=patrol.backoff_step_hours, max_interval_hours=patrol.max_interval_hours, filed_count=len(filed), repo_changed=repo_changed)
 
     raw_record: dict[str, Any] = {
-        "id": patrol.id, "role": patrol.role, "outcome": outcome, "dry_run": dry_run,
-        "reason": reason, "repo_changed": repo_changed, "summary": summary,
-        "filed_count": len(filed), "filed": filed, "rejected": rejected,
+        "id": patrol.id, "role": patrol.role, "investigation_mode": patrol.investigation_mode,
+        "outcome": outcome, "dry_run": dry_run, "reason": reason, "repo_changed": repo_changed,
+        "summary": summary, "filed_count": len(filed), "filed": filed, "rejected": rejected,
         "previous_interval_hours": stored_h, "next_interval_hours": next_h,
     }
     if add_failures > 0:
@@ -1494,13 +1394,8 @@ def _run_patrol_locked(
     if not dry_run:
         def _commit(cur: dict[str, Any]) -> dict[str, Any]:
             updated = {
-                **cur,
-                "current_interval_hours": next_h,
-                "last_run_at": now_iso,
-                "last_run_ts": now,
-                "last_outcome": outcome,
-                "last_filed_count": len(filed),
-                "last_summary": str(record.get("summary") or "")[:500],
+                **cur, "current_interval_hours": next_h, "last_run_at": now_iso, "last_run_ts": now,
+                "last_outcome": outcome, "last_filed_count": len(filed), "last_summary": str(record.get("summary") or "")[:500],
                 "filed_fingerprints": [*list(cur.get("filed_fingerprints") or []), *new_fps][-MAX_FINGERPRINTS:],
             }
             if add_failures == 0:
@@ -1513,73 +1408,35 @@ def _run_patrol_locked(
 
 
 def run_patrols(
-    cfg: PatrolConfig,
-    *,
-    patrol_id: str | None = None,
-    force: bool = False,
-    dry_run: bool = False,
-    now_ts: float | None = None,
+    cfg: PatrolConfig, *, patrol_id: str | None = None, force: bool = False, dry_run: bool = False, now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
     """Run all due patrols (or a single selected patrol)."""
     return [run_patrol(cfg, p, force=force, dry_run=dry_run, now_ts=now_ts) for p in _select_patrols(cfg, patrol_id)]
 
 
-def run_patrol_precheck(
-    cfg: PatrolConfig,
-    *,
-    patrol_id: str | None = None,
-    kind: str | None = None,
-) -> dict[str, Any]:
+def run_patrol_precheck(cfg: PatrolConfig, *, patrol_id: str | None = None, kind: str | None = None) -> dict[str, Any]:
     """Run the resolved precheck (built-in or ``precheck_cmd``) for one or all selected patrols."""
     if kind is not None and kind not in BUILTIN_PRECHECKS:
         raise PatrolConfigError(f"unknown precheck kind {kind!r} (expected one of {sorted(BUILTIN_PRECHECKS)})")
-    selected = _select_patrols(cfg, patrol_id)
     results: dict[str, Any] = {}
-    for patrol in selected:
-        compiled_leak_pats = _compile_leak_patterns(patrol)
+    for patrol in _select_patrols(cfg, patrol_id):
+        compiled = _compile_leak_patterns(patrol)
         is_public = patrol.notify_visibility == "public"
-        if kind is not None:
+        if kind is not None or (not patrol.precheck_cmd and patrol.precheck):
+            selected_kind = kind if kind is not None else patrol.precheck
             try:
-                raw_payload = run_builtin_precheck(cfg, patrol, kind=kind)
+                raw_payload = run_builtin_precheck(cfg, patrol, kind=selected_kind)
             except PatrolConfigError:
                 raise
             except Exception as exc:
-                raise PatrolError(_safe_exc(f"precheck:{kind}", exc)) from exc
-            results[patrol.id] = _sanitize_value(
-                raw_payload,
-                public=is_public,
-                private_markers=patrol.private_markers,
-                compiled_leak_patterns=compiled_leak_pats,
-            )
+                raise PatrolError(_safe_exc(f"precheck:{selected_kind}", exc)) from exc
+            results[patrol.id] = _sanitize_tree(raw_payload, public=is_public, private_markers=patrol.private_markers, compiled_leak_patterns=compiled)
         elif patrol.precheck_cmd:
             raw = _run_precheck(cfg, patrol)
             try:
-                parsed = json.loads(raw)
-                results[patrol.id] = _sanitize_value(
-                    parsed,
-                    public=is_public,
-                    private_markers=patrol.private_markers,
-                    compiled_leak_patterns=compiled_leak_pats,
-                )
+                results[patrol.id] = _sanitize_tree(json.loads(raw), public=is_public, private_markers=patrol.private_markers, compiled_leak_patterns=compiled)
             except ValueError:
-                results[patrol.id] = {
-                    "raw": _sanitize_public_text(raw, patrol.private_markers, compiled_leak_pats)
-                    if is_public
-                    else redact(raw)
-                }
-        elif patrol.precheck:
-            try:
-                raw_payload = run_builtin_precheck(cfg, patrol)
-            except PatrolConfigError:
-                raise
-            except Exception as exc:
-                raise PatrolError(_safe_exc(f"precheck:{patrol.precheck}", exc)) from exc
-            results[patrol.id] = _sanitize_value(
-                raw_payload,
-                public=is_public,
-                private_markers=patrol.private_markers,
-                compiled_leak_patterns=compiled_leak_pats,
-            )
+                results[patrol.id] = {"raw": _sanitize_public_text(raw, patrol.private_markers, compiled) if is_public else redact(raw)}
         else:
             results[patrol.id] = {}
     return results
