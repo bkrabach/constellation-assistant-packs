@@ -15,9 +15,9 @@ Declarative agent compositions and automatic 30-minute sync for [Amplifier Const
 - **`packs/google-workspace/`** — Personal Google Workspace & Gmail composition extending `personal-assistant`: loopback Streamable HTTP MCP sidecar (21 Gmail, Calendar, Drive, Tasks, and Contacts tools with strict `readOnlyHint` separation), multi-account `account="all"` aggregation with email aliases, built-in `/setup` browser wizard (`agent-pack google-setup`), and proactive 30-minute Gmail inbox & Google Calendar monitors (plus optional `microsoft_personal`, `dev_relay`, and guarded `reach_browser` sidecars).
 - **`packs/microsoft-personal/`** — Personal Microsoft account (`consumers` authority) composition extending `personal-assistant`: loopback Streamable HTTP MCP sidecar (20 Microsoft Graph v1.0 tools for Outlook Mail, Calendar, OneDrive, To Do, and Contacts), built-in `/setup` browser wizard (`agent-pack microsoft-setup`), and 30-minute Outlook inbox & calendar monitors.
 - **`packs/dev-relay/`** — Optional least-privilege Bot-to-Dev ticket relay sidecar (`dev_relay_policy_get`, `dev_relay_list`, `dev_relay_get`, `dev_relay_submit`, `dev_relay_evaluate_verdicts`) supporting `amplifier-work-tracker` (Beads) as the primary queue-based atomic work-plane backend (with pre-submit atomic JSON fallback when unavailable), `[dispatch.roles]` routing-role resolution and advisory structured peer-review verdict checks, without exposing SSH, Reach, or policy-write privileges.
-- **`teams/ecosystem-council/`** — Declarative 7-role Constellation Team Pack (`team.toml`, native `amplifier-converge` Charter under `charter/`, cross-environment parity journey spec under `parity/journeys.toml`, and role definitions under `roles/`) for autonomous operation of the Amplifier ecosystem (`field-support`, `platform-parity`, `simplifier-craft`, `release-conductor`, `user-sentinel`, `intent-steward`, `evolution-lab`). The council never modifies `amplifier-core` without explicit human authorization.
+- **`teams/ecosystem-council/`** — Declarative 7-role Constellation Team Pack (`team.toml`, native `amplifier-converge` Charter under `charter/` including `charter/references/performance-engineering.md`, public adaptive-backoff patrol base config `patrols.base.toml`, cross-environment parity journey spec under `parity/journeys.toml`, and role definitions under `roles/`) for autonomous operation of the Amplifier ecosystem (`field-support`, `platform-parity`, `simplifier-craft`, `release-conductor`, `user-sentinel`, `intent-steward`, `evolution-lab`). The council never modifies `amplifier-core` without explicit human authorization.
 - **`packs/microsoft/`** — Microsoft 365 & engineering composition extending `personal-assistant`: WorkIQ monitors (inbox, calendar, Teams), M365 & engineering guidance, guarded Amplifier Reach browser proxy (plus optional integration if your team runs [Amplifier Team Pulse](https://github.com/microsoft/amplifier-bundle-team-pulse)), and pinned Azure DevOps / Azure read-only MCP bridges.
-- **`src/agent_pack/`** — Reusable Python library + thin Click CLI (`agent-pack`) that renders layered instructions/configs, validates/renders multi-agent Team Packs (`agent-pack team`), validates and executes Cross-Environment Parity matrices (`agent-pack parity`), and keeps installations automatically synced every 30 minutes without touching local preferences, secrets, or learned memory.
+- **`src/agent_pack/`** — Reusable Python library + thin Click CLI (`agent-pack`) that renders layered instructions/configs, validates/inspects/renders multi-agent Team Packs (`agent-pack team`), validates and executes Cross-Environment Parity matrices (`agent-pack parity`), runs adaptive-backoff council patrols and read-only prechecks (`agent-pack patrol` via `patrols.py` and `patrol_prechecks.py`), runs scoped autonomous workers (`agent-pack worker`), and keeps installations automatically synced every 30 minutes without touching local preferences, secrets, or learned memory.
 
 ## Quick Start (macOS, Windows, Linux)
 
@@ -68,7 +68,9 @@ agent-pack verify --instance <slug>    # Verify Vigil, ACP handshake, MCP bridge
 agent-pack google-setup --instance <slug>     # Open or print one-time Google Workspace browser setup link
 agent-pack microsoft-setup --instance <slug>  # Open or print one-time Microsoft Personal browser setup link
 agent-pack upgrade --instance <slug>          # Safely upgrade core binaries without touching personalization
-agent-pack team validate <team-dir>           # Validate a Team Pack manifest, Charter, roles, and parity spec
+agent-pack team validate <team-dir> [--json]                       # Validate a Team Pack manifest, Charter, roles, and parity spec
+agent-pack team show <team-dir> [--json]                           # Display roles, Charter contracts, work-plane config, and sweeps
+agent-pack team render <team-dir> --role <slug> [--no-charter]     # Render one role's instructions (with Charter Vision and owned contracts)
 agent-pack parity validate <spec.toml>        # Validate a cross-environment parity journey spec
 agent-pack parity show <spec.toml>            # Show declared surfaces, tiers, and canonical journeys
 agent-pack parity run <spec.toml> [options]   # Run parity probes / --results-file verdicts, optionally write --output-dir artifacts
@@ -77,6 +79,11 @@ agent-pack parity produce-j1 <spec.toml> --surface <id> --expected-version <ver>
 agent-pack parity produce-j3 <spec.toml> --surface <id> --expected-version <ver>  # Reality Check receipt (run or convert a finished check)
 agent-pack worker validate-config <worker.toml>           # Check a worker config without claiming anything
 agent-pack worker run <worker.toml> [--once] [--max-items N]  # Claim and work ready items
+agent-pack patrol status <base.toml> [--overlay <overlay.toml>] [--json]  # Show adaptive backoff interval, last run, next due time, and repo change status
+agent-pack patrol run <base.toml> [--overlay <overlay.toml>] [--patrol <id>] [--force] [--dry-run] [--json]  # Evaluate due patrols and run them with busy-skip, dedup, and boundary guardrails
+agent-pack patrol reset <base.toml> [--overlay <overlay.toml>] [--patrol <id>] [--json]  # Reset patrol backoff interval back to base_interval_hours
+agent-pack patrol precheck <base.toml> [--overlay <overlay.toml>] [--patrol <id>] [--kind drift|craft|trace|sentinel]  # Run read-only council patrol precheck(s) and print structured JSON
+agent-pack patrol vigil-run --vigil-home <dir> [--workdir <dir>] [--vigil-bin <path>] [--fallback-vigil-bin <path>] [--timeout <sec>]  # Run one bounded read-only patrol prompt from stdin against a Vigil mind over ACP stdio
 ```
 
 > **Receipts:** producers write `0600` JSON (`--output` / `--receipts-dir`) and exit `0` (`PASS`), `1` (`FAIL`/`DRIFT`), or `2` (`UNAVAILABLE`). J1 sets `clean_room_verified` only when `--verify-cmd` exits `0` inside a freshly acquired guest (or an intact `--windows-export`) and prints the expected version; guest cleanup is attempted, and unconfirmed destruction prevents `PASS`. J3 is model-assessed: it passes only on an explicit `PARITY-VERDICT` line (see `produce-j3 --print-request`) with the observed version, an exit `0` live run or a single terminal event, and every cited `evidence/` file present in the check directory (convert that directory's `events.jsonl`, which keeps its original timestamp). `parity run --receipts-dir <dir>` (or `PARITY_RECEIPTS_DIR`) merges fresh receipts for the same spec and version; the newest valid receipt per cell wins, they never override `--results-file` or a mapped live probe, and skipped files are listed under `receipt_warnings`.
@@ -164,3 +171,69 @@ An unsandboxed `amplifier` session (`sandbox = "none"`) is **not sandboxed**. Th
 Opting in with `sandbox = "docker"` (top-level or per route) runs each ACP turn inside an ephemeral container (`docker run --rm -i --init --user ... --memory ... --pids-limit ...`) with tmpfs `/tmp` and `/home/worker`, isolated `HOME`/`AMPLIFIER_*_HOME` variables, only the single checkout mounted at `/workspace:rw`, and zero host `$HOME`, `~/.amplifier`, `~/.ssh`, GitHub, or Slack credentials. Before launch the worker queries `docker info` and selects `--user 0:0` on a rootless daemon (where container UID 0 maps to the invoking host user) or `--user <uid>:<gid>` with a matching `/home/worker` tmpfs on a standard rootful daemon so files written in `/workspace` remain host-user-owned and removable. Host-side checkout preparation, `preserve_work`, `review_cmd`, and `auto_pr` remain outside the container. `sandbox_env_file` (must be a non-symlink `0600` regular file) rejects `GITHUB_TOKEN`, `GH_*`, `SLACK_*`, `AWS_SECRET_ACCESS_KEY`, and `SSH_AUTH_SOCK`, and `sandbox_ro_mounts` rejects sensitive host directories (`~/.amplifier`, `~/.ssh`, `~/.config/gh`, `~/.gnupg`, `~/.aws`, `~/.local/share/acp-slack-adapter`, `~/.config/amplifier-collective`), reserved container targets (`/`, `/workspace`, `/home/worker`), and forbidden repositories. On timeout, stop, or forced teardown the worker runs `docker rm -f <name>`; if removal cannot be confirmed while the container may still be running, the checkout is kept untouched and the item is parked as `NEEDS_HUMAN` (`unconfirmed`).
 
 By default the worker does not push or merge; opting in with `auto_pr = true` on a route pushes the exact reviewed commit SHA to `origin` and opens (or reuses) a pull request via `gh` with explicit `[Agent · AI]` attribution, still without merging. Auto-PR routes pin and revalidate canonical repository identity/visibility (`gh repo view`), verify live remote refs and reviewed merge-base via Git, block committed secrets and Git LFS pointers on all repos, block `-personal` references and uninspectable opaque/compressed blobs on public or non-`-personal` repos, verify the created PR via `gh pr view` (automatically closing only a positively attributed newly created PR on a confirmed head/base mismatch), and park any push or `gh` failure as `AUTO_PR_FAILED` with the reviewed local branch intact. With the runtime's default isolated command network the agent cannot push or open pull requests, and its commands see only its workspace and system programs. The key file and activity feed must be outside the runtime workspace and every `repo_path`; `recovery/` is inside the workspace, so move kept checkouts you care about. `amplifier-core` is always forbidden, matched on the item's `repos`, the route and the repository's remotes (not on prose); `forbidden_repos` can only add to that list. A clone is used rather than `git worktree`, because the sandbox cannot read Git data outside its workspace.
+
+## Adaptive-Backoff Council Patrols
+
+`agent-pack patrol` runs the generic adaptive-backoff proactive patrol engine (`src/agent_pack/patrols.py`) and built-in read-only prechecks (`src/agent_pack/patrol_prechecks.py`) using a **Public Base + Private Overlay** layering model (see `teams/ecosystem-council/charter/contracts/public-base-private-overlay.v1.md`).
+
+- **Public base (`teams/ecosystem-council/patrols.base.toml`)** — Kept strictly generic and untouched on disk. Declares the four council patrols, their built-in read-only prechecks, charter/reference files (including `charter/references/performance-engineering.md`), adaptive backoff defaults (`base_interval_hours = 4.0`, `backoff_step_hours = 2.0`, `max_interval_hours = 24.0`), queue/filing caps (`busy_queue_threshold = 4`, `max_items_per_run = 2`), and mandatory `forbidden_repos` (`amplifier-core`, `microsoft/amplifier-core`).
+- **Private/local overlay (`--overlay <overlay.toml>`)** — Layers local repository paths, `private_repos`/`private_markers`, runner selection (`runner = "acp"` default, `runner = "vigil"` with `vigil_home`, or custom `runner_cmd`), per-patrol `prompt_overlay`, `[patrols.precheck_config]` bindings, and `notify_cmd` onto the base by matching patrol `id`. Overlays merge `[patrols.precheck_config]` tables and union `forbidden_repos`, `private_repos`, and `private_markers`; they may tighten schedules or add forbidden repos, but can never strip mandatory `amplifier-core` protection or leak private markers into public filings.
+
+| Patrol `id` | Built-in `precheck` | Read-only precheck scope |
+| --- | --- | --- |
+| `simplifier-craft` | `craft` | Optional live `profile_cmd`, `symbol_checks`, recent commits, and Dependabot PRs |
+| `user-sentinel` | `sentinel` | Public leak/hygiene scan, forbidden-repo touches, sensitive file permissions, and agent PR attribution |
+| `intent-steward` | `drift` | Cross-repo `pin_checks` status, overlay-vs-public inventory, recent commits, and open PRs |
+| `evolution-lab` | `trace` | Worker `activity.jsonl` and review-ledger telemetry, retries, failure patterns, and unconfirmed causes |
+
+Example local overlay (`patrols.overlay.toml` kept outside the public checkout):
+
+```toml
+repos = [
+  "/path/to/constellation-assistant-packs",
+  "/path/to/amplifier-unified",
+]
+state_path = "~/.local/share/agent-pack/patrol-state.json"
+
+# Optional: run patrols through Vigil role minds instead of the default headless ACP runner.
+# runner = "vigil"
+# vigil_home = "/path/to/vigil-homes/{id}"   # {id} and {role} expand per patrol
+
+[[patrols]]
+id = "intent-steward"
+prompt_overlay = "Prioritize CLI and documentation drift across watched repositories."
+
+[[patrols]]
+id = "evolution-lab"
+[patrols.precheck_config]
+worker_activity_path = "/path/to/worker/activity.jsonl"
+review_ledger_path = "/path/to/worker/review-ledger.jsonl"
+```
+
+Common patrol and team-pack commands:
+
+```bash
+# Inspect Team Pack roles/contracts and render one role's full instructions
+agent-pack team show teams/ecosystem-council
+agent-pack team render teams/ecosystem-council --role intent-steward
+
+# Check due state, adaptive intervals, and watched-repo HEAD changes
+agent-pack patrol status teams/ecosystem-council/patrols.base.toml --overlay /path/to/patrols.overlay.toml
+
+# Run built-in read-only prechecks without invoking an LLM or mutating state
+agent-pack patrol precheck teams/ecosystem-council/patrols.base.toml --overlay /path/to/patrols.overlay.toml --patrol intent-steward
+agent-pack patrol precheck teams/ecosystem-council/patrols.base.toml --overlay /path/to/patrols.overlay.toml --kind sentinel
+
+# Dry-run or execute due patrols (or force one patrol with JSON output)
+agent-pack patrol run teams/ecosystem-council/patrols.base.toml --overlay /path/to/patrols.overlay.toml --dry-run
+agent-pack patrol run teams/ecosystem-council/patrols.base.toml --overlay /path/to/patrols.overlay.toml --patrol simplifier-craft --force --json
+
+# Reset backoff interval(s) back to base_interval_hours
+agent-pack patrol reset teams/ecosystem-council/patrols.base.toml --overlay /path/to/patrols.overlay.toml --patrol intent-steward
+
+# Run one bounded read-only prompt from stdin against a Vigil mind over ACP stdio
+printf '%s\n' 'Audit watched repositories and return JSON findings.' \
+  | agent-pack patrol vigil-run --vigil-home /path/to/vigil-home --workdir /path/to/workdir --timeout 600
+```
+
+Backoff resets to `base_interval_hours` whenever a patrol files new work or a watched local Git repository's `HEAD` changes, and otherwise increases linearly by `backoff_step_hours` up to `max_interval_hours`. Patrol runs skip without advancing backoff when the tracker's ready/in-progress queue reaches `busy_queue_threshold`, deduplicate against open/seen findings, cap filings at `max_items_per_run`, and write lock/state files with `0600` permissions.
