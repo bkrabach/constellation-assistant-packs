@@ -1754,12 +1754,12 @@ def _check_active(custody: subprocess.Popen | None) -> None:
 
 
 _ERROR_CLASS_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("auth_missing", ("gh auth login", "gh_token", "not logged into", "authentication", "bad credentials", "401", "could not read username", "could not read password", "terminal prompts disabled")),
-    ("rate_limited", ("429", "rate limit", "abuse detection")),
+    ("auth_missing", ("gh auth login", "gh_token", "not logged into", "authentication required", "authentication failed", "bad credentials", "http 401", "status 401", "401 unauthorized", "could not read username", "could not read password", "terminal prompts disabled")),
+    ("rate_limited", ("http 429", "429 too many", "rate limit", "abuse detection")),
     ("branch_protection", ("branch protection", "protected branch", "pre-receive hook declined", "remote rejected", "required status check", "repository rule violations")),
     ("invalid_target", ("is archived", "no origin push url", "multiple push urls", "embed credentials", "url rewriting", "unambiguous github repository", "forbidden repository", "different repositories", "canonical github repository", "visibility changed", "identity changed")),
-    ("permission_denied", ("403", "forbidden", "permission denied", "permission to ", "write access", "not accessible by integration", "insufficient github repository permission", "unauthorized")),
-    ("target_not_found", ("404", "could not resolve to a repository", "repository not found", "does not appear to be a git repository", "could not read from remote repository")),
+    ("permission_denied", ("http 403", "status 403", "403 forbidden", "forbidden", "permission denied", "permission to ", "write access", "not accessible by integration", "insufficient github repository permission", "unauthorized")),
+    ("target_not_found", ("http 404", "status 404", "404 not found", "could not resolve to a repository", "repository not found", "does not appear to be a git repository", "could not read from remote repository")),
     ("boundary_violation", ("secret material", "private (-personal)", "git lfs pointer", "opaque or unsupported-encoding", "uninspectable large", "embedded nul", "oversized reviewer", "oversized pr body")),
     ("base_diverged", ("not reachable from remote", "merge-base", "does not descend cleanly", "branch moved", "remote default branch changed", "remote branch head moved")),
     ("ref_conflict", ("already exists", "stale info", "non-fast-forward", "fetch first", "failed to push some refs", "cannot lock ref", "remote default branch", "could not be resolved")),
@@ -2143,10 +2143,10 @@ def _check_publication_boundaries(
         # 1. Inspect full raw commit object (author/committer headers + message).
         for text in _decode_blob_candidates(_read_git_object(repo, "commit", commit)):
             check_text("commit object", text)
-        # 2. Diff-based scan of added lines in hunks (--text bypasses .gitattributes -diff/binary).
+        # 2. Diff-based scan of added lines in hunks (--text bypasses .gitattributes -diff/binary; LF split preserves U+2028).
         patch = _git("-C", repo, "diff-tree", "-p", "--unified=0", "--no-color", "--no-renames", "--no-textconv", "--no-ext-diff", "--text", "--root", "-m", commit)
         in_hunk = False
-        for line in patch.splitlines():
+        for line in patch.split("\n"):
             if line.startswith("diff --"):
                 in_hunk = False
             elif line.startswith("@@"):
@@ -2507,16 +2507,33 @@ def open_pull_request(
         item_id=item["id"], branch_prefix=route.branch_prefix, branch=branch, pr_title=pr_title, pr_body=pr_body, custody=custody,
     )
 
-    # Revalidate canonical repo identity & visibility immediately before pushing.
-    mark("repo_verification")
-    cur_id, cur_priv = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody, failure_stage="repo_verification")
-    if cur_priv != is_private or cur_id != repo_id:
-        raise WorkerError("origin repository identity or visibility changed before push", failure_stage="repo_verification", error_class="invalid_target")
+    def assert_repo_unchanged(when: str) -> None:
+        mark("repo_verification")
+        cur_id, cur_priv = _verify_canonical_repo(cfg, route.repo_path, gh_repo, custody, failure_stage="repo_verification")
+        if cur_priv != is_private or cur_id != repo_id:
+            raise WorkerError(f"origin repository identity or visibility changed {when}", failure_stage="repo_verification", error_class="invalid_target")
 
-    def verify_live_merge_base(stage_name: str) -> None:
-        cur_base_branch, cur_base_sha, cur_branch_sha = _remote_refs(repo, push_url, branch, push_env, custody, failure_stage=stage_name)
-        if cur_base_branch != base_branch or (cur_branch_sha and cur_branch_sha != head):
-            raise WorkerError("remote branch head or default branch changed during PR publication", failure_stage=stage_name, error_class="base_diverged")
+    assert_repo_unchanged("before push")
+
+    def verify_live_merge_base(stage_name: str, *, check_default_head: bool = True) -> None:
+        if check_default_head:
+            cur_base_branch, cur_base_sha, cur_branch_sha = _remote_refs(repo, push_url, branch, push_env, custody, failure_stage=stage_name)
+            if cur_base_branch != base_branch:
+                raise WorkerError(f"remote default branch changed from {base_branch} to {cur_base_branch}", failure_stage=stage_name, error_class="base_diverged")
+        else:
+            b_ref, br_ref = f"refs/heads/{base_branch}", f"refs/heads/{branch}"
+            rc, out, err = _run_git("-C", repo, "ls-remote", push_url, b_ref, br_ref, cwd=repo, env=push_env, custody=custody, timeout_s=PR_TIMEOUT_S, label="git ls-remote", failure_stage=stage_name)
+            if rc != 0:
+                detail = redact((err or out).strip())[:400]
+                raise WorkerError(f"git ls-remote failed (exit {rc}): {detail}", failure_stage=stage_name, exit_code=rc, error_class=_classify_pr_error(detail, exit_code=rc, stage=stage_name, tool="git"))
+            refs = {ref: sha.strip() for sha, sep, ref in (ln.partition("\t") for ln in out.splitlines()) if sep and SHA_RE.fullmatch(sha.strip())}
+            cur_base_sha, cur_branch_sha = refs.get(b_ref, ""), refs.get(br_ref, "")
+            if not cur_base_sha:
+                raise WorkerError(f"remote base branch {base_branch} could not be resolved", failure_stage=stage_name, error_class="ref_conflict")
+            if not _commit_exists(repo, cur_base_sha, custody=custody, failure_stage=stage_name):
+                _run_git("-C", repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", push_url, b_ref, cwd=repo, env=push_env, custody=custody, timeout_s=PR_TIMEOUT_S, label="git fetch", failure_stage=stage_name)
+        if cur_branch_sha and cur_branch_sha != head:
+            raise WorkerError("remote branch head moved away from the reviewed commit", failure_stage=stage_name, error_class="base_diverged")
         if not cur_branch_sha:
             raise WorkerError(f"remote branch {branch} could not be resolved", failure_stage=stage_name, error_class="ref_conflict")
         if not _is_ancestor(repo, base, cur_base_sha, custody=custody, failure_stage=stage_name) or _git("-C", repo, "merge-base", "--all", head, cur_base_sha).splitlines() != [base]:
@@ -2553,12 +2570,13 @@ def open_pull_request(
             state["pushed"] = True
 
     mark("post_push_verify")
-    verify_live_merge_base("post_push_verify")
+    verify_live_merge_base("post_push_verify", check_default_head=True)
 
     mark("pr_list")
     pre_entries = _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody, failure_stage="pr_list")
     pre_urls = {e["url"].strip() for e in pre_entries if isinstance(e, dict) and isinstance(e.get("url"), str) and e["url"].strip()}
-    check_pr_refs = lambda: verify_live_merge_base("pr_verify")
+    assert_repo_unchanged("before PR creation")
+    check_pr_refs = lambda: verify_live_merge_base("pr_verify", check_default_head=False)
     if existing := next((m for e in pre_entries if (m := _pr_matches(e, gh_repo, branch, head, base_branch))), None):
         mark("pr_verify")
         return _verify_created_pr(cfg, route.repo_path, gh_repo, existing, branch, head, base_branch, attempt_marker, custody, check_refs=check_pr_refs)
@@ -2585,14 +2603,19 @@ def open_pull_request(
 
     if raw_url:
         mark("pr_verify")
-        return _verify_created_pr(cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, attempt_marker, custody, check_refs=check_pr_refs)
+        try:
+            return _verify_created_pr(cfg, route.repo_path, gh_repo, raw_url, branch, head, base_branch, attempt_marker, custody, check_refs=check_pr_refs)
+        except WorkerError as exc:
+            if exc.error_class == "pr_verification_failed" or exc.error_class == "base_diverged":
+                raise
+            create_exc = exc
 
-    # Single bounded reconciliation when gh pr create failed or returned ambiguous output.
+    # Single bounded reconciliation when gh pr create or initial gh pr view failed ambiguously.
     mark("pr_reconcile")
     with contextlib.suppress(WorkerError):
         post_entries = _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody, failure_stage="pr_reconcile")
         attributed = [
-            url for e in post_entries
+            (url, e) for e in post_entries
             if isinstance(e, dict)
             and (url := _pr_matches(e, gh_repo, branch, None, base_branch))
             and url not in pre_urls
@@ -2600,8 +2623,17 @@ def open_pull_request(
             and attempt_marker in e["body"]
         ]
         if len(attributed) == 1:
-            mark("pr_verify")
-            return _verify_created_pr(cfg, route.repo_path, gh_repo, attributed[0], branch, head, base_branch, attempt_marker, custody, check_refs=check_pr_refs)
+            target_url, list_entry = attributed[0]
+            if raw_url is None or _normalize_pr_url(target_url) == _normalize_pr_url(raw_url):
+                mark("pr_verify")
+                try:
+                    return _verify_created_pr(cfg, route.repo_path, gh_repo, target_url, branch, head, base_branch, attempt_marker, custody, check_refs=check_pr_refs)
+                except WorkerError as view_exc:
+                    head_oid = list_entry.get("headRefOid")
+                    if isinstance(head_oid, str) and SHA_RE.fullmatch(head_oid) and head_oid != head:
+                        _gh(cfg, route.repo_path, custody, "pr", "close", target_url, f"--repo={gh_repo}", "--comment=Closed automatically: PR head/base no longer matches the independently reviewed commit.")
+                        raise WorkerError(f"created PR failed verification after view failure ({view_exc}; closed mismatched PR {target_url})", failure_stage="pr_verify", error_class="pr_verification_failed") from view_exc
+                    raise WorkerError(f"{view_exc} (could not verify created PR {target_url}; manual reconciliation required)", failure_stage="pr_verify", exit_code=view_exc.exit_code, error_class=view_exc.error_class or "pr_verification_failed") from view_exc
     assert create_exc is not None
     raise create_exc
 

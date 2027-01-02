@@ -1322,12 +1322,12 @@ else:
         raw_calls = self.gh_raw_calls()
         self.assertEqual(
             [c["args"][:2] for c in raw_calls],
-            [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"], ["pr", "create"], ["pr", "view"]],
+            [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "create"], ["pr", "view"]],
         )
         for call in raw_calls:
             self.assertIsNone(call["gh_repo_env"])
             self.assertIsNone(call["gh_host_env"])
-        create_args = raw_calls[4]["args"]
+        create_args = raw_calls[5]["args"]
         self.assertIn("--draft", create_args)
         self.assertIn("--title=[Fix] Add validation", create_args)
         body_arg = next(a for a in create_args if a.startswith("--body="))
@@ -1343,7 +1343,7 @@ else:
             record = self.run_once(gh_bin=str(self.gh), route="auto_pr = true\n" + self.reviewer(APPROVE_ALL))
         self.assertEqual((record["outcome"], record["item_state"], record["pr_url"]),
                          ("needs_review", "blocked", "https://github.com/example/project/pull/102"))
-        self.assertNotIn("--draft", self.gh_calls()[4])
+        self.assertNotIn("--draft", self.gh_calls()[5])
         self.assertIn("https://github.com/example/project/pull/102", self.tracker_state()[0][0]["block_reason"])
         self.assert_clean()
 
@@ -1362,7 +1362,7 @@ else:
         self.assertEqual((record["outcome"], record["pr_url"]), ("resolved", "https://github.com/example/project/pull/77"))
         self.assertEqual(
             [c[:2] for c in self.gh_calls()],
-            [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"], ["pr", "view"]],
+            [["repo", "view"], ["repo", "view"], ["repo", "view"], ["pr", "list"], ["repo", "view"], ["pr", "view"]],
         )
         # 2. Direct unit verification of _pr_matches against all mismatch variants.
         valid = {
