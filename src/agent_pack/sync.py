@@ -56,10 +56,11 @@ def sync_instance(
 
     do_auto_upgrade = (local.auto_upgrade and manage_launchd) if auto_upgrade is None else bool(auto_upgrade)
 
-    def _maybe_upgrade() -> AutoUpgradeResult | None:
+    def _maybe_upgrade(current_head: str | None = None) -> AutoUpgradeResult | None:
         if not do_auto_upgrade:
             return None
-        cur_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else dict(state)
+        orig_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else dict(state)
+        cur_state = dict(orig_state)
         up = run_auto_upgrade(
             local,
             cur_state,
@@ -68,8 +69,10 @@ def sync_instance(
             fetcher=fetcher,
             bytes_fetcher=bytes_fetcher,
             idle_checker=idle_checker,
+            repo_head=current_head,
         )
-        _save_state(state_path, cur_state)
+        if cur_state != orig_state:
+            _save_state(state_path, cur_state)
         return up
 
     pull = subprocess.run(
@@ -96,7 +99,7 @@ def sync_instance(
             previous_sha=last_sha,
             current_sha=head,
             message="Already at latest commit",
-            upgrade=_maybe_upgrade(),
+            upgrade=_maybe_upgrade(head),
         )
 
     applied = apply_instance(
@@ -115,7 +118,7 @@ def sync_instance(
             current_sha=last_sha,
             applied=applied,
             message=f"Deferred {head[:8]} (incomplete apply; will retry on next sync)",
-            upgrade=_maybe_upgrade(),
+            upgrade=_maybe_upgrade(head),
         )
 
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
@@ -130,5 +133,5 @@ def sync_instance(
         current_sha=head,
         applied=applied,
         message=f"Updated {last_sha[:8] if last_sha else 'none'} -> {head[:8]}",
-        upgrade=_maybe_upgrade(),
+        upgrade=_maybe_upgrade(head),
     )

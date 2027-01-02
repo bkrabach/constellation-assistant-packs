@@ -161,10 +161,10 @@ class RuntimeChecksTests(unittest.TestCase):
 
             def fake_fetch(url: str, _timeout: float) -> str:
                 if "pyproject.toml" in url:
-                    return 'version = "0.2.0"\n'
+                    return 'version = "0.3.0"\n'
                 return json.dumps({"sha": "9999999abcdef"})
 
-            # Non-editable install on 0.1.0 behind 0.2.0 -> flagged with editable reinstall remedy.
+            # Non-editable install on 0.1.0 behind 0.3.0 -> flagged with editable reinstall remedy.
             outside_mod = root / "site-packages" / "agent_pack" / "runtime_checks.py"
             outside_mod.parent.mkdir(parents=True)
             outside_mod.write_text("", encoding="utf-8")
@@ -175,14 +175,14 @@ class RuntimeChecksTests(unittest.TestCase):
             self.assertIn("-e", res_non_ed["remedy"])
 
             # Editable install behind upstream SHA -> flagged with sync remedy.
-            with patch("agent_pack.runtime_checks.importlib_metadata.version", return_value="0.2.0"), \
+            with patch("agent_pack.runtime_checks.importlib_metadata.version", return_value="0.3.0"), \
                  patch("agent_pack.runtime_checks._git_head_short", return_value="1111111"):
                 res_ed_old = check_agent_pack_install(local, fetcher=fake_fetch)
             self.assertFalse(res_ed_old["ok"])
             self.assertIn("agent-pack sync", res_ed_old["remedy"])
 
             # Editable install at upstream SHA -> passes.
-            with patch("agent_pack.runtime_checks.importlib_metadata.version", return_value="0.2.0"), \
+            with patch("agent_pack.runtime_checks.importlib_metadata.version", return_value="0.3.0"), \
                  patch("agent_pack.runtime_checks._git_head_short", return_value="9999999"):
                 res_ed_ok = check_agent_pack_install(local, fetcher=fake_fetch)
             self.assertTrue(res_ed_ok["ok"])
