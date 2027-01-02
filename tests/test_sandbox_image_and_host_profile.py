@@ -171,14 +171,19 @@ else:
         encoding="utf-8",
     )
 
-    # Wrapper executable acting as packaged python3.13; injects stub_site even under -I.
+    # Wrapper executable acting as packaged python3.13: enforces -I on every entrypoint call
+    # and runs with -P (never searching cwd) while injecting stub_site for test modules.
     wrapper = (
         f"#!{sys.executable}\n"
         "import os, sys\n"
         f"stub_site = {str(stub_pkg_root)!r}\n"
-        "args = [a for a in sys.argv[1:] if a != '-I']\n"
+        "raw_args = sys.argv[1:]\n"
+        "if '-I' not in raw_args:\n"
+        "    sys.stderr.write(f'missing -I isolation flag in {raw_args!r}\\n')\n"
+        "    sys.exit(99)\n"
+        "args = ['-P' if a == '-I' else a for a in raw_args]\n"
         "env = dict(os.environ)\n"
-        "env['PYTHONPATH'] = stub_site + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')\n"
+        "env['PYTHONPATH'] = stub_site\n"
         f"os.execve({sys.executable!r}, [{sys.executable!r}, *args], env)\n"
     )
     py_bin.write_text(wrapper, encoding="utf-8")
@@ -424,6 +429,12 @@ class TestSandboxImageBuilder(unittest.TestCase):
             home_dir.mkdir(mode=0o755)
             ws_dir = root / "workspace"
             ws_dir.mkdir()
+            # Plant conflicting module names in the mounted checkout to verify -I import isolation.
+            for conflict_mod in ("yaml.py", "urllib.py", "http.py"):
+                (ws_dir / conflict_mod).write_text(
+                    'raise RuntimeError("untrusted workspace module must not be imported during bootstrap")\n',
+                    encoding="utf-8",
+                )
             serve_log = root / "serve.log"
             pid_file = root / "serve.pid"
             port = _free_local_port()
@@ -444,6 +455,7 @@ class TestSandboxImageBuilder(unittest.TestCase):
             # 1. --exec escape hatch seeds 0600 settings.yaml and 0700 dirs without starting serve.
             exec_proc = subprocess.run(
                 [str(ep), "--exec", "true"],
+                cwd=str(ws_dir),
                 env=base_env,
                 capture_output=True,
                 text=True,
@@ -460,10 +472,11 @@ class TestSandboxImageBuilder(unittest.TestCase):
             self.assertEqual(providers[0]["config"]["default_model"], "custom-primary-model")
             self.assertNotIn("default_model", providers[1]["config"])
 
-            # 2. Full startup path: serve -> /api/health -> acp --agent-created -> cleanup trap.
+            # 2. Full startup path from ws_dir: serve -> /api/health -> acp --agent-created -> cleanup trap.
             init_req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}) + "\n"
             acp_proc = subprocess.run(
                 [str(ep)],
+                cwd=str(ws_dir),
                 input=init_req,
                 env=base_env,
                 capture_output=True,
@@ -496,6 +509,11 @@ class TestSandboxImageBuilder(unittest.TestCase):
 
             user_spec, home_tmpfs = _docker_container_identity("docker", env)
             with tempfile.TemporaryDirectory() as td:
+                for conflict_mod in ("yaml.py", "urllib.py", "http.py"):
+                    (Path(td) / conflict_mod).write_text(
+                        'raise RuntimeError("untrusted workspace module must not be imported")\n',
+                        encoding="utf-8",
+                    )
                 init_req = json.dumps({
                     "jsonrpc": "2.0",
                     "id": 1,

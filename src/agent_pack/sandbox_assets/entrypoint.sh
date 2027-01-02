@@ -41,7 +41,7 @@ fi
 export AMP_SANDBOX_PYTHON="$AMP_PY"
 
 # Seed a disposable settings.yaml strictly from scoped LLM API env vars (zero host secrets)
-"$AMP_PY" - <<'PY'
+"$AMP_PY" -B -I - <<'PY'
 import os, pathlib, yaml
 
 amp_home = pathlib.Path(os.environ["AMPLIFIER_HOME"])
@@ -116,7 +116,7 @@ trap cleanup EXIT INT TERM
 # Wait for ephemeral container-local server health
 READY=0
 for _ in $(seq 1 60); do
-  if "$AMP_PY" -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ[\"PORT\"]}/api/health', timeout=2).read()" >/dev/null 2>&1; then
+  if "$AMP_PY" -B -I -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ[\"PORT\"]}/api/health', timeout=2).read()" >/dev/null 2>&1; then
     READY=1
     break
   fi
