@@ -22,10 +22,12 @@ from agent_pack.bridges import (
     infer_route,
     is_design_or_rfc_issue,
     load_autonomy_config,
+    load_state,
     mentions_forbidden,
     post_slack,
     run_intake_bridge,
     run_release_bridge,
+    save_state,
 )
 from agent_pack.cli import main as cli_main
 from agent_pack.review import (
@@ -111,31 +113,36 @@ class TestReviewAndBridges(unittest.TestCase):
         self.assertEqual(check_diff_boundaries(priv_ref, ["src/a.py"], public_repo=False, forbidden_patterns=[]), [])
 
     def test_already_in_beads_issue_number_boundary_and_multi_repo_scope(self) -> None:
-        items = [{"id": "demo-10", "title": "[App] Fix login (org/a#10)", "resolution": ""}]
-        self.assertIsNone(already_in_beads(items, "org/a#1", "Other bug"))
-        self.assertIsNone(already_in_beads(items, "org/b#10", "Unrelated repo B issue"))
-        self.assertEqual(already_in_beads(items, "org/a#10", "Other bug"), "demo-10")
+        long_title = "Identical long title across two different repositories for dedup"
+        items = [{"id": "demo-10", "title": f"[App] {long_title} (org/a#10)", "description": "Source: https://github.com/org/a/issues/10", "resolution": ""}]
+        self.assertIsNone(already_in_beads(items, "org/a#1", long_title, url="https://github.com/org/a/issues/1"))
+        self.assertIsNone(already_in_beads(items, "org/b#10", long_title, url="https://github.com/org/b/issues/10"))
+        self.assertEqual(already_in_beads(items, "org/a#10", "Different title", url="https://github.com/org/a/issues/10"), "demo-10")
+        self.assertEqual(already_in_beads(items, "", long_title), "demo-10")
 
         with tempfile.TemporaryDirectory() as td:
+            priv_repo = "org/priv" + "-pers" + "onal"
             cfg = {
                 "project": "demo", "work_tracker_bin": "amplifier-work-tracker",
                 "state_path": str(Path(td) / "state.json"), "trusted_github_authors": ["alice"],
                 "forbidden_patterns": ["amplifier-core"], "channels": {}, "roles": {},
                 "repos": [
-                    {"name": "org/a", "path": td, "prefix": "[A]", "watch_issues": True},
-                    {"name": "org/b", "path": td, "prefix": "[B]", "watch_issues": True},
+                    {"name": "org/a", "path": td, "prefix": "[A]", "public": True, "watch_issues": True, "route_hints": ["src/ui/"]},
+                    {"name": "org/b", "path": td, "prefix": "[B]", "public": True, "watch_issues": True},
+                    {"name": priv_repo, "path": td, "prefix": "[P]", "public": False, "watch_issues": True},
                 ],
             }
-            fake_items = json.dumps({"items": [{"id": "demo-1", "title": "[A] Bug A (org/a#12)", "resolution": ""}]})
+            fake_items = json.dumps({"items": [{"id": "demo-1", "title": f"[A] {long_title} (org/a#12)", "resolution": ""}]})
 
             def fake_gh(args: list[str], **kw: object) -> list[dict]:
                 repo = args[args.index("--repo") + 1]
-                return [{"number": 12, "title": f"Bug in {repo}", "body": "details", "author": {"login": "alice"}, "url": f"https://github.com/{repo}/issues/12", "labels": []}]
+                body = "touches src/ui/nav.jsx" if repo == priv_repo else "details"
+                return [{"number": 12, "title": long_title, "body": body, "author": {"login": "alice"}, "url": f"https://github.com/{repo}/issues/12", "labels": []}]
 
             with mock.patch("agent_pack.bridges.run_cmd", return_value=subprocess.CompletedProcess(["x"], 0, stdout=fake_items, stderr="")), \
                  mock.patch("agent_pack.bridges.gh_json", side_effect=fake_gh):
                 out = run_intake_bridge(cfg, dry_run=True)
-            self.assertEqual([(a["kind"], a["key"]) for a in out["github"]], [("filed_github", "org/b#12")])
+            self.assertEqual([(a["kind"], a["key"]) for a in out["github"]], [("filed_github", "org/b#12"), ("escalated_private_to_public", f"{priv_repo}#12")])
 
     def test_find_dual_approval_receipt_strict_matching(self) -> None:
         head = "a" * 40
@@ -235,6 +242,7 @@ class TestReviewAndBridges(unittest.TestCase):
 
     def test_run_role_review_logs_ledger_and_report(self) -> None:
         self.assertEqual(extract_role_verdict("Looks good.\nVerdict: `trim`"), "trim")
+        self.assertEqual(extract_role_verdict("Verdict: approve | request_changes | trim | burn_it_down"), "comment")
         self.assertEqual(extract_role_verdict("Verdict: approve | request_changes\nFinal Verdict: Request Changes"), "request_changes")
         self.assertEqual(extract_role_verdict("Verdict: request-changes"), "request_changes")
         self.assertEqual(extract_role_verdict("Verdict: changes requested"), "request_changes")
@@ -306,7 +314,7 @@ class TestReviewAndBridges(unittest.TestCase):
             self.assertEqual(res_trim["status"], "would_auto_merge")
             self.assertEqual(res_trim["role_approvals"], "1/2")
 
-    def test_merge_uses_github_merge_commit_and_closeout_suppresses_private_url(self) -> None:
+    def test_merge_uses_github_merge_commit_premerge_refresh_and_closeout_hygiene(self) -> None:
         head, merge_oid = "c" * 40, "d" * 40
         cfg = {"project": "demo", "channels": {}, "roles": {}, "repos": [
             {"name": "org/public-app", "public": True},
@@ -314,17 +322,56 @@ class TestReviewAndBridges(unittest.TestCase):
         ]}
         repo_cfg = {"name": "org/public-app", "path": "/tmp/nonexistent", "base_branch": "main"}
         pr = {"number": 5, "headRefOid": head, "headRefName": "worker/demo-5-fix", "url": "https://github.com/org/public-app/pull/5"}
+
+        # Pre-merge refresh catches same-head CI regression or base branch retargeting and blocks merge
+        for live_bad in (
+            {"isDraft": False, "baseRefName": "main", "headRefOid": head, "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]},
+            {"isDraft": False, "baseRefName": "other", "headRefOid": head, "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}]},
+        ):
+            with mock.patch("agent_pack.bridges.gh_json", return_value=live_bad), \
+                 mock.patch("agent_pack.bridges.run_cmd") as mock_run:
+                res = _merge_and_record(cfg, repo_cfg, pr, {"trial_id": "T-9", "verdicts": {"user-sentinel": "approve"}}, {"item_sources": {}})
+            self.assertEqual(res["status"], "blocked_stale_premerge")
+            mock_run.assert_not_called()
+
+        # Successful merge omits --admin by default and records GitHub mergeCommit.oid even if local fetch fails
         state: dict = {"item_sources": {}}
+        merge_cmds: list[list[str]] = []
 
         def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if cmd[:3] == ["gh", "pr", "merge"]:
+                merge_cmds.append(cmd)
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="fetch failed")
 
+        live_ok = {"isDraft": False, "baseRefName": "main", "headRefOid": head, "statusCheckRollup": [{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
         with mock.patch("agent_pack.bridges.run_cmd", side_effect=fake_run), \
-             mock.patch("agent_pack.bridges.gh_json", return_value={"state": "MERGED", "mergeCommit": {"oid": merge_oid}}):
-            _merge_and_record(cfg, repo_cfg, pr, {"trial_id": "T-9", "verdicts": {"user-sentinel": "approve"}}, state)
+             mock.patch("agent_pack.bridges.gh_json", side_effect=[live_ok, {"state": "MERGED", "mergeCommit": {"oid": merge_oid}}]):
+            res_ok = _merge_and_record(cfg, repo_cfg, pr, {"trial_id": "T-9", "verdicts": {"user-sentinel": "approve"}}, state)
+        self.assertIsNone(res_ok)
+        self.assertNotIn("--admin", merge_cmds[0])
         self.assertEqual(state["merged_prs"]["org/public-app#5"]["merge_sha"], merge_oid)
+
+        # Overlapping bridge state saves preserve independently owned keys and release flags
+        with tempfile.TemporaryDirectory() as td:
+            scfg = {"state_path": str(Path(td) / "state.json")}
+            s_intake = load_state(scfg)
+            s_merge = load_state(scfg)
+            s_release = load_state(scfg)
+            s_intake["seen_issues"]["org/a#1"] = {"action": "filed"}
+            s_intake["item_sources"]["demo-1"] = {"kind": "github_issue"}
+            save_state(scfg, s_intake, merge_keys=("seen_issues", "seen_slack_ts", "item_sources"))
+            s_release["merged_prs"]["org/a#1"] = {"repo": "org/a", "released_in": "v1.0.0", "release_verified": "PASS"}
+            s_release["ops_offset"] = 12
+            save_state(scfg, s_release, merge_keys=("merged_prs", "verified_releases", "pin_alerts", "ops_alerts", "ops_offset"))
+            s_merge["merged_prs"]["org/a#1"] = {"repo": "org/a", "released_in": None}
+            s_merge["merged_prs"]["org/a#2"] = {"repo": "org/a", "released_in": None}
+            save_state(scfg, s_merge, merge_keys=("role_reviews", "escalated_prs", "merged_prs"))
+            final = load_state(scfg)
+            self.assertIn("org/a#1", final["seen_issues"])
+            self.assertEqual(final["merged_prs"]["org/a#1"]["released_in"], "v1.0.0")
+            self.assertIn("org/a#2", final["merged_prs"])
+            self.assertEqual(final["ops_offset"], 12)
 
         # Public source issue routed to private repo must NOT leak private repo URL in GitHub closeout comment
         posted_cmds: list[list[str]] = []

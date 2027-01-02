@@ -44,13 +44,12 @@ def load_keys_file(keys_file: str | Path | None = None) -> dict[str, str]:
     path = Path(keys_file or os.environ.get("AMPLIFIER_KEYS_FILE") or Path.home() / ".amplifier/keys.env").expanduser()
     if not path.is_file():
         return {}
-    env: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip('"').strip("'")
-    return env
+    return {
+        k.strip(): v.strip().strip('"').strip("'")
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if (line := raw.strip()) and not line.startswith("#") and "=" in line
+        for k, v in (line.split("=", 1),)
+    }
 
 
 def resolve_api_key(provider: str, keys: dict[str, str], env_names: tuple[str, ...]) -> str:
@@ -80,7 +79,7 @@ def normalize_verdict(raw: Any) -> str:
 
 
 def extract_role_verdict(text: str) -> str:
-    pat = r"verdict\s*[:=-]\s*`?(approve|request[\s_-]+changes|changes[\s_-]+requested|trim|burn[\s_-]+it[\s_-]+down)`?"
+    pat = r"verdict\s*[:=-]\s*`?(approve|request[\s_-]+changes|changes[\s_-]+requested|trim|burn[\s_-]+it[\s_-]+down)`?(?!\s*\|)"
     matches = re.findall(pat, text or "", re.I)
     if not matches:
         return "comment"
@@ -174,9 +173,7 @@ def _ask_role_reviewer(spec: dict[str, Any], prompt: str, keys: dict[str, str], 
     name, backend = str(spec["name"]), str(spec.get("backend") or "vigil").lower()
     if backend == "vigil":
         from .patrols import run_vigil_prompt
-
-        txt = run_vigil_prompt(prompt, vigil_home=spec["vigil_home"], workdir=spec.get("workdir"),
-                               vigil_bin=str(spec.get("vigil_bin") or ""), fallback_vigil_bin=str(spec.get("fallback_vigil_bin") or ""), timeout_s=timeout_s)
+        txt = run_vigil_prompt(prompt, vigil_home=spec["vigil_home"], workdir=spec.get("workdir"), vigil_bin=str(spec.get("vigil_bin") or ""), fallback_vigil_bin=str(spec.get("fallback_vigil_bin") or ""), timeout_s=timeout_s)
         return name, str(spec.get("model") or "vigil"), txt.strip()
     if backend == "gemini":
         model = str(spec.get("model") or os.environ.get("AGENT_PACK_REVIEW_GEMINI_MODEL") or DEFAULT_GEMINI_MODEL)
@@ -184,14 +181,29 @@ def _ask_role_reviewer(spec: dict[str, Any], prompt: str, keys: dict[str, str], 
         if not persona and spec.get("persona_path") and Path(str(spec["persona_path"])).expanduser().is_file():
             persona = Path(str(spec["persona_path"])).expanduser().read_text(encoding="utf-8", errors="replace")[:5000]
         kf = Path(str(spec["api_key_file"])).expanduser() if spec.get("api_key_file") else None
-        gkey = (kf.read_text(encoding="utf-8").strip() if kf and kf.is_file() else "") or resolve_api_key("gemini", keys, ("GEMINI_API_KEY", "GOOGLE_API_KEY"))
-        if not gkey:
+        if not (gkey := (kf.read_text(encoding="utf-8").strip() if kf and kf.is_file() else "") or resolve_api_key("gemini", keys, ("GEMINI_API_KEY", "GOOGLE_API_KEY"))):
             raise ReviewError(f"missing Gemini API key for role {name!r}")
-        payload = _post_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                             {"contents": [{"parts": [{"text": f"{persona}\n\n---\n{prompt}" if persona else prompt}]}]},
-                             {"x-goog-api-key": gkey}, timeout_s)
+        payload = _post_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", {"contents": [{"parts": [{"text": f"{persona}\n\n---\n{prompt}" if persona else prompt}]}]}, {"x-goog-api-key": gkey}, timeout_s)
         return name, model, "".join(p.get("text", "") for p in payload["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
     raise ReviewError(f"unsupported role reviewer backend: {backend!r}")
+
+
+def _write_role_outputs(lp: Path | None, report_path: str | Path | None, trial_num: int, record: dict[str, Any], roles: list[dict[str, Any]]) -> None:
+    if lp is not None:
+        lp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with lp.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+    if report_path is not None:
+        rp = Path(report_path).expanduser()
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rr = record["role_reviewers"]
+        rows = [f"| **{m}** | generic model | `{i.get('verdict')}` ({i.get('p1_count')} P1s) | {str(i.get('summary', ''))[:260]} |" for m, i in record["model_reviewers"].items()] + [
+            f"| **{s.get('label') or s['name']}** | `{rr[s['name']]['model']}` | `{rr[s['name']]['verdict']}` | {rr[s['name']]['text'].replace(chr(10), ' ')[:320]} |"
+            for s in roles if s["name"] in rr
+        ]
+        ctx = f"- **Context:** {record['context']}\n" if record["context"] else ""
+        with rp.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n---\n\n## Trial #{trial_num} — `{record['artifact']}` (`{record['commit']}`)\n\n- **Date:** {record['ts_utc']} · **Diff:** `{record['full_diff_chars']:,}` chars (`truncated={record['truncated']}`)\n{ctx}\n| Reviewer | Model / Role | Verdict | Key Findings |\n|---|---|---|---|\n" + "\n".join(rows) + "\n")
 
 
 def run_role_review(
@@ -203,16 +215,14 @@ def run_role_review(
     """Run configured role reviewers in parallel on a source-first diff and log structured verdicts."""
     if not roles:
         raise ReviewError("at least one role reviewer is required")
-    head_short = _git(repo, "rev-parse", "--short", head_sha).strip()
-    diff_range = f"{base_sha}..{head_sha}" if base_sha else f"{head_sha}~1..{head_sha}"
+    head_short, diff_range = _git(repo, "rev-parse", "--short", head_sha).strip(), (f"{base_sha}..{head_sha}" if base_sha else f"{head_sha}~1..{head_sha}")
     stat, (diff, full_len, truncated) = _git(repo, "diff", "--stat", diff_range)[:10_000], build_prioritized_diff(repo, diff_range, max_diff_chars)
     model_reviewers = {
         str(r.get("reviewer") or "unknown"): {"verdict": r.get("verdict"), "p1_count": len(r.get("p1_findings") or []), "summary": str(r.get("summary") or "")}
         for r in (json.loads(Path(model_review_log).expanduser().read_text(encoding="utf-8")).get("reviews") or []
                   if model_review_log and Path(model_review_log).expanduser().is_file() else [])
     }
-    cov = (f"Full untruncated diff ({full_len:,} chars, source files ordered before tests)." if not truncated
-           else f"TRUNCATED diff (showing {max_diff_chars:,} of {full_len:,} chars; source files prioritized before tests).")
+    cov = f"Full untruncated diff ({full_len:,} chars, source files ordered before tests)." if not truncated else f"TRUNCATED diff (showing {max_diff_chars:,} of {full_len:,} chars; source files prioritized before tests)."
     prompt = (f"Provide a concise role-specific review (under 180 words, bullet points, zero fluff) of `{artifact}` (`{head_short}`).\n"
               f"Include `Verdict: approve | request_changes | trim | burn_it_down` and your top 2-3 findings strictly through YOUR role's lens.\nDiff coverage: {cov}\n"
               + (f"Context: {context}\n" if context else "") + f"\n## Diff stat\n```\n{stat}\n```\n## Diff\n```diff\n{diff}\n```\n")
@@ -223,22 +233,8 @@ def run_role_review(
             role_results[name] = {"model": model, "verdict": extract_role_verdict(txt), "text": txt}
     lp = Path(ledger_path).expanduser() if ledger_path is not None else None
     trial_num = (sum(1 for ln in lp.read_text(encoding="utf-8").splitlines() if ln.strip()) + 1) if lp and lp.is_file() else 1
-    trial_id, ts_utc = f"T-{trial_num:04d}", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    record = {"trial_id": trial_id, "ts_utc": ts_utc, "artifact": artifact, "commit": head_short, "diff_chars": len(diff),
-              "full_diff_chars": full_len, "truncated": truncated, "model_reviewers": model_reviewers, "role_reviewers": role_results, "context": context}
-    if lp is not None:
-        lp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with lp.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record) + "\n")
-    if report_path is not None:
-        rp = Path(report_path).expanduser()
-        rp.parent.mkdir(parents=True, exist_ok=True)
-        rows = [f"| **{m}** | generic model | `{i.get('verdict')}` ({i.get('p1_count')} P1s) | {str(i.get('summary', ''))[:260]} |" for m, i in model_reviewers.items()] + [
-            f"| **{s.get('label') or s['name']}** | `{role_results[s['name']]['model']}` | `{role_results[s['name']]['verdict']}` | {role_results[s['name']]['text'].replace(chr(10), ' ')[:320]} |"
-            for s in roles if s["name"] in role_results
-        ]
-        with rp.open("a", encoding="utf-8") as fh:
-            fh.write(f"\n---\n\n## Trial #{trial_num} — `{artifact}` (`{head_short}`)\n\n- **Date:** {ts_utc} · **Diff:** `{full_len:,}` chars (`truncated={truncated}`)\n"
-                     + (f"- **Context:** {context}\n" if context else "") + "\n| Reviewer | Model / Role | Verdict | Key Findings |\n|---|---|---|---|\n" + "\n".join(rows) + "\n")
-    return {"trial_id": trial_id, "artifact": artifact, "commit": head_short, "full_diff_chars": full_len,
-            "truncated": truncated, "verdicts": {k: v["verdict"] for k, v in role_results.items()}}
+    trial_id = f"T-{trial_num:04d}"
+    record = {"trial_id": trial_id, "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "artifact": artifact, "commit": head_short,
+              "diff_chars": len(diff), "full_diff_chars": full_len, "truncated": truncated, "model_reviewers": model_reviewers, "role_reviewers": role_results, "context": context}
+    _write_role_outputs(lp, report_path, trial_num, record, roles)
+    return {"trial_id": trial_id, "artifact": artifact, "commit": head_short, "full_diff_chars": full_len, "truncated": truncated, "verdicts": {k: v["verdict"] for k, v in role_results.items()}}

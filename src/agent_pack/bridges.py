@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -11,6 +12,11 @@ import tomllib
 from typing import Any
 import urllib.parse
 import urllib.request
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
 from .review import DEFAULT_REVIEWS_DIR, run_role_review, write_json_atomic
 from .worker import ALWAYS_FORBIDDEN, PRIVATE_SUFFIX_RE
@@ -54,11 +60,9 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
 
 def load_autonomy_config(base_path: str | Path, overlay_path: str | Path | None = None) -> dict[str, Any]:
     """Load Public Base TOML and optionally layer a Private Overlay TOML without weakening guardrails."""
-    with Path(base_path).expanduser().open("rb") as fh:
-        cfg: dict[str, Any] = tomllib.load(fh)
+    cfg: dict[str, Any] = tomllib.loads(Path(base_path).expanduser().read_text(encoding="utf-8"))
     if overlay_path is not None:
-        with Path(overlay_path).expanduser().open("rb") as fh:
-            cfg = _deep_merge(cfg, tomllib.load(fh))
+        cfg = _deep_merge(cfg, tomllib.loads(Path(overlay_path).expanduser().read_text(encoding="utf-8")))
     cfg["forbidden_patterns"] = list(dict.fromkeys([*ALWAYS_FORBIDDEN, *(cfg.get("forbidden_patterns") or [])]))
     for k, val in (("project", "ecosystem_council"), ("work_tracker_bin", "amplifier-work-tracker"), ("branch_prefix", "worker/"),
                    ("state_path", "~/.local/share/agent-pack/autonomy-state.json"), ("reviews_dir", str(DEFAULT_REVIEWS_DIR)),
@@ -79,8 +83,30 @@ def load_state(cfg: dict[str, Any]) -> dict[str, Any]:
     return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {k: (0 if k == "ops_offset" else {}) for k in _STATE_KEYS}
 
 
-def save_state(cfg: dict[str, Any], state: dict[str, Any]) -> None:
-    write_json_atomic(Path(cfg["state_path"]), state, sort_keys=True)
+def save_state(cfg: dict[str, Any], state: dict[str, Any], *, merge_keys: tuple[str, ...] | None = None) -> None:
+    p = Path(cfg["state_path"])
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(p.with_suffix(p.suffix + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        target = json.loads(p.read_text(encoding="utf-8")) if (merge_keys and p.is_file()) else state
+        if merge_keys and p.is_file():
+            for k in merge_keys:
+                val = state.get(k)
+                if k == "ops_offset":
+                    target[k] = max(int(target.get(k) or 0), int(val or 0))
+                elif isinstance(val, dict):
+                    cur = target.setdefault(k, {})
+                    for sk, sv in val.items():
+                        cur[sk] = {**cur[sk], **{fk: fv for fk, fv in sv.items() if fv is not None or fk not in cur[sk]}} if isinstance(sv, dict) and isinstance(cur.get(sk), dict) else sv
+                else:
+                    target[k] = val
+        write_json_atomic(p, target, sort_keys=True)
+    finally:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def run_cmd(cmd: list[str], *, cwd: str | None = None, timeout: int = 60, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -94,8 +120,7 @@ def gh_json(args: list[str], *, timeout: int = 45) -> Any:
 def slack_api(cfg: dict[str, Any], role: str, method: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     root, prefix = cfg.get("slack_secrets_root"), str((cfg.get("slack") or {}).get("dir_prefix") or "")
     cands = (Path(root) / f"{prefix}{role}" / "secrets" / "slack.json", Path(root) / role / "secrets" / "slack.json") if root else ()
-    tok = next((str(json.loads(c.read_text(encoding="utf-8")).get("bot_token") or "").strip() for c in cands if c.is_file()), "")
-    if not tok:
+    if not (tok := next((str(json.loads(c.read_text(encoding="utf-8")).get("bot_token") or "").strip() for c in cands if c.is_file()), "")):
         return {"ok": False, "error": f"missing_token:{role}"}
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Authorization": f"Bearer {tok}", **({"Content-Type": "application/json; charset=utf-8"} if data else {})}
@@ -104,10 +129,9 @@ def slack_api(cfg: dict[str, Any], role: str, method: str, payload: dict[str, An
 
 
 def post_slack(cfg: dict[str, Any], role: str, channel_key: str, text: str, *, thread_ts: str | None = None, dry_run: bool = False) -> dict[str, Any]:
-    channel_id = (cfg.get("channels") or {}).get(channel_key) or (channel_key if channel_key.startswith(("C", "D", "G")) else "")
-    body = text.strip()
-    if not channel_id:
+    if not (channel_id := (cfg.get("channels") or {}).get(channel_key) or (channel_key if channel_key.startswith(("C", "D", "G")) else "")):
         return {"ok": False, "skipped": True, "reason": f"unconfigured_channel:{channel_key}"}
+    body = text.strip()
     if dry_run:
         return {"ok": True, "dry_run": True, "channel": channel_id, "text": body}
     try:
@@ -153,12 +177,20 @@ def infer_route(cfg: dict[str, Any], source_repo: str, title: str, body: str) ->
     return str(target["name"]), str(target.get("prefix") or "")
 
 
+def _is_private_repo(cfg: dict[str, Any], repo_name: str) -> bool:
+    entry = next((r for r in (cfg.get("repos") or []) if str(r.get("name") or "") == repo_name), None)
+    return (entry is not None and entry.get("public") is False) or bool(PRIVATE_SUFFIX_RE.search(repo_name))
+
+
 def already_in_beads(items: list[dict[str, Any]], marker: str, title_core: str, *, url: str = "") -> str | None:
     pat = re.compile(rf"(?<![A-Za-z0-9_/-]){re.escape(marker)}(?!\d)", re.I) if marker else None
-    low_t, low_url = title_core.lower()[:60], url.strip().lower()
+    url_pat = re.compile(rf"{re.escape(url.strip())}(?!\d)", re.I) if url.strip() else None
+    low_t = title_core.lower()[:60]
     for it in items:
         blob = "\n".join(str(it.get(k) or "") for k in ("title", "description", "resolution"))
-        if (pat and pat.search(blob)) or (low_url and low_url in blob.lower()) or (len(low_t) >= 24 and low_t in str(it.get("title") or "").lower()):
+        if (pat and pat.search(blob)) or (url_pat and url_pat.search(blob)):
+            return str(it.get("id"))
+        if not pat and not url_pat and len(low_t) >= 24 and low_t in str(it.get("title") or "").lower():
             return str(it.get("id"))
     return None
 
@@ -177,14 +209,11 @@ def add_beads_item(cfg: dict[str, Any], title: str, description: str, acceptance
     raise RuntimeError(f"unexpected work-tracker add output: {out[:200]}")
 
 
-def find_dual_approval_receipt(
-    reviews_dir: str | Path, head_sha: str, *, required_families: tuple[str, ...] = ("openai", "anthropic"),
-) -> tuple[bool, Path | None, str]:
+def find_dual_approval_receipt(reviews_dir: str | Path, head_sha: str, *, required_families: tuple[str, ...] = ("openai", "anthropic")) -> tuple[bool, Path | None, str]:
     """Verify an exact-head dual-family approval receipt exists with zero P1 findings or rejections."""
-    rdir = Path(reviews_dir).expanduser()
+    rdir, required = Path(reviews_dir).expanduser(), set(required_families)
     if not rdir.is_dir():
         return False, None, "reviews_dir_missing"
-    required = set(required_families)
     for path in sorted(rdir.glob(f"*{head_sha[:9]}*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -192,10 +221,9 @@ def find_dual_approval_receipt(
             continue
         if str(data.get("head_sha") or "") != head_sha:
             continue
-        head_reviews = [r for r in (data.get("reviews") or []) if isinstance(r, dict) and str(r.get("head_sha") or "") == head_sha]
-        if head_reviews and all(str(r.get("verdict") or "").lower() == "approve" and isinstance(r.get("p1_findings"), list) and len(r["p1_findings"]) == 0 for r in head_reviews):
-            if required.issubset({str(r.get("family") or "") for r in head_reviews}):
-                return True, path, "dual_approved"
+        hr = [r for r in (data.get("reviews") or []) if isinstance(r, dict) and str(r.get("head_sha") or "") == head_sha]
+        if hr and all(str(r.get("verdict") or "").lower() == "approve" and isinstance(r.get("p1_findings"), list) and not r["p1_findings"] for r in hr) and required.issubset({str(r.get("family") or "") for r in hr}):
+            return True, path, "dual_approved"
     return False, None, "missing_exact_head_dual_approval"
 
 
@@ -204,13 +232,10 @@ def classify_checks(rollup: list[dict[str, Any]] | None) -> tuple[str, list[str]
         return "none", ["no_status_checks"]
     pending, failed = [], []
     for c in rollup:
-        name = str(c.get("name") or c.get("context") or "check")
-        status, conc = str(c.get("status") or c.get("state") or "").upper(), str(c.get("conclusion") or c.get("state") or "").upper()
+        name, status, conc = str(c.get("name") or c.get("context") or "check"), str(c.get("status") or c.get("state") or "").upper(), str(c.get("conclusion") or c.get("state") or "").upper()
         if status in ("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED") or conc in ("", "PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED"):
             pending.append(name)
-        elif conc == "SUCCESS":
-            continue
-        else:
+        elif conc != "SUCCESS":
             failed.append(f"{name}:{conc or status}")
     return ("failed", failed) if failed else (("pending", pending) if pending else ("green", []))
 
@@ -220,8 +245,7 @@ def _handle_github_issue(cfg: dict[str, Any], repo: str, iss: dict[str, Any], st
     seen, sources = state.setdefault("seen_issues", {}), state.setdefault("item_sources", {})
     if key in seen:
         return None
-    url, title, body = str(iss.get("url") or ""), str(iss.get("title") or "").strip(), str(iss.get("body") or "").strip()
-    author = str((iss.get("author") or {}).get("login") or "").strip()
+    url, title, body, author = str(iss.get("url") or ""), str(iss.get("title") or "").strip(), str(iss.get("body") or "").strip(), str((iss.get("author") or {}).get("login") or "").strip()
     role, chan = str((cfg.get("roles") or {}).get("intake") or "chief-of-staff"), ("intake" if "intake" in (cfg.get("channels") or {}) else "collective")
     if init_baseline:
         seen[key] = {"action": "baseline", "ts": _now(), "author": author, "url": url}
@@ -241,6 +265,10 @@ def _handle_github_issue(cfg: dict[str, Any], repo: str, iss: dict[str, Any], st
         post_slack(cfg, role, chan, f"External GitHub issue {key} by `{author}` (brief-only, not auto-filed): `{title[:90]}` — {url}", dry_run=dry_run)
         return {"kind": "untrusted_brief", "key": key, "author": author}
     target, prefix = infer_route(cfg, repo, title, body)
+    if _is_private_repo(cfg, repo) and not _is_private_repo(cfg, target):
+        seen[key] = {"action": "escalated_private_to_public", "target_repo": target, "ts": _now(), "url": url}
+        post_slack(cfg, role, chan, f"Escalated private issue `{key}` routed toward public `{target}`; needs human approval.", dry_run=dry_run)
+        return {"kind": "escalated_private_to_public", "key": key, "target_repo": target}
     iid = add_beads_item(cfg, f"{title} ({key})" if title.startswith("[") else f"{prefix} {title} ({key})".strip(),
                          f"Severity: medium | Repo: {target} | Source: {url} (author `{author}`)\n\n### Original Issue ({key})\n{body[:6000]}\n\nKeep the fix minimal, well-tested, inside `{target}` (never modify `amplifier-core`), and reference `{key}` in the PR.",
                          f"Given {key}, when fixed in {target}, the defect is resolved with regression tests, zero amplifier-core changes, and passing suites.", dry_run=dry_run)
@@ -256,7 +284,10 @@ def _scan_slack_intake(cfg: dict[str, Any], state: dict[str, Any], items: list[d
         return []
     role, trusted = str((cfg.get("roles") or {}).get("intake") or "chief-of-staff"), set(cfg.get("trusted_slack_users", []))
     seen, sources = state.setdefault("seen_slack_ts", {}), state.setdefault("item_sources", {})
-    resp = slack_api(cfg, role, f"conversations.history?{urllib.parse.urlencode({'channel': channel_id, 'limit': 15})}")
+    try:
+        resp = slack_api(cfg, role, f"conversations.history?{urllib.parse.urlencode({'channel': channel_id, 'limit': 15})}")
+    except Exception as exc:
+        return [{"kind": "slack_error", "error": f"{type(exc).__name__}: {exc}"}]
     if not resp.get("ok"):
         return [{"kind": "slack_error", "error": resp.get("error")}]
     actions, default_repo = [], str((cfg.get("repos") or [{}])[0].get("name") or "")
@@ -297,13 +328,12 @@ def run_intake_bridge(cfg: dict[str, Any], *, init_baseline: bool = False, dry_r
     for repo_cfg in (r for r in (cfg.get("repos") or []) if r.get("watch_issues")):
         try:
             issues = gh_json(["issue", "list", "--repo", repo_cfg["name"], "--state", "open", "--limit", "15", "--json", "number,title,body,author,url,labels,createdAt"]) or []
+            gh_actions.extend(act for iss in issues if (act := _handle_github_issue(cfg, repo_cfg["name"], iss, state, items, init_baseline=init_baseline, dry_run=dry_run)))
         except Exception as exc:
             gh_actions.append({"kind": "error", "repo": repo_cfg["name"], "error": str(exc)})
-            continue
-        gh_actions.extend(act for iss in issues if (act := _handle_github_issue(cfg, repo_cfg["name"], iss, state, items, init_baseline=init_baseline, dry_run=dry_run)))
     slack_actions = _scan_slack_intake(cfg, state, items, init_baseline=init_baseline, dry_run=dry_run)
     if not dry_run:
-        save_state(cfg, state)
+        save_state(cfg, state, merge_keys=("seen_issues", "seen_slack_ts", "item_sources"))
     return {"ts_utc": _now(), "init_baseline": init_baseline, "dry_run": dry_run, "github": gh_actions, "slack": slack_actions}
 
 
@@ -313,14 +343,13 @@ def _run_pr_role_review(cfg: dict[str, Any], repo_cfg: dict[str, Any], num: int,
     local_path, repo, base_branch = repo_cfg["path"], repo_cfg["name"], str(repo_cfg.get("base_branch") or "main")
     if dry_run:
         return {"trial_id": "dry-run", "verdicts": {n: "approve" for n in ([str(r["name"]) for r in (cfg.get("role_reviewers") or [])] or list(cfg.get("veto_roles") or []))}, "dry_run": True}
-    run_cmd(["git", "-C", local_path, "fetch", "origin", base_branch, f"pull/{num}/head:refs/remotes/origin/pr-{num}"], timeout=45)
+    run_cmd(["git", "-C", local_path, "fetch", "origin", base_branch, f"+pull/{num}/head:refs/remotes/origin/pr-{num}"], timeout=45)
     base_sha = run_cmd(["git", "-C", local_path, "merge-base", f"origin/{base_branch}", f"refs/remotes/origin/pr-{num}"], timeout=20).stdout.strip()
+    ctx = f"Autonomous Merge Gate check on {branch} ({head[:9]})"
     if cmd := cfg.get("role_review_cmd"):
         argv = cmd if isinstance(cmd, list) else shlex.split(str(cmd))
-        return json.loads(run_cmd([*argv, "--repo", local_path, "--base", base_sha, "--ref", f"refs/remotes/origin/pr-{num}", "--artifact", f"{repo}#{num}",
-                                   "--model-review-log", str(receipt_path), "--context", f"Autonomous Merge Gate check on {branch} ({head[:9]})"], timeout=210).stdout)
-    return run_role_review(local_path, base_sha, f"refs/remotes/origin/pr-{num}", f"{repo}#{num}", cfg["role_reviewers"], model_review_log=receipt_path,
-                           context=f"Autonomous Merge Gate check on {branch} ({head[:9]})", ledger_path=cfg.get("ledger_path"), report_path=cfg.get("report_path"))
+        return json.loads(run_cmd([*argv, "--repo", local_path, "--base", base_sha, "--ref", f"refs/remotes/origin/pr-{num}", "--artifact", f"{repo}#{num}", "--model-review-log", str(receipt_path), "--context", ctx], timeout=210).stdout)
+    return run_role_review(local_path, base_sha, f"refs/remotes/origin/pr-{num}", f"{repo}#{num}", cfg["role_reviewers"], model_review_log=receipt_path, context=ctx, ledger_path=cfg.get("ledger_path"), report_path=cfg.get("report_path"))
 
 
 def _escalate_pr(cfg: dict[str, Any], state: dict[str, Any], pr_key: str, role_key: str, default_role: str, msg: str, meta: dict[str, Any], dry_run: bool) -> None:
@@ -329,17 +358,20 @@ def _escalate_pr(cfg: dict[str, Any], state: dict[str, Any], pr_key: str, role_k
         post_slack(cfg, str((cfg.get("roles") or {}).get(role_key) or default_role), "intake" if "intake" in (cfg.get("channels") or {}) else "collective", msg, dry_run=dry_run)
 
 
-def _merge_and_record(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[str, Any], role_out: dict[str, Any], state: dict[str, Any]) -> None:
+def _merge_and_record(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[str, Any], role_out: dict[str, Any], state: dict[str, Any]) -> dict[str, Any] | None:
     repo, local_path, num = repo_cfg["name"], repo_cfg["path"], int(pr["number"])
     head, branch, url, base_branch = str(pr["headRefOid"]), str(pr["headRefName"]), str(pr["url"]), str(repo_cfg.get("base_branch") or "main")
-    run_cmd(["gh", "pr", "merge", str(num), "--repo", repo, f"--{cfg.get('merge_method', 'squash')}", "--delete-branch", "--match-head-commit", head, *(["--admin"] if cfg.get("use_admin", True) else [])], timeout=60)
+    live = gh_json(["pr", "view", str(num), "--repo", repo, "--json", "isDraft,baseRefName,headRefOid,statusCheckRollup"]) or {}
+    ci_state, ci_details = classify_checks(live.get("statusCheckRollup"))
+    if live.get("isDraft") or str(live.get("baseRefName") or "") != base_branch or str(live.get("headRefOid") or "") != head or ci_state != "green":
+        return {"pr": f"{repo}#{num}@{head[:9]}", "status": "blocked_stale_premerge", "ci_state": ci_state, "details": ci_details[:5]}
+    run_cmd(["gh", "pr", "merge", str(num), "--repo", repo, f"--{cfg.get('merge_method', 'squash')}", "--delete-branch", "--match-head-commit", head, *(["--admin"] if cfg.get("use_admin", False) else [])], timeout=60)
     merged_info = gh_json(["pr", "view", str(num), "--repo", repo, "--json", "state,mergeCommit"]) or {}
     merge_sha = str((merged_info.get("mergeCommit") or {}).get("oid") or "").strip()
     if str(merged_info.get("state") or "").upper() != "MERGED" or not merge_sha:
         raise RuntimeError(f"could not verify merged commit SHA for {repo}#{num}")
-    if run_cmd(["git", "-C", local_path, "fetch", "origin", base_branch], timeout=45, check=False).returncode == 0:
-        if not run_cmd(["git", "-C", local_path, "status", "--porcelain"], timeout=15, check=False).stdout.strip():
-            run_cmd(["git", "-C", local_path, "pull", "--ff-only", "origin", base_branch], timeout=30, check=False)
+    if run_cmd(["git", "-C", local_path, "fetch", "origin", base_branch], timeout=45, check=False).returncode == 0 and not run_cmd(["git", "-C", local_path, "status", "--porcelain"], timeout=15, check=False).stdout.strip():
+        run_cmd(["git", "-C", local_path, "pull", "--ff-only", "origin", base_branch], timeout=30, check=False)
     m = re.search(rf"({re.escape(cfg['project'])}-[a-z0-9]+)", branch, re.I)
     item_id, verdicts = (m.group(1) if m else ""), (role_out.get("verdicts") or {})
     state.setdefault("merged_prs", {})[f"{repo}#{num}"] = {
@@ -348,6 +380,18 @@ def _merge_and_record(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[st
     }
     post_slack(cfg, str((cfg.get("roles") or {}).get("merge_gate") or "release-shepherd"), "releases",
                f"Auto-merged `{repo}#{num}` (`{merge_sha[:9]}`) — Dual `2/2`, Roles `{sum(1 for v in verdicts.values() if v == 'approve')}/{len(verdicts)}`, CI green. {url}")
+    return None
+
+
+def _check_role_veto(cfg: dict[str, Any], repo: str, num: int, head: str, url: str, role_out: dict[str, Any], state: dict[str, Any], dry_run: bool) -> dict[str, Any] | None:
+    pr_key, verdicts, veto_roles = f"{repo}#{num}@{head[:9]}", (role_out.get("verdicts") or {}), sorted(set(cfg.get("veto_roles", [])))
+    if vetoes := [f"{r}:{verdicts.get(r)}" for r in veto_roles if verdicts.get(r) in set(cfg.get("veto_verdicts", ["request_changes", "burn_it_down"]))]:
+        _escalate_pr(cfg, state, pr_key, "sentinel", "user-sentinel", f"VETOED auto-merge on `{repo}#{num}` (`{head[:9]}`): `{', '.join(vetoes)}` (trial `{role_out.get('trial_id')}`). Needs review — {url}", {"reason": "role_veto", "vetoes": vetoes, "trial_id": role_out.get("trial_id")}, dry_run)
+        return {"pr": pr_key, "status": "vetoed_by_role", "vetoes": vetoes, "trial_id": role_out.get("trial_id")}
+    if incomplete := [f"{r}:{verdicts.get(r) or 'missing'}" for r in veto_roles if verdicts.get(r) not in ("approve", "trim")]:
+        _escalate_pr(cfg, state, pr_key, "sentinel", "user-sentinel", f"HELD auto-merge on `{repo}#{num}` (`{head[:9]}`): incomplete veto-role review `{', '.join(incomplete)}` — {url}", {"reason": "role_incomplete", "missing": incomplete}, dry_run)
+        return {"pr": pr_key, "status": "blocked_role_incomplete", "missing": incomplete}
+    return None
 
 
 def evaluate_pr(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[str, Any], state: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
@@ -374,18 +418,12 @@ def evaluate_pr(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[str, Any
     role_out = role_cache[pr_key] if pr_key in role_cache else _run_pr_role_review(cfg, repo_cfg, num, branch, head, receipt_path, dry_run)
     if pr_key not in role_cache and not dry_run:
         role_cache[pr_key] = role_out
-    verdicts, veto_roles = (role_out.get("verdicts") or {}), sorted(set(cfg.get("veto_roles", [])))
-    veto_set = set(cfg.get("veto_verdicts", ["request_changes", "burn_it_down"]))
-    if vetoes := [f"{r}:{verdicts.get(r)}" for r in veto_roles if verdicts.get(r) in veto_set]:
-        _escalate_pr(cfg, state, pr_key, "sentinel", "user-sentinel", f"VETOED auto-merge on `{repo}#{num}` (`{head[:9]}`): `{', '.join(vetoes)}` (trial `{role_out.get('trial_id')}`). Needs review — {url}", {"reason": "role_veto", "vetoes": vetoes, "trial_id": role_out.get("trial_id")}, dry_run)
-        return {"pr": pr_key, "status": "vetoed_by_role", "vetoes": vetoes, "trial_id": role_out.get("trial_id")}
-    if incomplete := [f"{r}:{verdicts.get(r) or 'missing'}" for r in veto_roles if verdicts.get(r) not in ("approve", "trim")]:
-        _escalate_pr(cfg, state, pr_key, "sentinel", "user-sentinel", f"HELD auto-merge on `{repo}#{num}` (`{head[:9]}`): incomplete veto-role review `{', '.join(incomplete)}` — {url}", {"reason": "role_incomplete", "missing": incomplete}, dry_run)
-        return {"pr": pr_key, "status": "blocked_role_incomplete", "missing": incomplete}
-    if not dry_run:
-        _merge_and_record(cfg, repo_cfg, pr, role_out, state)
-    return {"pr": pr_key, "status": "auto_merged" if not dry_run else "would_auto_merge",
-            "role_approvals": f"{sum(1 for v in verdicts.values() if v == 'approve')}/{len(verdicts)}", "trial_id": role_out.get("trial_id")}
+    if veto_res := _check_role_veto(cfg, repo, num, head, url, role_out, state, dry_run):
+        return veto_res
+    if not dry_run and (stale := _merge_and_record(cfg, repo_cfg, pr, role_out, state)):
+        return stale
+    verdicts = role_out.get("verdicts") or {}
+    return {"pr": pr_key, "status": "auto_merged" if not dry_run else "would_auto_merge", "role_approvals": f"{sum(1 for v in verdicts.values() if v == 'approve')}/{len(verdicts)}", "trial_id": role_out.get("trial_id")}
 
 
 def run_merge_gate_bridge(cfg: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
@@ -404,7 +442,7 @@ def run_merge_gate_bridge(cfg: dict[str, Any], *, dry_run: bool = False) -> dict
             except Exception as exc:
                 results.append({"pr": f"{repo_cfg['name']}#{pr.get('number')}", "status": "error", "error": f"{type(exc).__name__}: {exc}"})
     if not dry_run:
-        save_state(cfg, state)
+        save_state(cfg, state, merge_keys=("role_reviews", "escalated_prs", "merged_prs"))
     return {"ts_utc": _now(), "dry_run": dry_run, "results": results}
 
 
@@ -445,19 +483,15 @@ def _verify_and_closeout(cfg: dict[str, Any], state: dict[str, Any], latest_tag:
         verified[latest_tag] = {"verdict": verdict, "ts_utc": _now(), "prs": included}
     merge_role, gh_label = str((cfg.get("roles") or {}).get("merge_gate") or "release-shepherd"), str((cfg.get("roles") or {}).get("github_author_label") or "Release Shepherd · AI")
     post_slack(cfg, merge_role, "releases", f"Release `{latest_tag}` includes {', '.join(f'`{k}`' for k in included)} — verification: **{verdict}**.", dry_run=dry_run)
-    repos_by_name = {str(r.get("name") or ""): r for r in (cfg.get("repos") or [])}
     actions: list[dict[str, Any]] = []
     for key in included:
         info = merged_prs[key]
         if not dry_run:
             info["released_in"], info["release_verified"] = latest_tag, verdict
         if verdict == "PASS" and (src := info.get("source") or {}):
-            target_repo, src_repo = str(info.get("repo") or ""), str(src.get("repo") or "")
-            target_private = (repos_by_name.get(target_repo) or {}).get("public") is False or bool(PRIVATE_SUFFIX_RE.search(target_repo))
-            src_public = (repos_by_name.get(src_repo) or {}).get("public", True) and not bool(PRIVATE_SUFFIX_RE.search(src_repo))
-            plain = (f"Fixed, shipped in `{latest_tag}`, and verified (`PASS`)."
-                     if (target_private and src.get("kind") == "github_issue" and src_public)
-                     else f"Fixed in {info.get('url')}, shipped in `{latest_tag}`, and verified (`PASS`).")
+            src_repo = str(src.get("repo") or "")
+            suppress = _is_private_repo(cfg, str(info.get("repo") or "")) and src.get("kind") == "github_issue" and not _is_private_repo(cfg, src_repo)
+            plain = f"Fixed, shipped in `{latest_tag}`, and verified (`PASS`)." if suppress else f"Fixed in {info.get('url')}, shipped in `{latest_tag}`, and verified (`PASS`)."
             if src.get("kind") == "github_issue" and src_repo and src.get("number") and not dry_run:
                 run_cmd(["gh", "issue", "comment", str(src["number"]), "--repo", src_repo, "--body", f"[{gh_label}] {plain}"], timeout=30, check=False)
             elif src.get("kind") == "slack" and src.get("channel"):
@@ -507,8 +541,7 @@ def _mine_ops(cfg: dict[str, Any], state: dict[str, Any], *, dry_run: bool) -> l
         post_slack(cfg, ops_role, ops_chan, f"Worker ops anomaly `{outcome}` on `{item_id}` (`{title[:65]}`): `{reason}`", dry_run=dry_run)
         followup_repo = str(cfg.get("ops_followup_repo") or "")
         if int(cfg.get("max_followup_depth") or 1) >= 1 and outcome == "pr_failed" and not title.startswith(("[Ops]", "[Packs]", "[Bridge]")) and followup_repo and "Unknown JSON field" in reason:
-            fid = add_beads_item(cfg, f"[Ops] Auto-PR failure detected in worker ({item_id})",
-                                 f"Severity: high | Repo: {followup_repo} | Depth: 1\n\nObserved error on `{item_id}`:\n```\n{reason}\n```",
+            fid = add_beads_item(cfg, f"[Ops] Auto-PR failure detected in worker ({item_id})", f"Severity: high | Repo: {followup_repo} | Depth: 1\n\nObserved error on `{item_id}`:\n```\n{reason}\n```",
                                  "Root cause in worker auto-PR flow is fixed with a focused regression test; zero amplifier-core changes.", dry_run=dry_run)
             actions.append({"kind": "ops_filed_beads", "alert_key": alert_key, "filed_id": fid})
         else:
@@ -525,9 +558,9 @@ def run_release_bridge(cfg: dict[str, Any], *, init_baseline: bool = False, dry_
         feed = Path(cfg["activity_feed_path"]) if cfg.get("activity_feed_path") else None
         state["ops_offset"] = len(feed.read_text(encoding="utf-8", errors="replace").splitlines()) if feed and feed.is_file() else 0
         if not dry_run:
-            save_state(cfg, state)
+            save_state(cfg, state, merge_keys=("ops_offset",))
         return {"ts_utc": _now(), "init_baseline": True, "ops_offset": state["ops_offset"]}
     rel_actions, ops_actions = _check_releases(cfg, state, dry_run=dry_run), _mine_ops(cfg, state, dry_run=dry_run)
     if not dry_run:
-        save_state(cfg, state)
+        save_state(cfg, state, merge_keys=("merged_prs", "verified_releases", "pin_alerts", "ops_alerts", "ops_offset"))
     return {"ts_utc": _now(), "dry_run": dry_run, "releases": rel_actions, "ops": ops_actions}
