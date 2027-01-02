@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from click.testing import CliRunner
 
@@ -1198,6 +1200,265 @@ repos = [{json.dumps(str(pub_repo))}, {json.dumps(str(priv_repo))}]
             self.assertIn("Open-ended read-only investigation mode", prompt_text)
             self.assertIn("/repos/0-public-app", prompt_text)
             self.assertNotIn("<precheck_output>", prompt_text)
+
+    def _assert_valid_phase_timings(self, rec: dict) -> None:
+        for key in ("elapsed_s", "precheck_s", "runner_s"):
+            val = rec[key]
+            self.assertIsInstance(val, float)
+            self.assertNotIsInstance(val, bool)
+            self.assertTrue(math.isfinite(val), f"{key} must be finite: {val!r}")
+            self.assertGreaterEqual(val, 0.0)
+        self.assertGreaterEqual(rec["elapsed_s"], round(rec["precheck_s"] + rec["runner_s"], 3))
+
+    def test_phase_latency_telemetry_completed_dry_run_and_public_sanitization(self) -> None:
+        from agent_pack import patrols
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            reply = {
+                "summary": "Found one optimization.",
+                "findings": [
+                    {"title": "Reduce WAL churn", "repo": "example/app", "severity": "medium", "description": "desc", "acceptance": "acc"},
+                ],
+            }
+            overlay, _, _, _, notify_capture = self._setup_env(root, runner_reply=reply)
+            # Aggressive private_markers matching duration key substrings must NOT corrupt schema keys in public mode.
+            overlay.write_text(
+                'notify_visibility = "public"\nprivate_markers = ["precheck", "runner", "elapsed"]\n'
+                + overlay.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+
+            # Before first run, patrol_status surfaces None for persisted phase durations.
+            before_row = next(r for r in patrol_status(cfg) if r["id"] == "simplifier-craft")
+            self.assertEqual((before_row["last_elapsed_s"], before_row["last_precheck_s"], before_row["last_runner_s"]), (None, None, None))
+
+            real_monotonic = patrols.time.monotonic
+            offset = [0.0]
+
+            def wrap_timed(fn, delta_s: float):
+                def _wrapped(*args, **kwargs):
+                    offset[0] += delta_s
+                    return fn(*args, **kwargs)
+                return _wrapped
+
+            # 1) dry_run records phase durations in sanitized record without creating patrol-state.json.
+            with (
+                mock.patch.object(patrols.time, "monotonic", side_effect=lambda: real_monotonic() + offset[0]),
+                mock.patch.object(patrols, "_run_precheck", side_effect=wrap_timed(patrols._run_precheck, 1.25)),
+                mock.patch.object(patrols, "_invoke_runner", side_effect=wrap_timed(patrols._invoke_runner, 4.5)),
+            ):
+                dry_rec = run_patrols(cfg, patrol_id="simplifier-craft", force=True, dry_run=True)[0]
+            self.assertEqual(dry_rec["outcome"], "dry_run")
+            self._assert_valid_phase_timings(dry_rec)
+            self.assertGreaterEqual(dry_rec["precheck_s"], 1.25)
+            self.assertGreaterEqual(dry_rec["runner_s"], 4.5)
+            self.assertGreaterEqual(dry_rec["elapsed_s"], 5.75)
+            self.assertFalse(cfg.state_path.exists())
+
+            # 2) Completed run persists last_* phase durations in patrol-state.json and surfaces them in patrol_status & CLI JSON.
+            with (
+                mock.patch.object(patrols.time, "monotonic", side_effect=lambda: real_monotonic() + offset[0]),
+                mock.patch.object(patrols, "_run_precheck", side_effect=wrap_timed(patrols._run_precheck, 1.5)),
+                mock.patch.object(patrols, "_invoke_runner", side_effect=wrap_timed(patrols._invoke_runner, 3.25)),
+            ):
+                rec = run_patrols(cfg, patrol_id="simplifier-craft", force=True)[0]
+            self.assertEqual(rec["outcome"], "completed")
+            self._assert_valid_phase_timings(rec)
+            self.assertGreaterEqual(rec["precheck_s"], 1.5)
+            self.assertLess(rec["precheck_s"], 3.0)
+            self.assertGreaterEqual(rec["runner_s"], 3.25)
+            self.assertLess(rec["runner_s"], 5.0)
+            self.assertGreaterEqual(rec["elapsed_s"], 4.75)
+
+            state = json.loads(cfg.state_path.read_text(encoding="utf-8"))["patrols"]["simplifier-craft"]
+            self.assertEqual((state["last_elapsed_s"], state["last_precheck_s"], state["last_runner_s"]), (rec["elapsed_s"], rec["precheck_s"], rec["runner_s"]))
+
+            status_row = next(r for r in patrol_status(cfg) if r["id"] == "simplifier-craft")
+            self.assertEqual((status_row["last_elapsed_s"], status_row["last_precheck_s"], status_row["last_runner_s"]), (rec["elapsed_s"], rec["precheck_s"], rec["runner_s"]))
+
+            cli_res = CliRunner().invoke(cli_main, ["patrol", "status", str(BASE_PATROLS_TOML), "--overlay", str(overlay), "--json"])
+            self.assertEqual(cli_res.exit_code, 0, cli_res.output)
+            cli_row = next(r for r in json.loads(cli_res.output) if r["id"] == "simplifier-craft")
+            self.assertEqual((cli_row["last_elapsed_s"], cli_row["last_precheck_s"], cli_row["last_runner_s"]), (rec["elapsed_s"], rec["precheck_s"], rec["runner_s"]))
+
+            notify_payload = json.loads(notify_capture.read_text(encoding="utf-8"))
+            self.assertEqual((notify_payload["elapsed_s"], notify_payload["precheck_s"], notify_payload["runner_s"]), (rec["elapsed_s"], rec["precheck_s"], rec["runner_s"]))
+
+    def test_phase_latency_telemetry_open_mode_partial_failure_and_corrupt_state(self) -> None:
+        from agent_pack import patrols
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            overlay, _, _, reply_file, _ = self._setup_env(root)
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+
+            # 1) Open-mode patrol without precheck records precheck_s == 0.0 and runner_s > 0.
+            open_ov = root / "open-mode.toml"
+            open_ov.write_text(
+                f"""
+project = "demo_council"
+work_tracker_bin = {json.dumps(str(root / "fake-tracker.py"))}
+state_path = {json.dumps(str(root / "open-state.json"))}
+runner_cmd = [{json.dumps(str(root / "runner.py"))}]
+
+[[patrols]]
+id = "evolution-lab"
+investigation_mode = "open"
+precheck = ""
+""",
+                encoding="utf-8",
+            )
+            open_cfg = load_patrol_config(BASE_PATROLS_TOML, open_ov)
+            real_monotonic = patrols.time.monotonic
+            real_runner = patrols._invoke_runner
+            offset = [0.0]
+
+            def timed_runner(*args, **kwargs):
+                offset[0] += 2.5
+                return real_runner(*args, **kwargs)
+
+            with (
+                mock.patch.object(patrols.time, "monotonic", side_effect=lambda: real_monotonic() + offset[0]),
+                mock.patch.object(patrols, "_invoke_runner", side_effect=timed_runner),
+            ):
+                open_rec = run_patrols(open_cfg, patrol_id="evolution-lab", force=True)[0]
+            self.assertEqual(open_rec["outcome"], "completed")
+            self._assert_valid_phase_timings(open_rec)
+            self.assertEqual(open_rec["precheck_s"], 0.0)
+            self.assertGreaterEqual(open_rec["runner_s"], 2.5)
+            open_st = next(r for r in patrol_status(open_cfg) if r["id"] == "evolution-lab")
+            self.assertEqual((open_st["last_elapsed_s"], open_st["last_precheck_s"], open_st["last_runner_s"]), (open_rec["elapsed_s"], 0.0, open_rec["runner_s"]))
+
+            # 2) partial_failure records and persists phase durations.
+            reply_file.write_text(
+                json.dumps({
+                    "summary": "Two findings",
+                    "findings": [
+                        {"title": "Partial first fix", "repo": "example/app", "severity": "medium", "description": "d1", "acceptance": "a1"},
+                        {"title": "Partial second fix", "repo": "example/app", "severity": "medium", "description": "d2", "acceptance": "a2"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            add_count = root / "add-count.txt"
+            _write_script(
+                root / "fake-tracker.py",
+                f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == "list":
+    print(json.dumps({{"items": []}}))
+elif args[0] == "add":
+    c_path = Path({str(add_count)!r})
+    n = int(c_path.read_text()) if c_path.exists() else 0
+    n += 1
+    c_path.write_text(str(n))
+    if n == 2:
+        sys.stderr.write("db busy\\n")
+        sys.exit(1)
+    print(json.dumps({{"id": f"demo_council-{{n:03d}}"}}))
+""",
+            )
+            part_rec = run_patrols(cfg, patrol_id="simplifier-craft", force=True)[0]
+            self.assertEqual(part_rec["outcome"], "partial_failure")
+            self._assert_valid_phase_timings(part_rec)
+            part_state = json.loads(cfg.state_path.read_text(encoding="utf-8"))["patrols"]["simplifier-craft"]
+            self.assertEqual(
+                (part_state["last_elapsed_s"], part_state["last_precheck_s"], part_state["last_runner_s"]),
+                (part_rec["elapsed_s"], part_rec["precheck_s"], part_rec["runner_s"]),
+            )
+
+            # 3) Corrupt persisted durations in patrol-state.json are safely ignored by patrol_status.
+            raw_state = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+            raw_state["patrols"]["simplifier-craft"]["last_elapsed_s"] = -1.0
+            raw_state["patrols"]["simplifier-craft"]["last_precheck_s"] = "bad"
+            raw_state["patrols"]["simplifier-craft"]["last_runner_s"] = True
+            cfg.state_path.write_text(json.dumps(raw_state), encoding="utf-8")
+            bad_row = next(r for r in patrol_status(cfg) if r["id"] == "simplifier-craft")
+            self.assertEqual((bad_row["last_elapsed_s"], bad_row["last_precheck_s"], bad_row["last_runner_s"]), (None, None, None))
+
+    def test_phase_latency_telemetry_on_runner_error_timeout_and_tracker_error(self) -> None:
+        from agent_pack import patrols
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            overlay, _, _, _, notify_capture = self._setup_env(root)
+            cfg = load_patrol_config(BASE_PATROLS_TOML, overlay)
+
+            # 1) Runner exits non-zero: both precheck_s and runner_s are measured and persisted on error.
+            _write_script(root / "runner.py", 'import sys; sys.stderr.write("runner crash\\n"); sys.exit(2)\n')
+            real_monotonic = patrols.time.monotonic
+            real_precheck = patrols._run_precheck
+            real_runner = patrols._invoke_runner
+            offset = [0.0]
+
+            def timed_precheck(*args, **kwargs):
+                offset[0] += 0.75
+                return real_precheck(*args, **kwargs)
+
+            def timed_runner(*args, **kwargs):
+                offset[0] += 3.25
+                return real_runner(*args, **kwargs)
+
+            # dry_run runner error still emits timings without mutating patrol-state.json.
+            with (
+                mock.patch.object(patrols.time, "monotonic", side_effect=lambda: real_monotonic() + offset[0]),
+                mock.patch.object(patrols, "_run_precheck", side_effect=timed_precheck),
+                mock.patch.object(patrols, "_invoke_runner", side_effect=timed_runner),
+            ):
+                dry_err = run_patrols(cfg, patrol_id="simplifier-craft", force=True, dry_run=True)[0]
+            self.assertEqual(dry_err["outcome"], "error")
+            self._assert_valid_phase_timings(dry_err)
+            self.assertGreaterEqual(dry_err["precheck_s"], 0.75)
+            self.assertGreaterEqual(dry_err["runner_s"], 3.25)
+            self.assertFalse(cfg.state_path.exists())
+
+            with (
+                mock.patch.object(patrols.time, "monotonic", side_effect=lambda: real_monotonic() + offset[0]),
+                mock.patch.object(patrols, "_run_precheck", side_effect=timed_precheck),
+                mock.patch.object(patrols, "_invoke_runner", side_effect=timed_runner),
+            ):
+                err_rec = run_patrols(cfg, patrol_id="simplifier-craft", force=True)[0]
+
+            self.assertEqual(err_rec["outcome"], "error")
+            self._assert_valid_phase_timings(err_rec)
+            self.assertGreaterEqual(err_rec["precheck_s"], 0.75)
+            self.assertGreaterEqual(err_rec["runner_s"], 3.25)
+
+            err_state = json.loads(cfg.state_path.read_text(encoding="utf-8"))["patrols"]["simplifier-craft"]
+            self.assertEqual(err_state["last_outcome"], "error")
+            self.assertEqual((err_state["last_elapsed_s"], err_state["last_precheck_s"], err_state["last_runner_s"]), (err_rec["elapsed_s"], err_rec["precheck_s"], err_rec["runner_s"]))
+
+            status_row = next(r for r in patrol_status(cfg) if r["id"] == "simplifier-craft")
+            self.assertEqual(status_row["last_outcome"], "error")
+            self.assertEqual((status_row["last_elapsed_s"], status_row["last_precheck_s"], status_row["last_runner_s"]), (err_rec["elapsed_s"], err_rec["precheck_s"], err_rec["runner_s"]))
+
+            # 2) Real runner timeout (unmocked monotonic clock) attributes timeout wait to runner_s and persists state.
+            _write_script(root / "runner.py", "import time; time.sleep(5)\n")
+            timeout_ov = root / "timeout.overlay.toml"
+            timeout_ov.write_text(overlay.read_text(encoding="utf-8") + "\ntimeout_s = 0.25\n", encoding="utf-8")
+            timeout_cfg = load_patrol_config(BASE_PATROLS_TOML, timeout_ov)
+            to_rec = run_patrols(timeout_cfg, patrol_id="simplifier-craft", force=True)[0]
+            self.assertEqual(to_rec["outcome"], "error")
+            self.assertIn("timed out", to_rec["error"])
+            self._assert_valid_phase_timings(to_rec)
+            self.assertGreaterEqual(to_rec["runner_s"], 0.2)
+            to_row = next(r for r in patrol_status(timeout_cfg) if r["id"] == "simplifier-craft")
+            self.assertEqual(
+                (to_row["last_elapsed_s"], to_row["last_precheck_s"], to_row["last_runner_s"]),
+                (to_rec["elapsed_s"], to_rec["precheck_s"], to_rec["runner_s"]),
+            )
+            self.assertTrue(notify_capture.is_file())
+
+            # 3) Tracker list failure returns error record with finite non-negative timings and zeroed precheck_s/runner_s.
+            _write_script(root / "fake-tracker.py", 'import sys; sys.stderr.write("tracker down\\n"); sys.exit(1)\n')
+            list_err = run_patrols(cfg, patrol_id="simplifier-craft", force=True)[0]
+            self.assertEqual(list_err["outcome"], "error")
+            self._assert_valid_phase_timings(list_err)
+            self.assertEqual((list_err["precheck_s"], list_err["runner_s"]), (0.0, 0.0))
 
 
 if __name__ == "__main__":
