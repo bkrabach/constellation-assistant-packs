@@ -613,6 +613,7 @@ class TestHostProfilerAndCraftIntegration(unittest.TestCase):
             "syscw: 8\n"
             "read_bytes: 0\n"
             "write_bytes: 8192\n"
+            "cancelled_write_bytes: 4096\n"
             "malformed line without colon\n"
             "non_numeric: abc\n"
         )
@@ -626,6 +627,7 @@ class TestHostProfilerAndCraftIntegration(unittest.TestCase):
                 "syscw": 8,
                 "read_bytes": 0,
                 "write_bytes": 8192,
+                "cancelled_write_bytes": 4096,
             },
         )
 
@@ -640,22 +642,26 @@ class TestHostProfilerAndCraftIntegration(unittest.TestCase):
 
     def test_compute_thread_deltas_and_sqlite_deltas(self) -> None:
         before = {
-            "100": {"comm": "main", "cpu_ticks": 100, "rchar": 1024, "wchar": 2048, "write_bytes": 0, "syscr": 1, "syscw": 2},
-            "101": {"comm": "idle", "cpu_ticks": 50, "rchar": 0, "wchar": 0, "write_bytes": 0, "syscr": 0, "syscw": 0},
-            "102": {"comm": "writer", "cpu_ticks": 200, "rchar": 0, "wchar": 1024, "write_bytes": 4096, "syscr": 0, "syscw": 5},
+            "100": {"comm": "main", "cpu_ticks": 100, "rchar": 1024, "wchar": 2048, "write_bytes": 0, "cancelled_write_bytes": 0, "syscr": 1, "syscw": 2},
+            "101": {"comm": "idle", "cpu_ticks": 50, "rchar": 0, "wchar": 0, "write_bytes": 0, "cancelled_write_bytes": 0, "syscr": 0, "syscw": 0},
+            "102": {"comm": "writer", "cpu_ticks": 200, "rchar": 0, "wchar": 1024, "write_bytes": 4096, "cancelled_write_bytes": 1024, "syscr": 0, "syscw": 5},
         }
         after = {
-            "100": {"comm": "main", "cpu_ticks": 150, "rchar": 11264, "wchar": 2048, "write_bytes": 0, "syscr": 11, "syscw": 2},
-            "101": {"comm": "idle", "cpu_ticks": 50, "rchar": 0, "wchar": 0, "write_bytes": 0, "syscr": 0, "syscw": 0},
-            "102": {"comm": "writer", "cpu_ticks": 200, "rchar": 0, "wchar": 11264, "write_bytes": 14336, "syscr": 0, "syscw": 15},
-            "103": {"comm": "new-thread", "cpu_ticks": 999, "rchar": 0, "wchar": 0, "write_bytes": 0, "syscr": 0, "syscw": 0},
+            "100": {"comm": "main", "cpu_ticks": 150, "rchar": 11264, "wchar": 2048, "write_bytes": 0, "cancelled_write_bytes": 0, "syscr": 11, "syscw": 2},
+            "101": {"comm": "idle", "cpu_ticks": 50, "rchar": 0, "wchar": 0, "write_bytes": 0, "cancelled_write_bytes": 0, "syscr": 0, "syscw": 0},
+            "102": {"comm": "writer", "cpu_ticks": 200, "rchar": 0, "wchar": 11264, "write_bytes": 14336, "cancelled_write_bytes": 11264, "syscr": 0, "syscw": 15},
+            "103": {"comm": "new-thread", "cpu_ticks": 999, "rchar": 0, "wchar": 0, "write_bytes": 0, "cancelled_write_bytes": 0, "syscr": 0, "syscw": 0},
         }
         deltas = _compute_thread_deltas(before, after, dt=10.0, clk_tck=100, limit=10)
-        self.assertEqual([d["tid"] for d in deltas], ["100", "102"])
-        self.assertEqual(deltas[0]["cpu_pct"], 5.0)
-        self.assertEqual(deltas[0]["rchar_kb_s"], 1.0)
-        self.assertEqual(deltas[0]["io_syscalls_s"], 1.0)
-        self.assertEqual(deltas[1]["write_bytes_kb_s"], 1.0)
+        self.assertEqual([d["tid"] for d in deltas], ["103", "100", "102"])
+        self.assertEqual(deltas[0]["cpu_pct"], 99.9)
+        self.assertTrue(deltas[0]["spawned_during_window"])
+        self.assertEqual(deltas[1]["cpu_pct"], 5.0)
+        self.assertEqual(deltas[1]["rchar_kb_s"], 1.0)
+        self.assertEqual(deltas[1]["io_syscalls_s"], 1.0)
+        self.assertFalse(deltas[1]["spawned_during_window"])
+        self.assertEqual(deltas[2]["write_bytes_kb_s"], 1.0)
+        self.assertEqual(deltas[2]["cancelled_write_bytes_kb_s"], 1.0)
 
         sq = _compute_sqlite_deltas(
             {"~/app.sqlite3-wal": {"exists": True, "size": 4096, "mtime_ns": 100}},
