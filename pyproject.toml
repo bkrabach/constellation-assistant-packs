@@ -22,3 +22,9 @@ agent-pack = "agent_pack.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+agent_pack = [
+    "sandbox_assets/Dockerfile",
+    "sandbox_assets/entrypoint.sh",
+]

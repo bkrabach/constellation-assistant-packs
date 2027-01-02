@@ -19,6 +19,10 @@ import subprocess
 import time
 from typing import TYPE_CHECKING, Any
 
+from .host_profile import DEFAULT_SERVICE as DEFAULT_PROFILE_SERVICE
+from .host_profile import DEFAULT_WINDOW_S as DEFAULT_PROFILE_WINDOW_S
+from .host_profile import MAX_WINDOW_S as MAX_PROFILE_WINDOW_S
+from .host_profile import _validate_service_name, profile_service
 from .worker import (
     ACP_TRIGGER_ERROR_CLASSES,
     PRIVATE_SUFFIX_RE,
@@ -45,6 +49,10 @@ PRECHECK_CONFIG_KEYS = frozenset({
     "public_modules_dir",
     # craft (simplifier-craft)
     "profile_cmd",
+    "builtin_host_profile",
+    "profile_service",
+    "profile_seconds",
+    "profile_db_paths",
     "symbol_checks",
     "dependabot_authors",
     # trace (evolution-lab)
@@ -449,6 +457,34 @@ def parse_precheck_config(
 
     if "profile_cmd" in raw:
         out["profile_cmd"] = _resolve_argv(str_list(raw["profile_cmd"], f"{prefix}.profile_cmd"), anchor)
+
+    if "builtin_host_profile" in raw:
+        need(
+            type(raw["builtin_host_profile"]) is bool,
+            f"{prefix}.builtin_host_profile must be true or false",
+        )
+        out["builtin_host_profile"] = raw["builtin_host_profile"]
+
+    if "profile_service" in raw:
+        val = raw["profile_service"]
+        need(isinstance(val, str) and val.strip(), f"{prefix}.profile_service must be a non-empty string")
+        try:
+            out["profile_service"] = _validate_service_name(val)
+        except ValueError as exc:
+            raise error_cls(f"{prefix}.profile_service: {exc}") from exc
+
+    if "profile_seconds" in raw:
+        val = raw["profile_seconds"]
+        need(
+            type(val) in (int, float) and math.isfinite(val) and 0.0 < float(val) <= MAX_PROFILE_WINDOW_S,
+            f"{prefix}.profile_seconds must be a finite number in (0, {MAX_PROFILE_WINDOW_S:g}]",
+        )
+        out["profile_seconds"] = float(val)
+
+    if "profile_db_paths" in raw:
+        out["profile_db_paths"] = tuple(
+            _resolve_path(p, anchor) for p in str_list(raw["profile_db_paths"], f"{prefix}.profile_db_paths")
+        )
 
     if "permission_check_paths" in raw:
         out["permission_check_paths"] = tuple(
@@ -865,6 +901,7 @@ def run_craft_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
     target_repos = tuple(r for r in patrol.repos if not (is_public and _is_private_target(r, patrol.private_repos)))
 
     live_profile: dict[str, Any] | None = None
+    use_builtin_profile = pc.get("builtin_host_profile")
     if profile_cmd:
         try:
             proc = subprocess.run(
@@ -888,6 +925,18 @@ def run_craft_precheck(cfg: PatrolConfig, patrol: PatrolSpec) -> dict[str, Any]:
                 live_profile = {}
         except (OSError, subprocess.TimeoutExpired) as exc:
             live_profile = {"error": f"profile_cmd failed: {type(exc).__name__}"}
+    elif use_builtin_profile is True or (use_builtin_profile is None and bool(pc.get("profile_service"))):
+        try:
+            svc = str(pc.get("profile_service") or DEFAULT_PROFILE_SERVICE)
+            win = min(float(pc.get("profile_seconds", DEFAULT_PROFILE_WINDOW_S)), patrol.timeout_s)
+            dbs = pc.get("profile_db_paths")
+            live_profile = profile_service(
+                service=svc,
+                seconds=win,
+                db_paths=dbs,
+            )
+        except (ValueError, OSError) as exc:
+            live_profile = {"error": f"builtin_host_profile failed: {type(exc).__name__}"}
 
     symbol_refs: list[dict[str, Any]] = []
     for entry in pc.get("symbol_checks", ()):
