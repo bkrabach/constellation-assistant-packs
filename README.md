@@ -108,6 +108,14 @@ default_route = "main"
 # gh_bin = "gh"                                   # GitHub CLI used by auto_pr routes
 # max_review_retries = 0                          # default review-fix retries on routes with review_cmd (recommended 0..3; max 10)
 # turn_timeout_s = 14400                          # default 3600 with amplifier routes, else 900
+# sandbox = "docker"                              # none (default) | docker (ephemeral container per turn)
+# sandbox_image = "worker-sandbox:latest"         # required when sandbox = "docker"
+# sandbox_docker_bin = "docker"                   # optional docker CLI path
+# sandbox_memory = "8g"                           # container --memory limit (default 8g)
+# sandbox_pids_limit = 256                        # container --pids-limit (16..4096, default 256)
+# sandbox_env_file = "llm-keys.env"               # optional 0600 LLM-only --env-file (rejects GitHub/Slack/AWS/SSH keys)
+# sandbox_ro_mounts = ["/opt/tools:/opt/tools"]   # optional host:container :ro mounts (rejects sensitive dirs & forbidden repos)
+# sandbox_command = []                            # optional command/args passed after sandbox_image
 
 [[routes]]
 name = "main"
@@ -115,6 +123,7 @@ repo_path = "/path/to/project"                    # outside the runtime workspac
 mode = "workspace"                                # workspace (sandbox writes) | read_only
 # resolve_on_complete = true                      # needs review_cmd, unless mode is read_only
 # backend = "amplifier"                           # amplifier | agent-runtime
+# sandbox = "docker"                              # optional per-route override (inherits top-level sandbox_* defaults)
 # review_cmd = ["/path/to/review-hook"]           # independent review, bound to the saved commit
 # review_families = 2                             # distinct model families that must approve (minimum 2)
 # max_review_retries = 2                          # optional per-route override (needs review_cmd)
@@ -150,6 +159,8 @@ The gate passes only when `review_families` distinct families approve that exact
 
 ### Boundaries
 
-An `amplifier` session is **not sandboxed**. The clone is its working folder; the session can do whatever the Amplifier host's access mode allows. The worker rejects permission requests, so a host in Ask mode denies those actions. On a timeout or stop the worker cancels the session and waits for the host to confirm. The host can end a turn while delegated or background tools still run, so the worker treats any tool call without a final status as still running, even after a cancel, and keeps the checkout.
+An unsandboxed `amplifier` session (`sandbox = "none"`) is **not sandboxed**. The clone is its working folder; the session can do whatever the Amplifier host's access mode allows. The worker rejects permission requests, so a host in Ask mode denies those actions. On a timeout or stop the worker cancels the session and waits for the host to confirm. The host can end a turn while delegated or background tools still run, so the worker treats any tool call without a final status as still running, even after a cancel, and keeps the checkout.
+
+Opting in with `sandbox = "docker"` (top-level or per route) runs each ACP turn inside an ephemeral container (`docker run --rm -i --init --user ... --memory ... --pids-limit ...`) with tmpfs `/tmp` and `/home/worker`, isolated `HOME`/`AMPLIFIER_*_HOME` variables, only the single checkout mounted at `/workspace:rw`, and zero host `$HOME`, `~/.amplifier`, `~/.ssh`, GitHub, or Slack credentials. Before launch the worker queries `docker info` and selects `--user 0:0` on a rootless daemon (where container UID 0 maps to the invoking host user) or `--user <uid>:<gid>` with a matching `/home/worker` tmpfs on a standard rootful daemon so files written in `/workspace` remain host-user-owned and removable. Host-side checkout preparation, `preserve_work`, `review_cmd`, and `auto_pr` remain outside the container. `sandbox_env_file` (must be a non-symlink `0600` regular file) rejects `GITHUB_TOKEN`, `GH_*`, `SLACK_*`, `AWS_SECRET_ACCESS_KEY`, and `SSH_AUTH_SOCK`, and `sandbox_ro_mounts` rejects sensitive host directories (`~/.amplifier`, `~/.ssh`, `~/.config/gh`, `~/.gnupg`, `~/.aws`, `~/.local/share/acp-slack-adapter`, `~/.config/amplifier-collective`), reserved container targets (`/`, `/workspace`, `/home/worker`), and forbidden repositories. On timeout, stop, or forced teardown the worker runs `docker rm -f <name>`; if removal cannot be confirmed while the container may still be running, the checkout is kept untouched and the item is parked as `NEEDS_HUMAN` (`unconfirmed`).
 
 By default the worker does not push or merge; opting in with `auto_pr = true` on a route pushes the exact reviewed commit SHA to `origin` and opens (or reuses) a pull request via `gh` with explicit `[Agent · AI]` attribution, still without merging. Auto-PR routes pin and revalidate canonical repository identity/visibility (`gh repo view`), verify live remote refs and reviewed merge-base via Git, block committed secrets and Git LFS pointers on all repos, block `-personal` references and uninspectable opaque/compressed blobs on public or non-`-personal` repos, verify the created PR via `gh pr view` (automatically closing only a positively attributed newly created PR on a confirmed head/base mismatch), and park any push or `gh` failure as `AUTO_PR_FAILED` with the reviewed local branch intact. With the runtime's default isolated command network the agent cannot push or open pull requests, and its commands see only its workspace and system programs. The key file and activity feed must be outside the runtime workspace and every `repo_path`; `recovery/` is inside the workspace, so move kept checkouts you care about. `amplifier-core` is always forbidden, matched on the item's `repos`, the route and the repository's remotes (not on prose); `forbidden_repos` can only add to that list. A clone is used rather than `git worktree`, because the sandbox cannot read Git data outside its workspace.

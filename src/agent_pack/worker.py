@@ -36,9 +36,11 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import errno
 import json
 import logging
 import os
+import posixpath
 import queue
 import re
 import secrets
@@ -145,6 +147,23 @@ LFS_VERSION_PREFIXES = (
     "https://git-media.io/v/",
 )
 BACKENDS = ("amplifier", "agent-runtime")
+SANDBOXES = ("none", "docker")
+SANDBOX_MEMORY_RE = re.compile(r"[1-9][0-9]*[kmgKMG]?")
+FORBIDDEN_SANDBOX_ENV_KEYS = frozenset({
+    "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN",
+    "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_TOKEN",
+    "AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK",
+})
+FORBIDDEN_SANDBOX_ENV_PREFIXES = ("SLACK_", "GH_", "GITHUB_")
+SANDBOX_SENSITIVE_HOME_DIRS = (
+    ".amplifier", ".ssh", ".config/gh", ".gnupg", ".aws",
+    ".local/share/acp-slack-adapter", ".config/amplifier-collective",
+)
+_DOCKER_HOST_ENV_KEYS = (
+    "PATH", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT",
+    "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "XDG_RUNTIME_DIR",
+    "HOME", "USER", "TMPDIR", "LANG", "LC_ALL",
+)
 CANCEL_WAIT_S = 30.0
 BLOCKED_RE = re.compile(r"^[\s>#*_`-]*(BLOCKED|NEEDS_HUMAN)\b[*_`]*\s*:", re.MULTILINE)
 SECRET_RE = re.compile(
@@ -152,16 +171,20 @@ SECRET_RE = re.compile(
     r"|(?i:bearer)\s+[A-Za-z0-9._~+/=-]{10,}|(?<=://)[^/\s@]+@"
 )
 MODES = ("workspace", "read_only")  # ACP session mode ids; never wider than the sandbox
+SANDBOX_KEYS = {
+    "sandbox", "sandbox_image", "sandbox_docker_bin", "sandbox_memory",
+    "sandbox_pids_limit", "sandbox_env_file", "sandbox_ro_mounts", "sandbox_command",
+}
 ROUTE_KEYS = {
     "name", "match_prefixes", "match_repo", "repo_path", "branch_prefix", "mode", "instructions_prefix",
     "resolve_on_complete", "backend", "review_cmd", "review_families", "max_review_retries",
-    "auto_pr", "auto_pr_draft",
+    "auto_pr", "auto_pr_draft", *SANDBOX_KEYS,
 }
 CONFIG_KEYS = {
     "project", "actor", "lane", "work_tracker_bin", "gh_bin", "runtime_bin", "runtime_home", "api_key_file",
     "worktree_root", "activity_feed_path", "poll_interval_s", "turn_timeout_s", "forbidden_repos",
     "routes", "default_route", "backend", "amplifier_bin", "amplifier_bundle", "review_timeout_s",
-    "max_review_retries",
+    "max_review_retries", *SANDBOX_KEYS,
 }
 
 
@@ -272,6 +295,14 @@ class Route:
     max_review_retries: int = 0
     auto_pr: bool = False
     auto_pr_draft: bool = False
+    sandbox: str = "none"
+    sandbox_image: str = ""
+    sandbox_docker_bin: str = "docker"
+    sandbox_memory: str = "8g"
+    sandbox_pids_limit: int = 256
+    sandbox_env_file: Path | None = None
+    sandbox_ro_mounts: tuple[str, ...] = ()
+    sandbox_command: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -295,9 +326,17 @@ class WorkerConfig:
     amplifier_bundle: str = ""
     review_timeout_s: float = 3600.0
     max_review_retries: int = 0
+    sandbox: str = "none"
+    sandbox_image: str = ""
+    sandbox_docker_bin: str = "docker"
+    sandbox_memory: str = "8g"
+    sandbox_pids_limit: int = 256
+    sandbox_env_file: Path | None = None
+    sandbox_ro_mounts: tuple[str, ...] = ()
+    sandbox_command: tuple[str, ...] = ()
 
     def uses(self, backend: str) -> bool:
-        return any(route.backend == backend for route in self.routes)
+        return any(route.backend == backend and route.sandbox == "none" for route in self.routes)
 
 
 def mentioned_repo(text: str, slugs: tuple[str, ...]) -> str | None:
@@ -338,6 +377,138 @@ def _api_key(cfg: WorkerConfig) -> str:
     if not key:
         raise WorkerError("api_key_file is empty")
     return key
+
+
+def _validate_sandbox_env_file(path: Path) -> None:
+    """Verify ``sandbox_env_file`` is a private regular file with no forbidden host credentials."""
+    if path.is_symlink():
+        raise WorkerError("sandbox_env_file must not be a symlink")
+    fd = -1
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise WorkerError("sandbox_env_file must be a regular file")
+        if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+            raise WorkerError("sandbox_env_file must not be accessible to group or others (use mode 0600)")
+        if info.st_size > 1_048_576:
+            raise WorkerError("sandbox_env_file exceeds 1 MiB limit")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            content = fh.read()
+    except WorkerError:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        if getattr(exc, "errno", None) == errno.ELOOP:
+            raise WorkerError("sandbox_env_file must not be a symlink") from exc
+        raise WorkerError(f"cannot read sandbox_env_file: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if "\0" in content:
+        raise WorkerError("sandbox_env_file must not contain NUL bytes")
+    for raw_line in content.lstrip("\ufeff").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key_name = line.split("=", 1)[0].strip().upper()
+        if key_name.startswith("EXPORT "):
+            key_name = key_name[7:].strip()
+        if key_name in FORBIDDEN_SANDBOX_ENV_KEYS or key_name.startswith(FORBIDDEN_SANDBOX_ENV_PREFIXES):
+            raise WorkerError(f"sandbox_env_file must not define forbidden credential key {key_name!r}")
+
+
+def _validate_sandbox_ro_mount(
+    spec: str, forbidden: tuple[str, ...], base_dir: Path | None = None,
+) -> tuple[Path, str]:
+    """Validate one ``host_path:container_path`` read-only mount entry."""
+    if any(ord(ch) < 32 for ch in spec) or spec.count(":") != 1:
+        raise WorkerError(f"sandbox_ro_mounts entry must be 'host_path:container_path': {spec!r}")
+    host_raw, container_raw = spec.split(":", 1)
+    if not host_raw.strip() or not container_raw.strip() or not container_raw.startswith("/"):
+        raise WorkerError(f"sandbox_ro_mounts entry needs non-empty host path and absolute container path: {spec!r}")
+    container_norm = posixpath.normpath("/" + container_raw.lstrip("/"))
+    if container_norm in ("/", "/workspace", "/home/worker") or container_norm.startswith(("/workspace/", "/home/worker/")):
+        raise WorkerError(f"sandbox_ro_mounts container target {container_raw!r} is reserved")
+    raw_host = Path(host_raw).expanduser()
+    if base_dir is not None and not raw_host.is_absolute():
+        raw_host = base_dir / raw_host
+    try:
+        host_path = raw_host.resolve(strict=True)
+    except OSError as exc:
+        raise WorkerError(f"sandbox_ro_mounts host path {host_raw!r} does not exist: {exc}") from exc
+    if ":" in str(host_path):
+        raise WorkerError(f"sandbox_ro_mounts resolved host path must not contain ':': {host_raw!r}")
+    home = Path.home().resolve()
+    for rel in SANDBOX_SENSITIVE_HOME_DIRS:
+        sens = home / rel
+        candidates = [sens]
+        with contextlib.suppress(OSError):
+            resolved = sens.resolve()
+            if resolved != sens:
+                candidates.append(resolved)
+        if any(host_path.is_relative_to(c) or c.is_relative_to(host_path) for c in candidates):
+            raise WorkerError(f"sandbox_ro_mounts host path {host_raw!r} overlaps sensitive host directory")
+    if forbidden_match([str(host_path), *host_path.parts], forbidden):
+        raise WorkerError(f"sandbox_ro_mounts host path {host_raw!r} overlaps a forbidden repository")
+    for entry in forbidden:
+        if os.sep in entry or "/" in entry:
+            cand = Path(entry).expanduser()
+            if cand.is_absolute():
+                cand_res = cand.resolve()
+                if host_path.is_relative_to(cand_res) or cand_res.is_relative_to(host_path):
+                    raise WorkerError(f"sandbox_ro_mounts host path {host_raw!r} overlaps a forbidden repository")
+        if host_path.is_dir():
+            short = re.split(r"[/:\\]", entry.strip().rstrip("/\\"))[-1].removesuffix(".git")
+            if short and any((host_path / v).exists() for v in {short, short.replace("-", "_"), short.replace("_", "-")}):
+                raise WorkerError(f"sandbox_ro_mounts host path {host_raw!r} contains a forbidden repository")
+    return host_path, container_norm
+
+
+def _docker_host_env() -> dict[str, str]:
+    """Minimal host env for invoking ``docker`` without forwarding host LLM/GitHub/Slack secrets."""
+    return {k: os.environ[k] for k in _DOCKER_HOST_ENV_KEYS if k in os.environ}
+
+
+def _docker_container_identity(docker_bin: str, env: dict[str, str]) -> tuple[str, str]:
+    """Return ``(user_spec, home_tmpfs)`` matching the host UID for rootless or rootful Docker."""
+    try:
+        proc = subprocess.run(
+            [docker_bin, "info", "--format", "{{json .SecurityOptions}}"],
+            capture_output=True, text=True, timeout=10, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WorkerError(f"docker info failed: {exc}") from exc
+    if proc.returncode != 0:
+        detail = redact((proc.stderr or proc.stdout).strip())[:200]
+        raise WorkerError(f"docker info exited {proc.returncode}: {detail}")
+    try:
+        sec_opts = json.loads(proc.stdout.strip() or "[]")
+    except ValueError:
+        sec_opts = []
+    rootless = isinstance(sec_opts, list) and any(
+        isinstance(opt, str) and "rootless" in opt.lower() for opt in sec_opts
+    )
+    if rootless or not hasattr(os, "getuid") or os.getuid() == 0:
+        return "0:0", "/home/worker:rw,size=2g"
+    uid, gid = os.getuid(), os.getgid()
+    return f"{uid}:{gid}", f"/home/worker:rw,size=2g,uid={uid},gid={gid}"
+
+
+def _docker_rm_force(docker_bin: str, container_name: str, env: dict[str, str]) -> str | None:
+    """Force-remove a container on teardown/timeout; return None if confirmed gone, else error detail."""
+    try:
+        proc = subprocess.run(
+            [docker_bin, "rm", "-f", container_name],
+            capture_output=True, text=True, timeout=10, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return str(exc)
+    if proc.returncode == 0 or "no such container" in (proc.stderr or "").lower():
+        return None
+    detail = redact((proc.stderr or proc.stdout).strip())[:200]
+    return f"exit {proc.returncode}: {detail}" if detail else f"exit {proc.returncode}"
 
 
 def load_worker_config(path: str | Path) -> WorkerConfig:
@@ -389,6 +560,62 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
         f"max_review_retries must be an integer in [0, {MAX_REVIEW_RETRIES}]",
     )
 
+    def parse_sandbox(table: dict, defaults: dict, prefix: str = "", *, require_image: bool = False) -> dict:
+        sbx = text(table, "sandbox", defaults["sandbox"])
+        need(sbx in SANDBOXES, f"{prefix}sandbox must be one of {sorted(SANDBOXES)}")
+        image = text(table, "sandbox_image", defaults["sandbox_image"])
+        if require_image and sbx == "docker":
+            need(image, f"{prefix}sandbox_image is required when sandbox is 'docker'")
+        if image:
+            need(
+                not image.startswith("-") and not any(ch.isspace() or ord(ch) < 32 for ch in image),
+                f"{prefix}sandbox_image must be a valid image reference",
+            )
+        raw_bin = text(table, "sandbox_docker_bin", defaults["sandbox_docker_bin"])
+        docker_bin = str(resolve(raw_bin)) if (os.sep in raw_bin or "/" in raw_bin) else raw_bin
+        memory = text(table, "sandbox_memory", defaults["sandbox_memory"])
+        need(SANDBOX_MEMORY_RE.fullmatch(memory), f"{prefix}sandbox_memory must match ^[1-9][0-9]*[kmgKMG]?$")
+        pids = table.get("sandbox_pids_limit", defaults["sandbox_pids_limit"])
+        need(type(pids) is int and 16 <= pids <= 4096, f"{prefix}sandbox_pids_limit must be an integer in [16, 4096]")
+        if "sandbox_env_file" in table:
+            raw_env = path.parent / Path(text(table, "sandbox_env_file")).expanduser()
+            need(not raw_env.is_symlink(), f"{prefix}sandbox_env_file must not be a symlink")
+            env_file: Path | None = raw_env.resolve()
+        else:
+            env_file = defaults["sandbox_env_file"]
+        if "sandbox_ro_mounts" in table:
+            try:
+                mounts = tuple(
+                    f"{h}:{c}"
+                    for h, c in (_validate_sandbox_ro_mount(m, forbidden, path.parent) for m in strings(table, "sandbox_ro_mounts"))
+                )
+            except WorkerError as exc:
+                raise WorkerConfigError(f"{prefix}{exc}") from exc
+        else:
+            mounts = defaults["sandbox_ro_mounts"]
+        cmd = strings(table, "sandbox_command") if "sandbox_command" in table else defaults["sandbox_command"]
+        if env_file is not None:
+            try:
+                _validate_sandbox_env_file(env_file)
+            except WorkerError as exc:
+                raise WorkerConfigError(f"{prefix}{exc}") from exc
+        return {
+            "sandbox": sbx,
+            "sandbox_image": image,
+            "sandbox_docker_bin": docker_bin,
+            "sandbox_memory": memory,
+            "sandbox_pids_limit": pids,
+            "sandbox_env_file": env_file,
+            "sandbox_ro_mounts": mounts,
+            "sandbox_command": cmd,
+        }
+
+    base_sandbox = {
+        "sandbox": "none", "sandbox_image": "", "sandbox_docker_bin": "docker", "sandbox_memory": "8g",
+        "sandbox_pids_limit": 256, "sandbox_env_file": None, "sandbox_ro_mounts": (), "sandbox_command": (),
+    }
+    default_sandbox = parse_sandbox(data, base_sandbox)
+
     raw_routes = data.get("routes")
     need(isinstance(raw_routes, list) and raw_routes, "at least one [[routes]] entry is required")
     routes = []
@@ -403,8 +630,10 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
         route_max_retries = raw["max_review_retries"] if "max_review_retries" in raw else (
             default_max_review_retries if review_cmd else 0
         )
+        route_name = text(raw, "name")
+        route_sandbox = parse_sandbox(raw, default_sandbox, f"route {route_name!r}: ", require_image=True)
         route = Route(
-            name=text(raw, "name"),
+            name=route_name,
             backend=text(raw, "backend", default_backend or automatic),
             review_cmd=review_cmd,
             review_families=raw.get("review_families", 2),
@@ -418,6 +647,7 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
             mode=mode,
             instructions_prefix=text(raw, "instructions_prefix", ""),
             resolve_on_complete=raw.get("resolve_on_complete", False),
+            **route_sandbox,
         )
         need(type(route.resolve_on_complete) is bool, f"route {route.name!r}: resolve_on_complete must be true or false")
         need(type(route.auto_pr) is bool, f"route {route.name!r}: auto_pr must be true or false")
@@ -428,7 +658,10 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
         need(route.mode in MODES, f"route {route.name!r}: mode must be one of {sorted(MODES)}")
         need(route.backend in BACKENDS, f"route {route.name!r}: backend must be one of {sorted(BACKENDS)}")
         if route.backend == "amplifier":
-            need(amplifier_bin, f"route {route.name!r}: the amplifier backend needs amplifier_bin")
+            need(
+                amplifier_bin or route.sandbox == "docker",
+                f"route {route.name!r}: the amplifier backend needs amplifier_bin",
+            )
             need(route.mode == "workspace", f"route {route.name!r}: the amplifier backend cannot enforce read_only")
         need(
             type(route.review_families) is int and route.review_families >= 2,
@@ -466,13 +699,18 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
                 not any(Path(route.review_cmd[0]).is_relative_to(d) for d in (root, route.repo_path)),
                 f"route {route.name!r}: review_cmd must be outside worktree_root and repo_path",
             )
+        if route.sandbox == "docker" and os.path.isabs(route.sandbox_docker_bin):
+            need(
+                not any(Path(route.sandbox_docker_bin).is_relative_to(d) for d in (root, route.repo_path)),
+                f"route {route.name!r}: sandbox_docker_bin must be outside worktree_root and repo_path",
+            )
         routes.append(route)
     names = [route.name for route in routes]
     need(len(names) == len(set(names)), "route names must be unique")
     default_route = text(data, "default_route", "")
     need(not default_route or default_route in names, f"default_route {default_route!r} is not a route name")
     workspace, runtime_home, runtime_bin = root, None, ""
-    if any(route.backend == "agent-runtime" for route in routes):
+    if any(route.backend == "agent-runtime" and route.sandbox == "none" for route in routes):
         runtime_home, runtime_bin = resolve(text(data, "runtime_home")), program("runtime_bin")
         try:
             runtime = json.loads((runtime_home / "runtime.json").read_text(encoding="utf-8"))
@@ -506,12 +744,27 @@ def load_worker_config(path: str | Path) -> WorkerConfig:
         forbidden_repos=forbidden,
         poll_interval_s=seconds("poll_interval_s", 60.0),
         turn_timeout_s=seconds("turn_timeout_s", 3600.0 if any(r.backend == "amplifier" for r in routes) else 900.0, 86400),
+        **default_sandbox,
     )
-    for key, private in (("api_key_file", cfg.api_key_file), ("activity_feed_path", cfg.activity_feed_path)):
+    private_files = [
+        ("api_key_file", cfg.api_key_file),
+        ("activity_feed_path", cfg.activity_feed_path),
+        ("sandbox_env_file", cfg.sandbox_env_file),
+        *((f"route {r.name!r}: sandbox_env_file", r.sandbox_env_file) for r in routes),
+    ]
+    for key, private in private_files:
         need(
-            private is None or not any(private.is_relative_to(d) for d in (workspace, *(r.repo_path for r in routes))),
+            private is None or not any(private.is_relative_to(d) for d in (workspace, root, *(r.repo_path for r in routes))),
             f"{key} must be outside the runtime workspace, worktree_root and every repo_path",
         )
+    secret_files = [p for p in (cfg.api_key_file, cfg.sandbox_env_file, *(r.sandbox_env_file for r in routes)) if p]
+    for route in routes:
+        for mount in route.sandbox_ro_mounts:
+            host_m = Path(mount.split(":", 1)[0])
+            need(
+                not any(s.is_relative_to(host_m) or host_m.is_relative_to(s) for s in secret_files),
+                f"route {route.name!r}: sandbox_ro_mounts must not overlap api_key_file or sandbox_env_file",
+            )
     if cfg.api_key_file:
         try:
             _api_key(cfg)
@@ -860,7 +1113,40 @@ def run_acp_turn(
     recently used session.)
     """
     amplifier = route.backend == "amplifier"
-    if amplifier:
+    docker = route.sandbox == "docker"
+    host_amplifier = amplifier and not docker
+    container_name = ""
+    if docker:
+        key = ""
+        if route.sandbox_env_file is not None:
+            _validate_sandbox_env_file(route.sandbox_env_file)
+        mounts = [_validate_sandbox_ro_mount(m, cfg.forbidden_repos) for m in route.sandbox_ro_mounts]
+        env = _docker_host_env()
+        user_spec, home_tmpfs = _docker_container_identity(route.sandbox_docker_bin, env)
+        safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", route.name).strip(".-")[:32] or "run"
+        container_name = f"amp-worker-{safe_slug}-{secrets.token_hex(4)}"
+        command = [
+            route.sandbox_docker_bin, "run", "--rm", "-i", "--init",
+            "--name", container_name,
+            "--user", user_spec,
+            "--memory", route.sandbox_memory,
+            "--pids-limit", str(route.sandbox_pids_limit),
+            "--tmpfs", "/tmp:rw,size=4g",
+            "--tmpfs", home_tmpfs,
+            "-e", "HOME=/home/worker",
+            "-e", "AMPLIFIER_HOME=/home/worker/.amplifier",
+            "-e", "AMPLIFIER_WEB_HOME=/home/worker/.amplifier-unified",
+            "-e", "AMPLIFIER_SESSION_STATE_HOME=/home/worker/.amplifier-sessions",
+            "-e", "AMPLIFIER_TERMINAL_HOME=/home/worker/.amplifier-terminal",
+            "-e", "AMPLIFIER_UNIFIED_IMPORT_HOME=/home/worker/.amplifier-import",
+            "-v", f"{cwd}:/workspace:rw",
+            "-w", "/workspace",
+            *(["--env-file", str(route.sandbox_env_file)] if route.sandbox_env_file is not None else []),
+            *[arg for host_m, cont_m in mounts for arg in ("-v", f"{host_m}:{cont_m}:ro")],
+            route.sandbox_image,
+            *route.sandbox_command,
+        ]
+    elif amplifier:
         key, env = "", dict(os.environ)
         bundle = ["--bundle", cfg.amplifier_bundle] if cfg.amplifier_bundle else []
         command = [cfg.amplifier_bin, "--workspace", str(cwd), "acp", *bundle]
@@ -991,9 +1277,10 @@ def run_acp_turn(
 
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
+        turn_ok = False
         try:
             call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-            session_params: dict[str, object] = {"cwd": str(cwd), "mcpServers": []}
+            session_params: dict[str, object] = {"cwd": "/workspace" if docker else str(cwd), "mcpServers": []}
             if amplifier:
                 session_params["_meta"] = {"com.microsoft.amplifier.session": {"agentCreated": True}}
             session = call(2, "session/new", session_params)
@@ -1007,20 +1294,35 @@ def run_acp_turn(
             try:
                 result = call(4, "session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
             except Exception as exc:
-                if amplifier:
+                if host_amplifier:
                     cancel(session_id, trigger=exc)  # raises Unconfirmed unless the turn is known to have ended
                 raise
-            if amplifier:
+            if host_amplifier:
                 require_quiet(session_id)
+            turn_ok = True
         except (OSError, KeyError, AttributeError, TypeError) as exc:
             raise WorkerError(f"ACP exchange failed: {type(exc).__name__}: {exc}") from exc
         finally:
-            _kill_tree(proc)
-            reader.join(timeout=3)
             with contextlib.suppress(OSError):
                 proc.stdin.close()
+            if docker and turn_ok and proc.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2)
+            had_to_kill = proc.poll() is None
+            _kill_tree(proc)
+            needs_rm = not turn_ok or had_to_kill or proc.returncode != 0
+            rm_error = (
+                _docker_rm_force(route.sandbox_docker_bin, container_name, env)
+                if container_name and needs_rm
+                else None
+            )
+            reader.join(timeout=3)
             if not reader.is_alive():
                 proc.stdout.close()
+            if rm_error is not None:
+                raise Unconfirmed(
+                    f"Docker container {container_name} could not be removed and may still be running ({rm_error})"
+                )
     reply = next(reversed(messages.values()), "")
     return {
         "reply": redact(reply, key).strip(),
@@ -3394,6 +3696,8 @@ def _work_item(
     if phases is None:
         phases = {"initial_turn_s": 0.0, "review_gate_s": 0.0, "retry_turns_s": 0.0, "pr_step_s": 0.0}
     record["backend"] = route.backend
+    if route.sandbox != "none":
+        record["sandbox"] = route.sandbox
     expected_target: tuple[str, str, str, bool] | None = None
     if route.auto_pr:
         preflight_started = time.monotonic()

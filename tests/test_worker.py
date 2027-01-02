@@ -3024,7 +3024,398 @@ activity_sample = 10
         trace_json = json.dumps(trace)
         for secret in all_forbidden:
             self.assertNotIn(secret, trace_json)
+        self.assert_clean()
 
+    def test_docker_sandbox_config_validation(self) -> None:
+        fake_home = self.root / "fake_home"
+        for rel in (
+            ".amplifier", ".ssh", ".config/gh", ".gnupg", ".aws",
+            ".local/share/acp-slack-adapter", ".config/amplifier-collective",
+        ):
+            (fake_home / rel).mkdir(parents=True, exist_ok=True)
+        (fake_home / ".amplifier" / "settings.yaml").write_text("config: {}\n")
+        safe_tools = fake_home / ".local" / "share" / "safe-tools"
+        safe_tools.mkdir(parents=True)
+        env_ok = self.root / "llm.env"
+        env_ok.write_text("# LLM keys only\n\nOPENAI_API_KEY=sk-test-1234567890\nGEMINI_API_KEY=AIzaTest1234567890\n")
+        env_ok.chmod(0o600)
+
+        with mock.patch.object(Path, "home", return_value=fake_home):
+            # Minimal docker-only config needs neither amplifier_bin nor runtime_bin/runtime_home.
+            minimal = self.root / "docker-only.toml"
+            minimal.write_text(textwrap.dedent(f"""\
+                project = "demo"
+                actor = "autonomous-worker"
+                work_tracker_bin = {json.dumps(str(self.tracker))}
+                worktree_root = {json.dumps(str(self.workspace / "checkouts"))}
+                backend = "amplifier"
+                sandbox = "docker"
+                sandbox_image = "worker-sandbox:latest"
+                sandbox_memory = "4g"
+                sandbox_pids_limit = 128
+                sandbox_env_file = {json.dumps(str(env_ok))}
+                sandbox_ro_mounts = [{json.dumps(f"{safe_tools}:/opt/tools")}]
+                sandbox_command = ["--acp-mode"]
+
+                [[routes]]
+                name = "main"
+                repo_path = {json.dumps(str(self.repo))}
+            """))
+            cfg = load_worker_config(minimal)
+            route = cfg.routes[0]
+            self.assertEqual(route.sandbox, "docker")
+            self.assertEqual(route.sandbox_image, "worker-sandbox:latest")
+            self.assertEqual(route.sandbox_memory, "4g")
+            self.assertEqual(route.sandbox_pids_limit, 128)
+            self.assertEqual(route.sandbox_env_file, env_ok.resolve())
+            self.assertEqual(route.sandbox_ro_mounts, (f"{safe_tools.resolve()}:/opt/tools",))
+            self.assertEqual(route.sandbox_command, ("--acp-mode",))
+
+            # Per-route override inherits top-level defaults and can disable or customize sandbox.
+            cfg_override = load_worker_config(self.config(
+                sandbox="none",
+                sandbox_image="default-img:v1",
+                sandbox_memory="6g",
+                route='sandbox = "docker"\nsandbox_pids_limit = 64\n',
+            ))
+            self.assertEqual((cfg_override.routes[0].sandbox, cfg_override.routes[0].sandbox_image, cfg_override.routes[0].sandbox_memory, cfg_override.routes[0].sandbox_pids_limit), ("docker", "default-img:v1", "6g", 64))
+
+            # Prepare invalid env files and mounts.
+            env_readable = self.root / "readable.env"
+            env_readable.write_text("OPENAI_API_KEY=sk-test-1234567890\n")
+            env_readable.chmod(0o644)
+            env_dir = self.root / "env_dir"
+            env_dir.mkdir(mode=0o700)
+            env_symlink = self.root / "env_link.env"
+            env_symlink.symlink_to(env_ok)
+            ssh_symlink = self.root / "ssh_alias"
+            ssh_symlink.symlink_to(fake_home / ".ssh")
+            core_parent = self.root / "repos_with_core"
+            core_dir = core_parent / "amplifier-core" / "src"
+            core_dir.mkdir(parents=True)
+            in_repo_docker = self.repo / "evil-docker"
+            in_repo_docker.write_text("#!/bin/sh\n")
+            in_repo_docker.chmod(0o700)
+
+            bad_cases: list[tuple[str, dict]] = [
+                ("bad sandbox", {"sandbox": "podman"}),
+                ("missing sandbox_image", {"sandbox": "docker"}),
+                ("flag-like sandbox_image", {"sandbox": "docker", "sandbox_image": "--privileged"}),
+                ("whitespace sandbox_image", {"sandbox": "docker", "sandbox_image": "img:1 --net=host"}),
+                ("zero memory", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_memory": "0g"}),
+                ("bad memory suffix", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_memory": "8x"}),
+                ("pids too low", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_pids_limit": 15}),
+                ("pids too high", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_pids_limit": 4097}),
+                ("pids bool", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_pids_limit": True}),
+                ("missing env file", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_env_file": str(self.root / "nope.env")}),
+                ("readable env file", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_env_file": str(env_readable)}),
+                ("dir env file", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_env_file": str(env_dir)}),
+                ("symlink env file", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_env_file": str(env_symlink)}),
+                ("env file inside repo", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_env_file": str(self.key_file("OPENAI_API_KEY=ok\n", parent=self.repo))}),
+                ("mount missing colon", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [str(safe_tools)]}),
+                ("mount rw smuggling", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{safe_tools}:/opt/tools:rw"]}),
+                ("mount relative target", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{safe_tools}:opt/tools"]}),
+                ("mount root target", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{safe_tools}:/"]}),
+                ("mount double-slash workspace", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{safe_tools}://workspace"]}),
+                ("mount workspace subdir", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{safe_tools}:/workspace/sub"]}),
+                ("mount home worker", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{safe_tools}:/home/worker/.amplifier"]}),
+                ("mount nonexistent host", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{self.root / 'missing'}:/opt/x"]}),
+                ("mount ~/.amplifier", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{fake_home / '.amplifier'}:/opt/a"]}),
+                ("mount ~/.amplifier/settings.yaml", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{fake_home / '.amplifier' / 'settings.yaml'}:/opt/a"]}),
+                ("mount parent home", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{fake_home}:/opt/home"]}),
+                ("mount ~/.ssh", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{fake_home / '.ssh'}:/opt/s"]}),
+                ("mount symlink to ~/.ssh", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{ssh_symlink}:/opt/s"]}),
+                ("mount ~/.config/gh", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{fake_home / '.config' / 'gh'}:/opt/g"]}),
+                ("mount ~/.config parent", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{fake_home / '.config'}:/opt/c"]}),
+                ("mount ~/.gnupg", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{fake_home / '.gnupg'}:/opt/gpg"]}),
+                ("mount ~/.aws", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{fake_home / '.aws'}:/opt/aws"]}),
+                ("mount acp-slack-adapter", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{fake_home / '.local' / 'share' / 'acp-slack-adapter'}:/opt/sl"]}),
+                ("mount amplifier-collective", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{fake_home / '.config' / 'amplifier-collective'}:/opt/ac"]}),
+                ("mount amplifier-core", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{core_parent / 'amplifier-core'}:/opt/core"]}),
+                ("mount amplifier-core subdir", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{core_dir}:/opt/core"]}),
+                ("mount dir containing amplifier-core", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_ro_mounts": [f"{core_parent}:/opt/repos"]}),
+                ("mount overlapping env file", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_env_file": str(env_ok), "sandbox_ro_mounts": [f"{self.root}:/opt/root"]}),
+                ("docker bin inside repo", {"sandbox": "docker", "sandbox_image": "img:1", "sandbox_docker_bin": str(in_repo_docker)}),
+            ]
+            for label, overrides in bad_cases:
+                with self.subTest(label):
+                    with self.assertRaises(WorkerConfigError):
+                        load_worker_config(self.config(**overrides))
+
+            for bad_line in (
+                "GITHUB_TOKEN=ghp_1234567890abcdef",
+                "GH_TOKEN=ghp_1234567890abcdef",
+                "GH_ENTERPRISE_TOKEN=secret",
+                "GH_HOST=github.com",
+                "SLACK_BOT_TOKEN=xoxb-1234567890",
+                "SLACK_APP_TOKEN=xapp-1234567890",
+                "SLACK_TOKEN=xoxp-1234567890",
+                "SLACK_SIGNING_SECRET=abcdef",
+                "AWS_SECRET_ACCESS_KEY=abcdef",
+                "SSH_AUTH_SOCK=/tmp/agent.sock",
+                "github_token=lowercase",
+                "\ufeffGITHUB_TOKEN=bom",
+                "GITHUB_TOKEN",
+                "export GH_TOKEN=abc",
+            ):
+                with self.subTest(env_line=bad_line):
+                    bad_env = self.root / "bad_cred.env"
+                    bad_env.write_text(f"{bad_line}\nOPENAI_API_KEY=sk-ok\n")
+                    bad_env.chmod(0o600)
+                    with self.assertRaises(WorkerConfigError):
+                        load_worker_config(self.config(
+                            sandbox="docker", sandbox_image="img:1", sandbox_env_file=str(bad_env),
+                        ))
+
+    def test_docker_sandbox_e2e_turn_save_and_cleanup(self) -> None:
+        fake_docker_src = """
+        import json, os, sys, time
+        from pathlib import Path
+
+        root = Path(__file__).parent
+        calls_path = root / "docker_calls.json"
+        calls = json.loads(calls_path.read_text()) if calls_path.exists() else []
+        args = sys.argv[1:]
+        leaked_env = {
+            k: os.environ[k]
+            for k in ("GITHUB_TOKEN", "GH_TOKEN", "SLACK_BOT_TOKEN", "AGENT_MODEL_API_KEY")
+            if k in os.environ
+        }
+        calls.append({"args": args, "leaked_env": leaked_env})
+        calls_path.write_text(json.dumps(calls))
+
+        behavior_path = root / "docker_behavior.json"
+        behavior = json.loads(behavior_path.read_text()) if behavior_path.exists() else {}
+        if args and args[0] == "info":
+            print(json.dumps(behavior.get("security_options", ["name=rootless"])))
+            sys.exit(0)
+        if args and args[0] == "rm":
+            if behavior.get("fail_rm"):
+                sys.stderr.write(str(behavior["fail_rm"]) + "\\n")
+                sys.exit(1)
+            sys.exit(0)
+        if not args or args[0] != "run":
+            sys.exit(2)
+
+        workspace_host = ""
+        for idx, arg in enumerate(args):
+            if arg == "-v" and idx + 1 < len(args) and args[idx + 1].endswith(":/workspace:rw"):
+                workspace_host = args[idx + 1][:-len(":/workspace:rw")]
+                break
+
+        def send(msg):
+            print(json.dumps({"jsonrpc": "2.0", **msg}), flush=True)
+
+        seen_cwd = None
+        seen_meta = None
+        for line in sys.stdin:
+            msg = json.loads(line)
+            method, params = msg.get("method"), msg.get("params", {})
+            if method == "initialize":
+                result = {"protocolVersion": 1}
+            elif method == "session/new":
+                seen_cwd = params["cwd"]
+                seen_meta = params.get("_meta")
+                result = {"sessionId": "docker-s1", "modes": {"currentModeId": "workspace", "availableModes": []}}
+            elif method == "session/prompt":
+                (root / "docker_seen.json").write_text(json.dumps({
+                    "cwd": seen_cwd, "meta": seen_meta, "workspace_host": workspace_host,
+                }))
+                if behavior.get("touch_on_prompt"):
+                    Path(behavior["touch_on_prompt"]).touch()
+                if behavior.get("sleep"):
+                    time.sleep(float(behavior["sleep"]))
+                if behavior.get("write_file") and workspace_host:
+                    name, content = behavior["write_file"]
+                    (Path(workspace_host) / name).write_text(content)
+                send({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "docker-s1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "m1",
+                            "content": {"type": "text", "text": "Edited in container."},
+                        },
+                    },
+                })
+                result = {"stopReason": "end_turn"}
+            else:
+                result = {}
+            send({"id": msg["id"], "result": result})
+        """
+        fake_docker = self.executable("fake-docker", fake_docker_src)
+        ro_tools = self.root / "ro_tools"
+        ro_tools.mkdir()
+        env_file = self.root / "llm.env"
+        env_file.write_text("GEMINI_API_KEY=AIzaTest1234567890\n")
+        env_file.chmod(0o600)
+
+        # 1. Happy path: exact docker run flags, /workspace ACP cwd, no host credential leak, host save works.
+        (self.root / "docker_calls.json").unlink(missing_ok=True)
+        (self.root / "docker_behavior.json").write_text(json.dumps({"write_file": ["sandboxed.txt", "from-container\n"]}))
+        self.queue({"title": "Containerized fix"})
+        poisoned_host_env = {
+            "GITHUB_TOKEN": "ghp_hostsecret1234567890",
+            "GH_TOKEN": "ghp_hostsecret0987654321",
+            "SLACK_BOT_TOKEN": "xoxb-hostsecret1234567890",
+            "AGENT_MODEL_API_KEY": "sk-hostsecret1234567890",
+        }
+        with mock.patch.dict(os.environ, poisoned_host_env):
+            record = self.run_once(
+                backend="amplifier",
+                sandbox="docker",
+                sandbox_image="worker-sandbox:v1",
+                sandbox_docker_bin=str(fake_docker),
+                sandbox_memory="4g",
+                sandbox_pids_limit=128,
+                sandbox_env_file=str(env_file),
+                sandbox_ro_mounts=[f"{ro_tools}:/opt/tools"],
+                sandbox_command=["--acp-flag"],
+            )
+        self.assertEqual((record["outcome"], record["backend"], record["sandbox"]), ("needs_review", "amplifier", "docker"))
+        self.assertEqual(git(self.repo, "show", f"{record['branch']}:sandboxed.txt"), "from-container")
+        seen = json.loads((self.root / "docker_seen.json").read_text())
+        self.assertEqual(seen["cwd"], "/workspace")
+        self.assertEqual(seen["meta"], {"com.microsoft.amplifier.session": {"agentCreated": True}})
+        calls = json.loads((self.root / "docker_calls.json").read_text())
+        self.assertEqual([c["args"][0] for c in calls], ["info", "run"])
+        self.assertEqual(calls[0]["leaked_env"], {})
+        self.assertEqual(calls[1]["leaked_env"], {})
+        argv = calls[1]["args"]
+        self.assertEqual(argv[:5], ["run", "--rm", "-i", "--init", "--name"])
+        container_name = argv[5]
+        self.assertRegex(container_name, r"^amp-worker-main-[0-9a-f]{8}$")
+        for expected_pair in (
+            ("--user", "0:0"),
+            ("--memory", "4g"),
+            ("--pids-limit", "128"),
+            ("--tmpfs", "/tmp:rw,size=4g"),
+            ("--tmpfs", "/home/worker:rw,size=2g"),
+            ("-e", "HOME=/home/worker"),
+            ("-e", "AMPLIFIER_HOME=/home/worker/.amplifier"),
+            ("-e", "AMPLIFIER_WEB_HOME=/home/worker/.amplifier-unified"),
+            ("-e", "AMPLIFIER_SESSION_STATE_HOME=/home/worker/.amplifier-sessions"),
+            ("-e", "AMPLIFIER_TERMINAL_HOME=/home/worker/.amplifier-terminal"),
+            ("-e", "AMPLIFIER_UNIFIED_IMPORT_HOME=/home/worker/.amplifier-import"),
+            ("-v", f"{seen['workspace_host']}:/workspace:rw"),
+            ("-w", "/workspace"),
+            ("--env-file", str(env_file.resolve())),
+            ("-v", f"{ro_tools.resolve()}:/opt/tools:ro"),
+        ):
+            idx = [i for i in range(len(argv) - 1) if argv[i] == expected_pair[0] and argv[i + 1] == expected_pair[1]]
+            self.assertTrue(idx, f"missing {expected_pair} in {argv}")
+        self.assertEqual(argv[-2:], ["worker-sandbox:v1", "--acp-flag"])
+        self.assert_clean()
+
+        # 1b. Rootful Docker daemon passes host uid:gid and matching /home/worker tmpfs ownership.
+        (self.root / "docker_calls.json").unlink(missing_ok=True)
+        (self.root / "docker_behavior.json").write_text(json.dumps({
+            "security_options": ["name=seccomp,profile=builtin"],
+            "write_file": ["rootful.txt", "owned-by-host-uid\n"],
+        }))
+        self.queue({"title": "Rootful container identity"})
+        with mock.patch.object(os, "getuid", return_value=1234), mock.patch.object(os, "getgid", return_value=5678):
+            record = self.run_once(
+                backend="amplifier",
+                sandbox="docker",
+                sandbox_image="worker-sandbox:v1",
+                sandbox_docker_bin=str(fake_docker),
+            )
+        self.assertEqual(record["outcome"], "needs_review")
+        rootful_calls = json.loads((self.root / "docker_calls.json").read_text())
+        rootful_argv = rootful_calls[1]["args"]
+        for expected_pair in (("--user", "1234:5678"), ("--tmpfs", "/home/worker:rw,size=2g,uid=1234,gid=5678")):
+            idx = [i for i in range(len(rootful_argv) - 1) if rootful_argv[i] == expected_pair[0] and rootful_argv[i + 1] == expected_pair[1]]
+            self.assertTrue(idx, f"missing {expected_pair} in {rootful_argv}")
+        self.assert_clean()
+
+        # 2. Timeout triggers docker rm -f <container_name> and releases cleanly.
+        (self.root / "docker_calls.json").unlink(missing_ok=True)
+        (self.root / "docker_behavior.json").write_text(json.dumps({"sleep": 10}))
+        self.queue({"title": "Container timeout"})
+        record = self.run_once(
+            backend="amplifier",
+            sandbox="docker",
+            sandbox_image="worker-sandbox:v1",
+            sandbox_docker_bin=str(fake_docker),
+            turn_timeout_s=0.6,
+        )
+        self.assertEqual((record["outcome"], record["item_state"]), ("failed", "open"))
+        calls = json.loads((self.root / "docker_calls.json").read_text())
+        self.assertEqual([c["args"][0] for c in calls], ["info", "run", "rm"])
+        self.assertEqual(calls[2]["args"], ["rm", "-f", calls[1]["args"][5]])
+        self.assert_clean()
+
+        # 2b. Failed docker rm -f propagates Unconfirmed, keeps checkout untouched, and parks item.
+        (self.root / "docker_calls.json").unlink(missing_ok=True)
+        (self.root / "docker_behavior.json").write_text(json.dumps({
+            "sleep": 10, "fail_rm": "Cannot connect to the Docker daemon",
+        }))
+        self.queue({"title": "Container rm failure"})
+        with mock.patch.object(worker, "preserve_work") as preserve:
+            record = self.run_once(
+                backend="amplifier",
+                sandbox="docker",
+                sandbox_image="worker-sandbox:v1",
+                sandbox_docker_bin=str(fake_docker),
+                turn_timeout_s=0.6,
+            )
+        preserve.assert_not_called()
+        self.assertEqual((record["outcome"], record["item_state"]), ("unconfirmed", "blocked"))
+        self.assertFalse(worker.succeeded(record))
+        self.assertIn("could not be removed and may still be running", record["reason"])
+        kept_checkout = Path(record["recovery_path"])
+        self.assertTrue(kept_checkout.is_dir())
+        remove_checkout(kept_checkout)
+        self.assert_clean()
+
+        # 3. Stop during turn triggers docker rm -f <container_name> and releases cleanly.
+        (self.root / "docker_calls.json").unlink(missing_ok=True)
+        marker = self.root / "docker_started"
+        marker.unlink(missing_ok=True)
+        (self.root / "docker_behavior.json").write_text(json.dumps({"sleep": 10, "touch_on_prompt": str(marker)}))
+        self.queue({"title": "Container stopped"})
+        cfg = load_worker_config(self.config(
+            backend="amplifier",
+            sandbox="docker",
+            sandbox_image="worker-sandbox:v1",
+            sandbox_docker_bin=str(fake_docker),
+            turn_timeout_s=30,
+        ))
+        import threading as _threading
+        def stop_when_started() -> None:
+            end = time.monotonic() + 5
+            while time.monotonic() < end and not marker.exists():
+                time.sleep(0.02)
+            worker._STOP.set()
+        stopper = _threading.Thread(target=stop_when_started, daemon=True)
+        stopper.start()
+        try:
+            records = run_worker(cfg, once=True)
+        finally:
+            stopper.join(timeout=5)
+            worker._STOP.clear()
+        self.assertEqual((records[0]["outcome"], records[0]["item_state"]), ("interrupted", "open"))
+        calls = json.loads((self.root / "docker_calls.json").read_text())
+        self.assertEqual([c["args"][0] for c in calls], ["info", "run", "rm"])
+        self.assertEqual(calls[2]["args"], ["rm", "-f", calls[1]["args"][5]])
+        self.assert_clean()
+
+        # 4. Pre-launch re-validation catches env file tampered after config load without invoking docker.
+        (self.root / "docker_calls.json").unlink(missing_ok=True)
+        self.queue({"title": "Tampered env file"})
+        cfg_tamper = load_worker_config(self.config(
+            backend="amplifier",
+            sandbox="docker",
+            sandbox_image="worker-sandbox:v1",
+            sandbox_docker_bin=str(fake_docker),
+            sandbox_env_file=str(env_file),
+        ))
+        env_file.write_text("GITHUB_TOKEN=ghp_tampered1234567890\n")
+        records = run_worker(cfg_tamper, once=True)
+        self.assertEqual((records[0]["outcome"], records[0]["prompted"], records[0]["item_state"]), ("failed", False, "open"))
+        self.assertFalse((self.root / "docker_calls.json").exists())
         self.assert_clean()
 
 
