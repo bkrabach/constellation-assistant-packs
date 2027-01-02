@@ -1520,3 +1520,114 @@ def patrol_profile_host_cmd(
     click.echo(json.dumps(report, indent=2))
     if report.get("supported") and not report.get("running", True):
         raise click.exceptions.Exit(1)
+
+
+@main.group()
+def review() -> None:
+    """Run commit-bound dual-family or role-based code reviews."""
+
+
+@review.command("dual")
+@click.option("--repo", envvar="REVIEW_REPO", required=True)
+@click.option("--base", "base_sha", envvar="REVIEW_BASE_SHA", required=True)
+@click.option("--head", "head_sha", envvar="REVIEW_HEAD_SHA", required=True)
+@click.option("--branch", envvar="REVIEW_BRANCH", default="")
+@click.option("--item-id", envvar="REVIEW_ITEM_ID", default="")
+@click.option("--reviews-dir", type=click.Path(path_type=Path), default=None)
+@click.option("--keys-file", type=click.Path(path_type=Path), default=None)
+@click.option("--openai-model", default=None)
+@click.option("--anthropic-model", default=None)
+@click.option("--max-diff-chars", type=int, default=350_000, show_default=True)
+def review_dual_cmd(
+    repo: str, base_sha: str, head_sha: str, branch: str, item_id: str, reviews_dir: Path | None,
+    keys_file: Path | None, openai_model: str | None, anthropic_model: str | None, max_diff_chars: int,
+) -> None:
+    """Run independent two-family (OpenAI + Anthropic) review and print worker-compatible JSON."""
+    from .review import DEFAULT_REVIEWS_DIR, run_dual_review
+    from .worker import redact
+
+    try:
+        out = run_dual_review(repo, base_sha, head_sha, branch=branch, item_id=item_id,
+                              reviews_dir=reviews_dir or DEFAULT_REVIEWS_DIR, keys_file=keys_file,
+                              openai_model=openai_model, anthropic_model=anthropic_model, max_diff_chars=max_diff_chars)
+    except Exception as exc:
+        click.echo(json.dumps({"reviews": [], "error": redact(f"{type(exc).__name__}: {exc}")}))
+        raise click.exceptions.Exit(1)
+    click.echo(json.dumps({"reviews": out["reviews"]}))
+
+
+@review.command("roles")
+@click.option("--repo", required=True)
+@click.option("--ref", "head_sha", default="HEAD", show_default=True)
+@click.option("--base", "base_sha", default="")
+@click.option("--artifact", required=True)
+@click.option("--config", "base_config", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None)
+@click.option("--overlay", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None)
+@click.option("--vigil-role", "vigil_roles", multiple=True, help="NAME=VIGIL_HOME (repeatable).")
+@click.option("--gemini-role", "gemini_roles", multiple=True, help="NAME[=PERSONA_PATH] (repeatable).")
+@click.option("--model-review-log", type=click.Path(path_type=Path), default=None)
+@click.option("--context", default="")
+@click.option("--ledger", "ledger_path", type=click.Path(path_type=Path), default=None)
+@click.option("--report", "report_path", type=click.Path(path_type=Path), default=None)
+@click.option("--max-diff-chars", type=int, default=250_000, show_default=True)
+def review_roles_cmd(
+    repo: str, head_sha: str, base_sha: str, artifact: str, base_config: Path | None, overlay: Path | None,
+    vigil_roles: tuple[str, ...], gemini_roles: tuple[str, ...], model_review_log: Path | None,
+    context: str, ledger_path: Path | None, report_path: Path | None, max_diff_chars: int,
+) -> None:
+    """Run parallel role-based code review on a source-first diff."""
+    from .bridges import load_autonomy_config
+    from .review import run_role_review
+    from .worker import redact
+
+    cfg = load_autonomy_config(base_config, overlay) if base_config else {}
+    roles: list[dict] = list(cfg.get("role_reviewers") or [])
+    roles.extend({"name": s.partition("=")[0].strip(), "backend": "vigil", "vigil_home": s.partition("=")[2].strip()} for s in vigil_roles)
+    roles.extend({"name": s.partition("=")[0].strip(), "backend": "gemini", **({"persona_path": s.partition("=")[2].strip()} if s.partition("=")[2].strip() else {})} for s in gemini_roles)
+    try:
+        out = run_role_review(repo, base_sha, head_sha, artifact, roles, model_review_log=model_review_log, context=context,
+                              ledger_path=ledger_path or cfg.get("ledger_path"), report_path=report_path or cfg.get("report_path"), max_diff_chars=max_diff_chars)
+    except Exception as exc:
+        raise click.ClickException(redact(str(exc))) from exc
+    click.echo(json.dumps(out, indent=2))
+
+
+@main.group()
+def bridge() -> None:
+    """Run autonomous intake, merge-gate, and release/ops bridges (Public Base + Private Overlay)."""
+
+
+def _bridge_args(fn):
+    for opt in (click.option("--dry-run", is_flag=True), click.option("--overlay", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None),
+                click.argument("base_config", type=click.Path(exists=True, dir_okay=False, path_type=Path))):
+        fn = opt(fn)
+    return fn
+
+
+@bridge.command("intake")
+@_bridge_args
+@click.option("--init-baseline", is_flag=True)
+def bridge_intake_cmd(base_config: Path, overlay: Path | None, init_baseline: bool, dry_run: bool) -> None:
+    """Bridge 1: Watch GitHub issues and optional Slack intake -> deduplicated work-tracker items."""
+    from .bridges import load_autonomy_config, run_intake_bridge
+
+    click.echo(json.dumps(run_intake_bridge(load_autonomy_config(base_config, overlay), init_baseline=init_baseline, dry_run=dry_run), indent=2))
+
+
+@bridge.command("merge-gate")
+@_bridge_args
+def bridge_merge_gate_cmd(base_config: Path, overlay: Path | None, dry_run: bool) -> None:
+    """Bridge 2: Enforce exact-head dual approval, boundaries, green CI, and role vetoes before auto-merging."""
+    from .bridges import load_autonomy_config, run_merge_gate_bridge
+
+    click.echo(json.dumps(run_merge_gate_bridge(load_autonomy_config(base_config, overlay), dry_run=dry_run), indent=2))
+
+
+@bridge.command("release")
+@_bridge_args
+@click.option("--init-baseline", is_flag=True)
+def bridge_release_cmd(base_config: Path, overlay: Path | None, init_baseline: bool, dry_run: bool) -> None:
+    """Bridge 3: Track merged PRs into releases, run verification, post closeouts, and mine ops anomalies."""
+    from .bridges import load_autonomy_config, run_release_bridge
+
+    click.echo(json.dumps(run_release_bridge(load_autonomy_config(base_config, overlay), init_baseline=init_baseline, dry_run=dry_run), indent=2))
