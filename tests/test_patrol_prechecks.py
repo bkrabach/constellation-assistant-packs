@@ -457,8 +457,8 @@ symbol_checks = [
                         "pr_step_s": 0.0,
                         "review_retries": 1,
                         "review_rounds": [
-                            {"round": 1, "head_sha": "aaa", "passed": False, "verdict": "rejected", "elapsed_s": 25.0},
-                            {"round": 2, "head_sha": "bbb", "passed": False, "verdict": "timeout", "elapsed_s": 25.5},
+                            {"round": 1, "head_sha": "aaa", "passed": False, "verdict": "rejected", "elapsed_s": 25.0, "diff_chars": 18400, "files_changed": 4},
+                            {"round": 2, "head_sha": "bbb", "passed": False, "verdict": "timeout", "elapsed_s": 25.5, "diff_chars": 12200, "files_changed": 3, "fix_turn_s": 30.0},
                         ],
                         "ts": "t2",
                     }),
@@ -522,8 +522,8 @@ activity_sample = 2
             self.assertEqual(
                 ev_c2["review_rounds"],
                 [
-                    {"round": 1, "verdict": "rejected", "passed": False, "elapsed_s": 25.0},
-                    {"round": 2, "verdict": "timeout", "passed": False, "elapsed_s": 25.5},
+                    {"round": 1, "verdict": "rejected", "passed": False, "elapsed_s": 25.0, "diff_chars": 18400, "files_changed": 4},
+                    {"round": 2, "verdict": "timeout", "passed": False, "elapsed_s": 25.5, "diff_chars": 12200, "files_changed": 3, "fix_turn_s": 30.0},
                 ],
             )
             self.assertNotIn("failure_stage", ev_c2)

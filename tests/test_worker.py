@@ -3238,6 +3238,97 @@ activity_sample = 10
         self.assertIn("https://github.com/example/project/pull/189", rec_b["pr_error"])
         self.assert_clean()
 
+    def test_review_rounds_record_diff_size_and_fix_turn_duration(self) -> None:
+        # 1. Three-round run: round 1 (1 file, no fix_turn_s), round 2 (2 files, bigger diff, fix_turn_s),
+        #    round 3 (trimmed back to 1 file, smaller diff, fix_turn_s); fix_turn_s sums to retry_turns_s.
+        self.queue({"title": "Diff size and retry duration telemetry"})
+        self.behave(turns=[
+            {"shell": "printf 'line1\\n' > a.txt && git add a.txt && git commit -qm r1", "reply": "r1"},
+            {"shell": "printf 'extra content line\\n%.0s' 1 2 3 4 5 > b.txt && git add b.txt && git commit -qm r2", "reply": "r2"},
+            {"shell": "git rm -q b.txt && printf 'line1\\nline2\\n' > a.txt && git add a.txt && git commit -qm r3", "reply": "r3"},
+        ])
+        calls_file = self.root / "diff_telemetry_calls.json"
+        reviewer_body = (
+            "import json, os; from pathlib import Path\n"
+            f"p = Path({str(calls_file)!r}); c = json.loads(p.read_text()) if p.exists() else []\n"
+            "h = os.environ['REVIEW_HEAD_SHA']; c.append(h); p.write_text(json.dumps(c))\n"
+            "v = 'approve' if len(c) >= 3 else 'request_changes'\n"
+            "print(json.dumps({'reviews': [{'reviewer': 'a', 'family': 'x', 'head_sha': h, 'verdict': v},"
+            " {'reviewer': 'b', 'family': 'y', 'head_sha': h, 'verdict': 'approve'}]}))\n"
+        )
+        route = "resolve_on_complete = true\nmax_review_retries = 3\n" + self.reviewer(reviewer_body)
+        real_monotonic, offset = worker.time.monotonic, [0.0]
+        deltas = iter([10.0, 30.0, 15.0])
+
+        def timed_turn(*args, **kwargs):
+            res = real_turn(*args, **kwargs)
+            offset[0] += next(deltas)
+            return res
+
+        real_turn = worker.run_acp_turn
+        with (
+            mock.patch.object(worker.time, "monotonic", side_effect=lambda: real_monotonic() + offset[0]),
+            mock.patch.object(worker, "run_acp_turn", side_effect=timed_turn),
+        ):
+            record = self.run_once(route=route)
+
+        self.assertEqual((record["outcome"], record["review_retries"]), ("resolved", 2))
+        rounds = record["review_rounds"]
+        self.assertEqual([r["files_changed"] for r in rounds], [1, 2, 1])
+
+        def exact_diff_chars(head_sha: str) -> int:
+            proc = subprocess.run(
+                ["git", "-C", str(self.repo), "diff", "--no-color", "--no-ext-diff", "--no-textconv", f"{self.head}..{head_sha}", "--"],
+                check=True, capture_output=True, text=True, encoding="utf-8",
+            )
+            return len(proc.stdout)
+
+        for r in rounds:
+            self.assertEqual(r["diff_chars"], exact_diff_chars(r["head_sha"]))
+        self.assertGreater(rounds[1]["diff_chars"], rounds[0]["diff_chars"])
+        self.assertLess(rounds[2]["diff_chars"], rounds[1]["diff_chars"])
+        self.assertNotIn("fix_turn_s", rounds[0])
+        self.assertTrue(30.0 <= rounds[1]["fix_turn_s"] < 40.0)
+        self.assertTrue(15.0 <= rounds[2]["fix_turn_s"] < 25.0)
+        self.assertAlmostEqual(rounds[1]["fix_turn_s"] + rounds[2]["fix_turn_s"], record["retry_turns_s"], delta=0.01)
+        self.assertEqual(json.loads(self.feed.read_text().splitlines()[-1])["review_rounds"], rounds)
+
+        # 2. Abort during round 2 review_gate still records diff_chars, files_changed, and fix_turn_s.
+        self.queue({"title": "Interrupted on round 2 review"})
+        self.behave(turns=[
+            {"shell": "printf 'one\\n' > f1.txt && git add f1.txt && git commit -qm r1", "reply": "r1"},
+            {"shell": "printf 'two\\n' > f2.txt && git add f2.txt && git commit -qm r2", "reply": "r2"},
+        ])
+        reject_body = REVIEWS % '[("rev-a", "fam-a", head, "request_changes"), ("rev-b", "fam-b", head, "approve")]'
+        real_review, review_count = worker.review_gate, [0]
+
+        def stop_on_second_review(*args, **kwargs):
+            review_count[0] += 1
+            if review_count[0] == 2:
+                worker._STOP.set()
+                raise worker.Stopped
+            return real_review(*args, **kwargs)
+
+        with mock.patch.object(worker, "review_gate", side_effect=stop_on_second_review):
+            rec_stop = self.run_once(route="resolve_on_complete = true\nmax_review_retries = 2\n" + self.reviewer(reject_body))
+        worker._STOP.clear()
+        self.assertEqual(rec_stop["outcome"], "interrupted")
+        r2 = rec_stop["review_rounds"][1]
+        self.assertEqual((r2["round"], r2["verdict"], r2["files_changed"]), (2, "interrupted", 2))
+        self.assertEqual(r2["diff_chars"], exact_diff_chars(r2["head_sha"]))
+        self.assertGreaterEqual(r2["fix_turn_s"], 0.0)
+
+        # 3. Git diff failure degrades gracefully to None without failing the review gate.
+        self.queue({"title": "Diff stats failure fallback"})
+        self.behave(shell="printf 'ok\\n' > ok.txt && git add ok.txt && git commit -qm ok", reply="ok")
+        with mock.patch.object(worker, "_review_diff_stats", return_value=(None, None)):
+            rec_err = self.run_once(route="resolve_on_complete = true\n" + self.reviewer(APPROVE_ALL))
+        self.assertEqual(rec_err["outcome"], "resolved")
+        self.assertEqual((rec_err["review_rounds"][0]["diff_chars"], rec_err["review_rounds"][0]["files_changed"]), (None, None))
+        self.assertNotIn("fix_turn_s", rec_err["review_rounds"][0])
+        self.assertEqual(worker._review_diff_stats(str(self.repo), "0" * 40, "1" * 40), (None, None))
+        self.assert_clean()
+
 
 if __name__ == "__main__":
     unittest.main()

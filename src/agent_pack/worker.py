@@ -2712,6 +2712,36 @@ def _commit_state(repo: str, rev: str, item_id: str) -> tuple[str, str, bool, st
     return head, tree, is_snapshot, parent
 
 
+def _review_diff_stats(repo: str, base: str, head: str) -> tuple[int | None, int | None]:
+    """Return ``(diff_chars, files_changed)`` for ``base..head`` without failing the review gate."""
+    diff_range = f"{base}..{head}"
+    diff_chars: int | None = None
+    files_changed: int | None = None
+    try:
+        diff_proc = subprocess.run(
+            _git_prefix("-C", repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", diff_range, "--"),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+        )
+        if diff_proc.returncode == 0:
+            diff_chars = len(diff_proc.stdout)
+        else:
+            log.warning("could not measure diff_chars for %s: exit %d", diff_range, diff_proc.returncode)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("could not measure diff_chars for %s: %s", diff_range, exc)
+    try:
+        names_proc = subprocess.run(
+            _git_prefix("-C", repo, "diff", "--name-only", "-z", diff_range, "--"),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+        )
+        if names_proc.returncode == 0:
+            files_changed = sum(1 for name in names_proc.stdout.split("\0") if name)
+        else:
+            log.warning("could not measure files_changed for %s: exit %d", diff_range, names_proc.returncode)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("could not measure files_changed for %s: %s", diff_range, exc)
+    return diff_chars, files_changed
+
+
 _UNSET = object()
 
 
@@ -2959,7 +2989,8 @@ def _work_item(
                 state = _commit_state(repo, head, item_id)
                 review_rounds: list[dict] = record.setdefault("review_rounds", [])
 
-                def evaluate_review(review_head: str, round_num: int) -> dict:
+                def evaluate_review(review_head: str, round_num: int, *, fix_turn_s: float | None = None) -> dict:
+                    diff_chars, files_changed = _review_diff_stats(repo, base, review_head)
                     round_started = time.monotonic()
                     result: dict | None = None
                     abort_verdict: str | None = None
@@ -2978,35 +3009,41 @@ def _work_item(
                     finally:
                         round_elapsed = max(0.0, time.monotonic() - round_started)
                         phases["review_gate_s"] += round_elapsed
-                        if result is not None:
-                            verdict = result.get("verdict")
-                            if not isinstance(verdict, str) or not verdict:
-                                verdict = (
-                                    "approved"
-                                    if result["passed"]
-                                    else ("rejected" if result.get("rejected") else "error")
-                                )
-                            review_rounds.append({
+                        if result is not None or abort_verdict is not None:
+                            if result is not None:
+                                verdict = result.get("verdict")
+                                if not isinstance(verdict, str) or not verdict:
+                                    verdict = (
+                                        "approved"
+                                        if result["passed"]
+                                        else ("rejected" if result.get("rejected") else "error")
+                                    )
+                                passed = result["passed"]
+                                approvals = list(result["approvals"])
+                                rejected = list(result.get("rejected", ()))
+                            else:
+                                verdict = abort_verdict
+                                passed = False
+                                approvals = []
+                                rejected = []
+                            round_entry: dict[str, object] = {
                                 "round": round_num,
                                 "head_sha": review_head,
-                                "passed": result["passed"],
+                                "passed": passed,
                                 "verdict": verdict,
-                                "approvals": list(result["approvals"]),
-                                "rejected": list(result.get("rejected", ())),
+                                "approvals": approvals,
+                                "rejected": rejected,
                                 "elapsed_s": round(round_elapsed, 3),
-                            })
-                            record.update(head_sha=review_head, review=result, review_rounds=review_rounds)
-                        elif abort_verdict is not None:
-                            review_rounds.append({
-                                "round": round_num,
-                                "head_sha": review_head,
-                                "passed": False,
-                                "verdict": abort_verdict,
-                                "approvals": [],
-                                "rejected": [],
-                                "elapsed_s": round(round_elapsed, 3),
-                            })
-                            record["review_rounds"] = review_rounds
+                                "diff_chars": diff_chars,
+                                "files_changed": files_changed,
+                            }
+                            if fix_turn_s is not None:
+                                round_entry["fix_turn_s"] = round(fix_turn_s, 3)
+                            review_rounds.append(round_entry)
+                            if result is not None:
+                                record.update(head_sha=review_head, review=result, review_rounds=review_rounds)
+                            else:
+                                record["review_rounds"] = review_rounds
 
                 retries_used = 0
                 record["review_retries"] = 0
@@ -3016,6 +3053,7 @@ def _work_item(
                     record["review_retries"] = retries_used
                     active_turn_phase = "retry_turns_s"
                     retry_started = time.monotonic()
+                    retry_elapsed = 0.0
                     try:
                         if state[2]:
                             _sync_checkout_to_commit(cfg, route, checkout, head)
@@ -3054,8 +3092,9 @@ def _work_item(
                         state = new_state
                         head = retry_head
                     finally:
-                        phases["retry_turns_s"] += max(0.0, time.monotonic() - retry_started)
-                    gate = evaluate_review(head, retries_used + 1)
+                        retry_elapsed = max(0.0, time.monotonic() - retry_started)
+                        phases["retry_turns_s"] += retry_elapsed
+                    gate = evaluate_review(head, retries_used + 1, fix_turn_s=retry_elapsed)
     finally:
         try:
             # Also on failure, stop or lost custody: partial work is kept for review.
