@@ -1,0 +1,51 @@
+# Public Base Configuration for Autonomous Council Bridges 1-3
+#
+# Strictly generic Public Base (see charter/contracts/public-base-private-overlay.v1.md).
+# Supply local repository paths, trusted authors/users, Slack channels, role reviewers,
+# and optional verification commands via a separate local overlay TOML:
+#
+#   agent-pack bridge intake teams/ecosystem-council/autonomy.base.toml --overlay /path/to/autonomy.overlay.toml
+#   agent-pack bridge merge-gate teams/ecosystem-council/autonomy.base.toml --overlay /path/to/autonomy.overlay.toml
+#   agent-pack bridge release teams/ecosystem-council/autonomy.base.toml --overlay /path/to/autonomy.overlay.toml
+
+schema = 1
+project = "ecosystem_council"
+work_tracker_bin = "amplifier-work-tracker"
+state_path = "~/.local/share/agent-pack/autonomy-state.json"
+reviews_dir = "~/.local/share/agent-pack/reviews"
+activity_feed_path = "~/.local/share/agent-pack/worker-activity.jsonl"
+branch_prefix = "worker/"
+
+trusted_github_authors = []
+trusted_slack_users = []
+forbidden_patterns = [
+  "amplifier-core",
+  "microsoft/amplifier-core",
+]
+veto_roles = ["user-sentinel"]
+veto_verdicts = ["request_changes", "burn_it_down"]
+max_followup_depth = 1
+
+[roles]
+intake = "chief-of-staff"
+merge_gate = "release-shepherd"
+sentinel = "user-sentinel"
+ops = "evolution-lab"
+github_author_label = "Release Shepherd · AI"
+
+[channels]
+# Populate in your local overlay TOML, e.g.:
+# intake = "C..."
+# releases = "C..."
+# ops = "C..."
+
+# Define watched/managed repositories in your local overlay TOML:
+# [[repos]]
+# name = "org/app"
+# path = "/path/to/app"
+# prefix = "[App]"
+# public = true
+# watch_issues = true
+# auto_merge = true
+# release_repo = true
+# route_hints = ["\\bsrc/ui/"]

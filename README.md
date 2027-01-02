@@ -242,3 +242,23 @@ printf '%s\n' 'Audit watched repositories and return JSON findings.' \
 ```
 
 Backoff resets to `base_interval_hours` whenever a patrol files new work or a watched local Git repository's `HEAD` changes, and otherwise increases linearly by `backoff_step_hours` up to `max_interval_hours`. Patrol runs skip without advancing backoff when the tracker's ready/in-progress queue reaches `busy_queue_threshold`, deduplicate against open/seen findings, cap filings at `max_items_per_run`, and write lock/state files with `0600` permissions.
+
+## Autonomous Bridges & Dual/Role Review
+
+`agent-pack review` and `agent-pack bridge` promote the commit-bound review loop and Bridges 1–3 (`src/agent_pack/review.py`, `src/agent_pack/bridges.py`) under the same **Public Base (`teams/ecosystem-council/autonomy.base.toml`) + Private Overlay (`--overlay`)** model:
+
+```bash
+# Independent two-family review (plugs directly into worker.toml's review_cmd)
+agent-pack review dual --repo /path/to/repo --base <base-sha> --head <head-sha> --reviews-dir ~/.local/share/agent-pack/reviews
+
+# Parallel role-based review on a 250k-char source-first diff
+agent-pack review roles --repo /path/to/repo --base origin/main --ref HEAD --artifact org/repo#42 \
+  --config teams/ecosystem-council/autonomy.base.toml --overlay /path/to/autonomy.overlay.toml
+
+# Bridges 1-3 (intake, deterministic 4-gate merge-gate, release verification + ops trace miner)
+agent-pack bridge intake teams/ecosystem-council/autonomy.base.toml --overlay /path/to/autonomy.overlay.toml --dry-run
+agent-pack bridge merge-gate teams/ecosystem-council/autonomy.base.toml --overlay /path/to/autonomy.overlay.toml --dry-run
+agent-pack bridge release teams/ecosystem-council/autonomy.base.toml --overlay /path/to/autonomy.overlay.toml --dry-run
+```
+
+Bridge 1 skips RFC/design issues (`rfc`, `design`, `proposal`, `epic`, `enhancement`, `triage:design-first`, `no-auto-intake`, `[RFC]` titles), ignores negated boundary guardrails (such as `"zero amplifier-core changes"`), enforces trusted-author gating, and deduplicates against existing work-tracker items. Bridge 2 requires an exact-head two-family approval receipt (`p1_findings == []`), clean diff boundaries, 100% green CI, and zero `veto_roles` vetoes before squash-merging with `--match-head-commit`. Bridge 3 tracks merged PRs into releases (including pinned child repos), runs optional `verify_cmd`, posts closeouts (using role attribution only on shared-account GitHub comments, never redundant tags on dedicated Slack bots), and mines `worker-activity.jsonl` anomalies with a depth-1 follow-up cap.
