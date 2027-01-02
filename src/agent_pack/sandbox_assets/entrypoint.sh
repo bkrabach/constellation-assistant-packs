@@ -16,14 +16,18 @@ mkdir -p -m 0700 "$AMPLIFIER_HOME" "$AMPLIFIER_WEB_HOME" "$AMPLIFIER_SESSION_STA
 chmod 0700 "$HOME" "$AMPLIFIER_HOME" "$AMPLIFIER_WEB_HOME" "$AMPLIFIER_SESSION_STATE_HOME" \
            "$AMPLIFIER_TERMINAL_HOME" "$AMPLIFIER_UNIFIED_IMPORT_HOME"
 
-# Locate the packaged Python interpreter inside /opt/amplifier-sandbox
+# Locate the packaged Python interpreter inside $AMPLIFIER_SANDBOX_ROOT
+SANDBOX_ROOT="${AMPLIFIER_SANDBOX_ROOT:-/opt/amplifier-sandbox}"
+WORKSPACE_DIR="${AMPLIFIER_SANDBOX_WORKSPACE:-/workspace}"
+SERVE_LOG="${AMPLIFIER_SANDBOX_SERVE_LOG:-/tmp/amplifier-sandbox-serve.log}"
+
 AMP_PY=""
 for rel in python/bin/python3.13 python/bin/python3 \
            */python/bin/python3.13 */python/bin/python3 \
            updates/applications/*/*/payload/python/bin/python3.13 \
            updates/applications/*/*/payload/python/bin/python3 \
            bootstrap/python/bin/python3.13 bootstrap/python/bin/python3; do
-  for cand in /opt/amplifier-sandbox/$rel; do
+  for cand in "$SANDBOX_ROOT"/$rel; do
     if [ -x "$cand" ] && [ -f "$cand" ]; then
       AMP_PY="$cand"
       break 2
@@ -31,7 +35,7 @@ for rel in python/bin/python3.13 python/bin/python3 \
   done
 done
 if [ -z "$AMP_PY" ]; then
-  echo "worker-sandbox-entrypoint: could not find packaged Amplifier Python under /opt/amplifier-sandbox" >&2
+  echo "worker-sandbox-entrypoint: could not find packaged Amplifier Python under $SANDBOX_ROOT" >&2
   exit 1
 fi
 export AMP_SANDBOX_PYTHON="$AMP_PY"
@@ -96,11 +100,11 @@ esac
 export PORT
 "$AMP_PY" -B -I -m amplifier_web \
   --data-dir "$AMPLIFIER_WEB_HOME" \
-  --workspace /workspace \
+  --workspace "$WORKSPACE_DIR" \
   --bind 127.0.0.1 \
   --port "$PORT" \
   --no-open \
-  serve >/tmp/amplifier-sandbox-serve.log 2>&1 &
+  serve >"$SERVE_LOG" 2>&1 &
 SRV_PID=$!
 
 cleanup() {
@@ -124,12 +128,12 @@ done
 
 if [ "$READY" -ne 1 ]; then
   echo "worker-sandbox-entrypoint: container Amplifier server failed to start:" >&2
-  tail -n 40 /tmp/amplifier-sandbox-serve.log >&2 || true
+  tail -n 40 "$SERVE_LOG" >&2 || true
   exit 1
 fi
 
 # Bridge container stdio directly to container-local ACP server (inherits --agent-created)
 "$AMP_PY" -B -I -m amplifier_web \
   --data-dir "$AMPLIFIER_WEB_HOME" \
-  --workspace /workspace \
+  --workspace "$WORKSPACE_DIR" \
   acp --agent-created "$@"

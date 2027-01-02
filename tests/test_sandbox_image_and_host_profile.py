@@ -5,8 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -29,6 +32,7 @@ from agent_pack.sandbox_image import (
     DEFAULT_SANDBOX_TAG,
     SandboxImageError,
     build_sandbox_command,
+    build_sandbox_image,
     check_sandbox_image_update,
     detect_host_amplifier_version,
     fetch_latest_amplifier_version,
@@ -39,6 +43,7 @@ from agent_pack.sandbox_image import (
     validate_amplifier_version,
     validate_image_tag,
 )
+from agent_pack.worker import _docker_container_identity, _docker_host_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BASE_PATROLS_TOML = REPO_ROOT / "teams" / "ecosystem-council" / "patrols.base.toml"
@@ -59,7 +64,13 @@ def _write_exec_script(path: Path, body: str) -> Path:
     return path
 
 
-def _make_fake_docker(root: Path) -> tuple[Path, Path, Path]:
+def _make_fake_docker(
+    root: Path,
+    *,
+    write_label: bool = True,
+    override_label: str | None = None,
+) -> tuple[Path, Path, Path]:
+    root.mkdir(parents=True, exist_ok=True)
     log_file = root / "docker.log.json"
     label_file = root / "built_label.txt"
     script = _write_exec_script(
@@ -69,6 +80,8 @@ import json, pathlib, sys
 
 log_path = pathlib.Path({str(log_file)!r})
 label_path = pathlib.Path({str(label_file)!r})
+write_label = {write_label!r}
+override_label = {override_label!r}
 args = sys.argv[1:]
 if args[:1] == ["build"]:
     ctx = pathlib.Path(args[-1])
@@ -82,7 +95,8 @@ if args[:1] == ["build"]:
         "has_entrypoint": (ctx / "entrypoint.sh").is_file(),
     }}
     log_path.write_text(json.dumps(record), encoding="utf-8")
-    label_path.write_text(ver, encoding="utf-8")
+    if write_label:
+        label_path.write_text(override_label if override_label is not None else ver, encoding="utf-8")
     print("Step 1/4 : FROM ubuntu:24.04")
     sys.exit(0)
 if args[:2] == ["image", "inspect"]:
@@ -96,6 +110,81 @@ sys.exit(2)
 """,
     )
     return script, log_file, label_file
+
+
+def _free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _make_stub_sandbox_runtime(sandbox_root: Path) -> Path:
+    """Create a minimal stub Amplifier Python tree to exercise entrypoint.sh end-to-end."""
+    py_bin = sandbox_root / "python" / "bin" / "python3.13"
+    stub_pkg_root = sandbox_root / "stub_site"
+    amp_web_dir = stub_pkg_root / "amplifier_web"
+    py_bin.parent.mkdir(parents=True, exist_ok=True)
+    amp_web_dir.mkdir(parents=True, exist_ok=True)
+
+    # Minimal YAML serializer (JSON is valid YAML 1.2) so entrypoint runs even without PyYAML.
+    (stub_pkg_root / "yaml.py").write_text(
+        "import json\n"
+        "def safe_dump(obj, sort_keys=False):\n"
+        "    return json.dumps(obj, indent=2, sort_keys=sort_keys) + '\\n'\n",
+        encoding="utf-8",
+    )
+    (amp_web_dir / "__init__.py").write_text("", encoding="utf-8")
+    (amp_web_dir / "__main__.py").write_text(
+        """
+import http.server, json, os, pathlib, sys
+
+args = sys.argv[1:]
+if "serve" in args:
+    port = int(args[args.index("--port") + 1])
+    pid_file = pathlib.Path(os.environ["STUB_SERVE_PID_FILE"])
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/health":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    http.server.ThreadingHTTPServer(("127.0.0.1", port), _H).serve_forever()
+elif "acp" in args:
+    assert "--agent-created" in args, f"missing --agent-created in {args}"
+    line = sys.stdin.readline()
+    req = json.loads(line)
+    resp = {"jsonrpc": "2.0", "id": req.get("id", 1), "result": {"protocolVersion": 1, "agentInfo": {"name": "stub"}}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+else:
+    sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+
+    # Wrapper executable acting as packaged python3.13; injects stub_site even under -I.
+    wrapper = (
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"stub_site = {str(stub_pkg_root)!r}\n"
+        "args = [a for a in sys.argv[1:] if a != '-I']\n"
+        "env = dict(os.environ)\n"
+        "env['PYTHONPATH'] = stub_site + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')\n"
+        f"os.execve({sys.executable!r}, [{sys.executable!r}, *args], env)\n"
+    )
+    py_bin.write_text(wrapper, encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(py_bin, 0o755)
+    return py_bin
 
 
 class TestSandboxImageBuilder(unittest.TestCase):
@@ -282,6 +371,177 @@ class TestSandboxImageBuilder(unittest.TestCase):
             self.assertEqual(stale["reason"], "version_mismatch")
             self.assertEqual(stale["image_version"], "0.145.47")
             self.assertEqual(stale["target_version"], "0.145.48")
+
+    def test_build_sandbox_rejects_missing_or_stale_post_build_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Case 1: docker build exits 0, but local image is missing (e.g. BuildKit without --load).
+            missing_docker, _, _ = _make_fake_docker(root / "missing", write_label=False)
+            with self.assertRaises(SandboxImageError) as ctx_missing:
+                build_sandbox_image(
+                    tag=DEFAULT_SANDBOX_TAG,
+                    amplifier_version="0.145.47",
+                    docker_bin=str(missing_docker),
+                )
+            self.assertIn("not found afterward", str(ctx_missing.exception))
+
+            # Case 2: docker build exits 0, but tag still points to an older image label.
+            stale_docker, _, _ = _make_fake_docker(root / "stale", write_label=True, override_label="0.145.40")
+            with self.assertRaises(SandboxImageError) as ctx_stale:
+                build_sandbox_image(
+                    tag=DEFAULT_SANDBOX_TAG,
+                    amplifier_version="0.145.47",
+                    docker_bin=str(stale_docker),
+                )
+            self.assertIn("0.145.40", str(ctx_stale.exception))
+            self.assertIn("0.145.47", str(ctx_stale.exception))
+
+            runner = CliRunner()
+            cli_fail = runner.invoke(
+                cli_main,
+                [
+                    "worker",
+                    "build-sandbox",
+                    "--tag",
+                    DEFAULT_SANDBOX_TAG,
+                    "--amplifier-version",
+                    "0.145.47",
+                    "--docker-bin",
+                    str(stale_docker),
+                ],
+            )
+            self.assertNotEqual(cli_fail.exit_code, 0)
+
+    @unittest.skipUnless(os.name == "posix", "entrypoint.sh requires POSIX bash")
+    def test_entrypoint_executes_settings_seeding_health_check_acp_bridge_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = stage_sandbox_context(root / "ctx")
+            ep = ctx / "entrypoint.sh"
+            sandbox_root = root / "opt-amp"
+            _make_stub_sandbox_runtime(sandbox_root)
+            home_dir = root / "worker-home"
+            home_dir.mkdir(mode=0o755)
+            ws_dir = root / "workspace"
+            ws_dir.mkdir()
+            serve_log = root / "serve.log"
+            pid_file = root / "serve.pid"
+            port = _free_local_port()
+
+            base_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(home_dir),
+                "AMPLIFIER_SANDBOX_ROOT": str(sandbox_root),
+                "AMPLIFIER_SANDBOX_WORKSPACE": str(ws_dir),
+                "AMPLIFIER_SANDBOX_SERVE_LOG": str(serve_log),
+                "AMPLIFIER_SANDBOX_PORT": str(port),
+                "STUB_SERVE_PID_FILE": str(pid_file),
+                "GOOGLE_API_KEY": "test-google-key",
+                "OPENAI_API_KEY": "test-openai-key",
+                "AMPLIFIER_WORKER_MODEL": "custom-primary-model",
+            }
+
+            # 1. --exec escape hatch seeds 0600 settings.yaml and 0700 dirs without starting serve.
+            exec_proc = subprocess.run(
+                [str(ep), "--exec", "true"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(exec_proc.returncode, 0, exec_proc.stderr)
+            settings_path = home_dir / ".amplifier" / "settings.yaml"
+            self.assertEqual(stat.S_IMODE(settings_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((home_dir / ".amplifier-sessions").stat().st_mode), 0o700)
+            seeded = json.loads(settings_path.read_text(encoding="utf-8"))
+            providers = seeded["config"]["providers"]
+            self.assertEqual([p["id"] for p in providers], ["gemini", "openai"])
+            self.assertEqual(providers[0]["config"]["default_model"], "custom-primary-model")
+            self.assertNotIn("default_model", providers[1]["config"])
+
+            # 2. Full startup path: serve -> /api/health -> acp --agent-created -> cleanup trap.
+            init_req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}) + "\n"
+            acp_proc = subprocess.run(
+                [str(ep)],
+                input=init_req,
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(acp_proc.returncode, 0, acp_proc.stderr)
+            resp = json.loads(acp_proc.stdout.strip())
+            self.assertEqual(resp["id"], 1)
+            self.assertEqual(resp["result"]["protocolVersion"], 1)
+
+            # Verify cleanup trap terminated the background serve process.
+            serve_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(serve_pid, 0)
+
+    @unittest.skipUnless(
+        os.environ.get("RUN_DOCKER_SANDBOX_TESTS") == "1" and shutil.which("docker"),
+        "set RUN_DOCKER_SANDBOX_TESTS=1 with Docker available to run live container build & ACP smoke test",
+    )
+    def test_docker_build_and_entrypoint_acp_smoke(self) -> None:
+        tag = f"agent-pack-sandbox-smoke:{os.getpid()}"
+        version = os.environ.get("AMPLIFIER_SANDBOX_TEST_VERSION", "0.145.47")
+        env = _docker_host_env()
+        try:
+            built = build_sandbox_image(tag=tag, amplifier_version=version)
+            self.assertTrue(built["ok"])
+            self.assertEqual(built["image_version"], version)
+
+            user_spec, home_tmpfs = _docker_container_identity("docker", env)
+            with tempfile.TemporaryDirectory() as td:
+                init_req = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": 1, "clientCapabilities": {}},
+                }) + "\n"
+                proc = subprocess.Popen(
+                    [
+                        "docker", "run", "--rm", "-i", "--init",
+                        "--user", user_spec,
+                        "--memory", "2g",
+                        "--pids-limit", "256",
+                        "--tmpfs", "/tmp:rw,size=256m",
+                        "--tmpfs", home_tmpfs,
+                        "-e", "HOME=/home/worker",
+                        "-e", "AMPLIFIER_HOME=/home/worker/.amplifier",
+                        "-e", "AMPLIFIER_WEB_HOME=/home/worker/.amplifier-unified",
+                        "-e", "AMPLIFIER_SESSION_STATE_HOME=/home/worker/.amplifier-sessions",
+                        "-e", "AMPLIFIER_TERMINAL_HOME=/home/worker/.amplifier-terminal",
+                        "-e", "AMPLIFIER_UNIFIED_IMPORT_HOME=/home/worker/.amplifier-import",
+                        "-v", f"{td}:/workspace:rw",
+                        "-w", "/workspace",
+                        tag,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                try:
+                    proc.stdin.write(init_req)
+                    proc.stdin.flush()
+                    resp_line = proc.stdout.readline()
+                finally:
+                    proc.stdin.close()
+                stderr_out = proc.stderr.read()
+                rc = proc.wait(timeout=30)
+                self.assertTrue(resp_line.strip(), f"expected JSON-RPC response; rc={rc} stderr:\n{stderr_out}")
+                resp = json.loads(resp_line)
+                self.assertEqual(resp.get("id"), 1)
+                self.assertIn("result", resp)
+                self.assertEqual(rc, 0, f"stderr:\n{stderr_out}")
+        finally:
+            subprocess.run(["docker", "rmi", "-f", tag], capture_output=True, env=env, check=False)
 
     def test_version_resolution_host_and_github_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:

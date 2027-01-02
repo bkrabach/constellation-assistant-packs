@@ -318,6 +318,41 @@ def stage_sandbox_context(dest_dir: Path) -> Path:
     return dest_dir
 
 
+def _run_docker_build(
+    cmd: list[str],
+    *,
+    docker_bin: str,
+    on_output: Callable[[str], None] | None = None,
+) -> None:
+    tail_lines: list[str] = []
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            env=_docker_host_env(),
+        )
+    except OSError as exc:
+        raise SandboxImageError(f"failed to launch {docker_bin!r}: {exc}") from exc
+
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if on_output is not None:
+            on_output(line)
+        tail_lines.append(line.rstrip("\n"))
+        if len(tail_lines) > 40:
+            del tail_lines[0]
+    returncode = proc.wait()
+
+    if returncode != 0:
+        detail = redact("\n".join(tail_lines[-20:])).strip()
+        raise SandboxImageError(
+            f"docker build exited {returncode}" + (f":\n{detail}" if detail else "")
+        )
+
+
 def build_sandbox_image(
     *,
     tag: str = DEFAULT_SANDBOX_TAG,
@@ -369,35 +404,19 @@ def build_sandbox_image(
             arch=arch,
             no_cache=no_cache,
         )
-        tail_lines: list[str] = []
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                env=_docker_host_env(),
-            )
-        except OSError as exc:
-            raise SandboxImageError(f"failed to launch {docker_bin!r}: {exc}") from exc
-
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            if on_output is not None:
-                on_output(line)
-            tail_lines.append(line.rstrip("\n"))
-            if len(tail_lines) > 40:
-                del tail_lines[0]
-        returncode = proc.wait()
-
-        if returncode != 0:
-            detail = redact("\n".join(tail_lines[-20:])).strip()
-            raise SandboxImageError(
-                f"docker build exited {returncode}" + (f":\n{detail}" if detail else "")
-            )
+        _run_docker_build(cmd, docker_bin=docker_bin, on_output=on_output)
 
     exists, image_version = inspect_sandbox_image(tag, docker_bin=docker_bin)
+    if not exists:
+        raise SandboxImageError(
+            f"docker build exited 0, but local image {tag!r} was not found afterward "
+            "(ensure your Docker builder loads built images locally)"
+        )
+    if image_version != target_version:
+        raise SandboxImageError(
+            f"docker build exited 0, but local image {tag!r} has {AMPLIFIER_VERSION_LABEL}="
+            f"{image_version!r} instead of expected {target_version!r}"
+        )
     return {
         "ok": True,
         "dry_run": False,
