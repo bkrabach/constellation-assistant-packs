@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 from datetime import datetime, timezone
 import json
 import os
@@ -9,12 +10,31 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 from typing import Any
 import urllib.request
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
 
 DEFAULT_DUAL_MAX_DIFF_CHARS, DEFAULT_ROLE_MAX_DIFF_CHARS = 350_000, 250_000
 DEFAULT_OPENAI_MODEL, DEFAULT_ANTHROPIC_MODEL, DEFAULT_GEMINI_MODEL = "gpt-6.3-astra", "claude-fable-5-2", "gemini-4-neon"
 DEFAULT_REVIEWS_DIR = Path.home() / ".local/share/agent-pack/reviews"
+MAX_ROLE_ERROR_CHARS = 300
+_LEDGER_TAIL_CHUNK = 8192
+_TRIAL_ID_RE = re.compile(r"T-(\d+)")
+_INLINE_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|key|token)=)([^&\s'\"`]+)"
+    r"|((?:x-goog-api-key|x-api-key)\s*[:=]\s*)([^\s,'\"`}\]]+)"
+    r"|(authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?([^\s,'\"`}\]]+)"
+)
 
 
 class ReviewError(RuntimeError):
@@ -174,9 +194,9 @@ def _ask_role_reviewer(spec: dict[str, Any], prompt: str, keys: dict[str, str], 
     if backend == "vigil":
         from .patrols import run_vigil_prompt
         txt = run_vigil_prompt(prompt, vigil_home=spec["vigil_home"], workdir=spec.get("workdir"), vigil_bin=str(spec.get("vigil_bin") or ""), fallback_vigil_bin=str(spec.get("fallback_vigil_bin") or ""), timeout_s=timeout_s)
-        return name, str(spec.get("model") or "vigil"), txt.strip()
+        return name, _resolve_role_model(spec), txt.strip()
     if backend == "gemini":
-        model = str(spec.get("model") or os.environ.get("AGENT_PACK_REVIEW_GEMINI_MODEL") or DEFAULT_GEMINI_MODEL)
+        model = _resolve_role_model(spec)
         persona = str(spec.get("persona") or "")
         if not persona and spec.get("persona_path") and Path(str(spec["persona_path"])).expanduser().is_file():
             persona = Path(str(spec["persona_path"])).expanduser().read_text(encoding="utf-8", errors="replace")[:5000]
@@ -188,22 +208,197 @@ def _ask_role_reviewer(spec: dict[str, Any], prompt: str, keys: dict[str, str], 
     raise ReviewError(f"unsupported role reviewer backend: {backend!r}")
 
 
-def _write_role_outputs(lp: Path | None, report_path: str | Path | None, trial_num: int, record: dict[str, Any], roles: list[dict[str, Any]]) -> None:
+def _resolve_role_model(spec: dict[str, Any]) -> str:
+    backend = str(spec.get("backend") or "vigil").lower()
+    if backend == "gemini":
+        return str(spec.get("model") or os.environ.get("AGENT_PACK_REVIEW_GEMINI_MODEL") or DEFAULT_GEMINI_MODEL)
+    return str(spec.get("model") or backend or "unknown")
+
+
+def _collect_role_secrets(keys: dict[str, str], roles: list[dict[str, Any]]) -> tuple[str, ...]:
+    vals: set[str] = {v for v in keys.values() if len(v) >= 6}
+    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        if (val := (os.environ.get(env_name) or "").strip()) and len(val) >= 6:
+            vals.add(val)
+    for spec in roles:
+        if kf_raw := spec.get("api_key_file"):
+            kf = Path(str(kf_raw)).expanduser()
+            with contextlib.suppress(OSError):
+                if kf.is_file() and (val := kf.read_text(encoding="utf-8", errors="replace").strip()) and len(val) >= 6:
+                    vals.add(val)
+    return tuple(sorted(vals, key=len, reverse=True))
+
+
+def _format_role_error(
+    exc: BaseException,
+    *,
+    secrets: tuple[str, ...] = (),
+    timeout_s: float | None = None,
+    max_chars: int = MAX_ROLE_ERROR_CHARS,
+) -> str:
+    from .worker import redact
+
+    detail = str(exc).strip()
+    if not detail and isinstance(exc, TimeoutError) and timeout_s is not None:
+        raw = f"{type(exc).__name__}: timed out after {timeout_s:g}s"
+    elif detail:
+        raw = f"{type(exc).__name__}: {detail}"
+    else:
+        raw = type(exc).__name__
+    for secret in secrets:
+        raw = raw.replace(secret, "[redacted]")
+    cleaned = redact(raw)
+    cleaned = _INLINE_SECRET_RE.sub(lambda m: f"{m.group(1) or m.group(3) or m.group(5)}[redacted]", cleaned)
+    cleaned = " ".join(cleaned.replace("\0", "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+@contextlib.contextmanager
+def _open_locked_private(path: Path, flags: int):
+    """Open path with 0700 parent dir, 0600 file mode, and an exclusive file lock."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, flags | getattr(os, "O_BINARY", 0), 0o600)
+    locked = False
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            locked = True
+        yield fd
+    finally:
+        if locked:
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows
+                with contextlib.suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        os.close(fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def _read_exact(fd: int, offset: int, length: int) -> bytes:
+    os.lseek(fd, offset, os.SEEK_SET)
+    parts: list[bytes] = []
+    rem = length
+    while rem > 0:
+        chunk = os.read(fd, rem)
+        if not chunk:
+            break
+        parts.append(chunk)
+        rem -= len(chunk)
+    return b"".join(parts)
+
+
+def _read_last_nonempty_line(fd: int, size: int, chunk_size: int = _LEDGER_TAIL_CHUNK) -> bytes | None:
+    """Read only the last non-empty line from fd by scanning backwards in bounded chunks."""
+    pos = size
+    buf = b""
+    while pos > 0:
+        step = min(chunk_size, pos)
+        pos -= step
+        chunk = _read_exact(fd, pos, step)
+        if not chunk:
+            break
+        buf = chunk + buf
+        stripped = buf.rstrip(b" \t\r\n")
+        if stripped:
+            nl = stripped.rfind(b"\n")
+            if nl != -1:
+                return stripped[nl + 1 :]
+            if pos == 0:
+                return stripped
+        else:
+            buf = b""
+    stripped = buf.rstrip(b" \t\r\n")
+    return stripped or None
+
+
+def _parse_trial_num(raw_line: bytes) -> int | None:
+    try:
+        obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    m = _TRIAL_ID_RE.fullmatch(str(obj.get("trial_id") or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def _scan_trial_num_stream(fd: int) -> int:
+    """Fallback O(1)-memory chunk scan when the ledger tail lacks a valid T-NNNN id."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    max_id, count, carry = 0, 0, b""
+    while chunk := os.read(fd, 65_536):
+        carry += chunk
+        lines = carry.split(b"\n")
+        carry = lines.pop()
+        for raw in lines:
+            if line := raw.strip():
+                count += 1
+                max_id = max(max_id, _parse_trial_num(line) or 0)
+    if line := carry.strip():
+        count += 1
+        max_id = max(max_id, _parse_trial_num(line) or 0)
+    return max(max_id, count) + 1
+
+
+def _next_trial_num(fd: int, size: int) -> int:
+    """Compute the next trial number without loading the full ledger into memory."""
+    if size == 0 or (last := _read_last_nonempty_line(fd, size)) is None:
+        return 1
+    if (last_num := _parse_trial_num(last)) is not None:
+        return last_num + 1
+    return _scan_trial_num_stream(fd)
+
+
+def _append_ledger_record(lp: Path, record: dict[str, Any]) -> tuple[int, str]:
+    """Assign T-NNNN trial_id and append JSONL record under an exclusive 0600 file lock."""
+    with _open_locked_private(lp, os.O_RDWR | os.O_CREAT) as fd:
+        size = os.lseek(fd, 0, os.SEEK_END)
+        trial_num = _next_trial_num(fd, size)
+        trial_id = f"T-{trial_num:04d}"
+        record["trial_id"] = trial_id
+        prefix = b""
+        if size > 0 and _read_exact(fd, size - 1, 1) != b"\n":
+            prefix = b"\n"
+        os.lseek(fd, 0, os.SEEK_END)
+        _write_all(fd, prefix + (json.dumps(record) + "\n").encode("utf-8"))
+        return trial_num, trial_id
+
+
+def _write_role_outputs(lp: Path | None, report_path: str | Path | None, record: dict[str, Any], roles: list[dict[str, Any]]) -> tuple[int, str]:
     if lp is not None:
-        lp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with lp.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record) + "\n")
+        trial_num, trial_id = _append_ledger_record(lp, record)
+    else:
+        trial_num, trial_id = 1, "T-0001"
+        record["trial_id"] = trial_id
     if report_path is not None:
         rp = Path(report_path).expanduser()
-        rp.parent.mkdir(parents=True, exist_ok=True)
         rr = record["role_reviewers"]
         rows = [f"| **{m}** | generic model | `{i.get('verdict')}` ({i.get('p1_count')} P1s) | {str(i.get('summary', ''))[:260]} |" for m, i in record["model_reviewers"].items()] + [
-            f"| **{s.get('label') or s['name']}** | `{rr[s['name']]['model']}` | `{rr[s['name']]['verdict']}` | {rr[s['name']]['text'].replace(chr(10), ' ')[:320]} |"
+            f"| **{s.get('label') or s['name']}** | `{rr[s['name']]['model']}` | `{rr[s['name']]['verdict']}` ({rr[s['name']]['elapsed_s']:.1f}s) | {(rr[s['name']].get('text') or rr[s['name']].get('error') or '').replace(chr(10), ' ')[:320]} |"
             for s in roles if s["name"] in rr
         ]
         ctx = f"- **Context:** {record['context']}\n" if record["context"] else ""
-        with rp.open("a", encoding="utf-8") as fh:
-            fh.write(f"\n---\n\n## Trial #{trial_num} — `{record['artifact']}` (`{record['commit']}`)\n\n- **Date:** {record['ts_utc']} · **Diff:** `{record['full_diff_chars']:,}` chars (`truncated={record['truncated']}`)\n{ctx}\n| Reviewer | Model / Role | Verdict | Key Findings |\n|---|---|---|---|\n" + "\n".join(rows) + "\n")
+        md = f"\n---\n\n## Trial #{trial_num} — `{record['artifact']}` (`{record['commit']}`)\n\n- **Date:** {record['ts_utc']} · **Diff:** `{record['full_diff_chars']:,}` chars (`truncated={record['truncated']}`)\n{ctx}\n| Reviewer | Model / Role | Verdict | Key Findings |\n|---|---|---|---|\n" + "\n".join(rows) + "\n"
+        with _open_locked_private(rp, os.O_RDWR | os.O_APPEND | os.O_CREAT) as fd:
+            _write_all(fd, md.encode("utf-8"))
+    return trial_num, trial_id
 
 
 def run_role_review(
@@ -215,6 +410,9 @@ def run_role_review(
     """Run configured role reviewers in parallel on a source-first diff and log structured verdicts."""
     if not roles:
         raise ReviewError("at least one role reviewer is required")
+    for spec in roles:
+        if not str(spec.get("name") or "").strip():
+            raise ReviewError("each role reviewer must specify a non-empty name")
     head_short, diff_range = _git(repo, "rev-parse", "--short", head_sha).strip(), (f"{base_sha}..{head_sha}" if base_sha else f"{head_sha}~1..{head_sha}")
     stat, (diff, full_len, truncated) = _git(repo, "diff", "--stat", diff_range)[:10_000], build_prioritized_diff(repo, diff_range, max_diff_chars)
     model_reviewers = {
@@ -227,14 +425,65 @@ def run_role_review(
               f"Include `Verdict: approve | request_changes | trim | burn_it_down` and your top 2-3 findings strictly through YOUR role's lens.\nDiff coverage: {cov}\n"
               + (f"Context: {context}\n" if context else "") + f"\n## Diff stat\n```\n{stat}\n```\n## Diff\n```diff\n{diff}\n```\n")
     keys, role_results = load_keys_file(keys_file), {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(roles))) as pool:
-        for fut in [pool.submit(_ask_role_reviewer, spec, prompt, keys, timeout_s) for spec in roles]:
-            name, model, txt = fut.result(timeout=timeout_s + 30)
-            role_results[name] = {"model": model, "verdict": extract_role_verdict(txt), "text": txt}
+    secret_vals = _collect_role_secrets(keys, roles)
+    wait_budget = max(0.0, timeout_s) + min(30.0, max(0.05, timeout_s * 0.25))
+    started: dict[int, float] = {}
+    submit_t = time.monotonic()
+
+    def _err_entry(spec: dict[str, Any], exc: BaseException, t0: float) -> dict[str, Any]:
+        return {
+            "model": _resolve_role_model(spec),
+            "verdict": "error",
+            "text": "",
+            "error": _format_role_error(exc, secrets=secret_vals, timeout_s=timeout_s),
+            "elapsed_s": round(max(0.0, time.monotonic() - t0), 3),
+        }
+
+    def _run_role(idx: int, spec: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        name = str(spec["name"])
+        t0 = time.monotonic()
+        started[idx] = t0
+        try:
+            r_name, model, txt = _ask_role_reviewer(spec, prompt, keys, timeout_s)
+            return r_name, {
+                "model": model,
+                "verdict": extract_role_verdict(txt),
+                "text": txt,
+                "elapsed_s": round(max(0.0, time.monotonic() - t0), 3),
+            }
+        except Exception as exc:
+            return name, _err_entry(spec, exc, t0)
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(roles)))
+    timed_out = False
+    try:
+        submitted = [(idx, spec, pool.submit(_run_role, idx, spec)) for idx, spec in enumerate(roles)]
+        for idx, spec, fut in submitted:
+            start_t = started.get(idx, submit_t)
+            remaining = max(0.0, (start_t + wait_budget) - time.monotonic())
+            try:
+                r_name, entry = fut.result(timeout=remaining)
+            except Exception as exc:
+                if isinstance(exc, TimeoutError):
+                    timed_out = True
+                    fut.cancel()
+                r_name, entry = str(spec["name"]), _err_entry(spec, exc, started.get(idx, submit_t))
+            role_results[r_name] = entry
+    finally:
+        pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
+
     lp = Path(ledger_path).expanduser() if ledger_path is not None else None
-    trial_num = (sum(1 for ln in lp.read_text(encoding="utf-8").splitlines() if ln.strip()) + 1) if lp and lp.is_file() else 1
-    trial_id = f"T-{trial_num:04d}"
-    record = {"trial_id": trial_id, "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "artifact": artifact, "commit": head_short,
+    record = {"trial_id": "", "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "artifact": artifact, "commit": head_short,
               "diff_chars": len(diff), "full_diff_chars": full_len, "truncated": truncated, "model_reviewers": model_reviewers, "role_reviewers": role_results, "context": context}
-    _write_role_outputs(lp, report_path, trial_num, record, roles)
-    return {"trial_id": trial_id, "artifact": artifact, "commit": head_short, "full_diff_chars": full_len, "truncated": truncated, "verdicts": {k: v["verdict"] for k, v in role_results.items()}}
+    _, trial_id = _write_role_outputs(lp, report_path, record, roles)
+    errors = {k: v["error"] for k, v in role_results.items() if "error" in v}
+    return {
+        "trial_id": trial_id,
+        "artifact": artifact,
+        "commit": head_short,
+        "full_diff_chars": full_len,
+        "truncated": truncated,
+        "verdicts": {k: v["verdict"] for k, v in role_results.items()},
+        "elapsed_s": {k: v["elapsed_s"] for k, v in role_results.items()},
+        **({"errors": errors} if errors else {}),
+    }
