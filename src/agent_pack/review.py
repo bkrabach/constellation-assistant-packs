@@ -94,7 +94,7 @@ def is_test_path(path: str) -> bool:
 
 def build_prioritized_diff(repo: str | Path, diff_range: str, max_chars: int = DEFAULT_ROLE_MAX_DIFF_CHARS) -> tuple[str, int, bool]:
     """Build git diff with source files ordered before test files and explicit truncation disclosure."""
-    names = [n for n in _git(repo, "diff", "--name-only", diff_range).splitlines() if n.strip()]
+    names = [n for n in _git(repo, "diff", "--name-only", "-z", diff_range).split("\0") if n]
     ordered = sorted(names, key=lambda p: (1 if is_test_path(p) else 0, p))
     raw = "".join(_git(repo, "diff", diff_range, "--", p) for p in ordered) if ordered else _git(repo, "diff", diff_range)
     if (full_len := len(raw)) <= max_chars:

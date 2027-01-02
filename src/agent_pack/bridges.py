@@ -147,7 +147,7 @@ def check_diff_boundaries(diff_text: str, changed_files: list[str], *, public_re
     added = "\n".join(ln[1:] for ln in diff_text.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
     if SECRET_RE.search(added):
         violations.append("secret_pattern_in_added_lines")
-    if public_repo and PRIVATE_SUFFIX_RE.search(added):
+    if public_repo and (PRIVATE_SUFFIX_RE.search(added) or any(PRIVATE_SUFFIX_RE.search(p) for p in changed_files)):
         violations.append("private_personal_ref_in_public_repo")
     return violations
 
@@ -370,14 +370,19 @@ def _merge_and_record(cfg: dict[str, Any], repo_cfg: dict[str, Any], pr: dict[st
     merge_sha = str((merged_info.get("mergeCommit") or {}).get("oid") or "").strip()
     if str(merged_info.get("state") or "").upper() != "MERGED" or not merge_sha:
         raise RuntimeError(f"could not verify merged commit SHA for {repo}#{num}")
-    if run_cmd(["git", "-C", local_path, "fetch", "origin", base_branch], timeout=45, check=False).returncode == 0 and not run_cmd(["git", "-C", local_path, "status", "--porcelain"], timeout=15, check=False).stdout.strip():
-        run_cmd(["git", "-C", local_path, "pull", "--ff-only", "origin", base_branch], timeout=30, check=False)
     m = re.search(rf"({re.escape(cfg['project'])}-[a-z0-9]+)", branch, re.I)
     item_id, verdicts = (m.group(1) if m else ""), (role_out.get("verdicts") or {})
     state.setdefault("merged_prs", {})[f"{repo}#{num}"] = {
         "repo": repo, "number": num, "url": url, "branch": branch, "head_sha": head, "merge_sha": merge_sha, "item_id": item_id,
         "source": (state.get("item_sources") or {}).get(item_id), "trial_id": role_out.get("trial_id"), "role_verdicts": verdicts, "merged_at_utc": _now(), "released_in": None,
     }
+    if cfg.get("state_path"):
+        save_state(cfg, state, merge_keys=("merged_prs",))
+    try:
+        if local_path and run_cmd(["git", "-C", local_path, "fetch", "origin", base_branch], timeout=45, check=False).returncode == 0 and not run_cmd(["git", "-C", local_path, "status", "--porcelain"], timeout=15, check=False).stdout.strip():
+            run_cmd(["git", "-C", local_path, "pull", "--ff-only", "origin", base_branch], timeout=30, check=False)
+    except Exception:
+        pass
     post_slack(cfg, str((cfg.get("roles") or {}).get("merge_gate") or "release-shepherd"), "releases",
                f"Auto-merged `{repo}#{num}` (`{merge_sha[:9]}`) — Dual `2/2`, Roles `{sum(1 for v in verdicts.values() if v == 'approve')}/{len(verdicts)}`, CI green. {url}")
     return None
