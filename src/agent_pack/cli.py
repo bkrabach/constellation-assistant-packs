@@ -1235,6 +1235,101 @@ def worker_run(config_path: Path, once: bool, max_items: int | None) -> None:
             raise click.exceptions.Exit(1)
 
 
+@worker.command("build-sandbox")
+@click.option(
+    "--tag",
+    default="amplifier-worker-sandbox:latest",
+    show_default=True,
+    help="Docker image tag to build or inspect.",
+)
+@click.option(
+    "--amplifier-version",
+    default=None,
+    help="Amplifier release version to install (e.g. 0.145.47 or 'experimental'; defaults to host Amplifier version or latest experimental).",
+)
+@click.option(
+    "--arch",
+    default="x86_64",
+    show_default=True,
+    help="Target Linux archive architecture (e.g. x86_64).",
+)
+@click.option(
+    "--docker-bin",
+    default="docker",
+    show_default=True,
+    help="Docker CLI executable name or path.",
+)
+@click.option("--no-cache", is_flag=True, help="Pass --no-cache to docker build.")
+@click.option(
+    "--check-update",
+    is_flag=True,
+    help="Compare the built image's org.amplifier.version label against the target version without building.",
+)
+@click.option("--dry-run", is_flag=True, help="Print the exact docker build command without running Docker.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON output.")
+def worker_build_sandbox(
+    tag: str,
+    amplifier_version: str | None,
+    arch: str,
+    docker_bin: str,
+    no_cache: bool,
+    check_update: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> None:
+    """Build or check the generic Docker sandbox image for `agent-pack worker`."""
+    from .sandbox_image import SandboxImageError, build_sandbox_image, check_sandbox_image_update
+
+    if check_update and dry_run:
+        raise click.UsageError("Choose at most one of --check-update or --dry-run.")
+
+    try:
+        if check_update:
+            result = check_sandbox_image_update(
+                tag=tag,
+                amplifier_version=amplifier_version,
+                docker_bin=docker_bin,
+                arch=arch,
+            )
+        else:
+            on_output = None if (dry_run or as_json) else (lambda line: click.echo(line, nl=False, err=True))
+            result = build_sandbox_image(
+                tag=tag,
+                amplifier_version=amplifier_version,
+                docker_bin=docker_bin,
+                arch=arch,
+                no_cache=no_cache,
+                dry_run=dry_run,
+                on_output=on_output,
+            )
+    except SandboxImageError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(result, indent=2))
+        return
+
+    if check_update:
+        state = "REBUILD NEEDED" if result["needs_rebuild"] else "UP TO DATE"
+        cur = result["image_version"] or ("missing" if not result["image_exists"] else "unlabeled")
+        click.echo(
+            f"[{state}] {result['tag']} image={cur} target={result['target_version']} "
+            f"({result['version_source']}, reason={result['reason']})"
+        )
+        return
+
+    if dry_run:
+        click.echo(f"[DRY-RUN] {result['tag']} (Amplifier {result['amplifier_version']}, {result['version_source']})")
+        click.echo(f"  command: {shlex.join(result['command'])}")
+        click.echo(f"  label:   {result['label']}")
+        return
+
+    click.echo(
+        f"[OK] Built {result['tag']} (Amplifier {result['amplifier_version']}, "
+        f"label {result['label']})"
+    )
+
+
 @main.group()
 def patrol() -> None:
     """Inspect, run, and reset adaptive-backoff proactive council patrols."""
@@ -1382,3 +1477,46 @@ def patrol_vigil_run_cmd(
     except (PatrolError, PatrolConfigError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(reply)
+
+
+@patrol.command("profile-host")
+@click.option(
+    "--service",
+    default="amplifier-unified.service",
+    show_default=True,
+    help="systemd --user service name to profile (Linux hosts).",
+)
+@click.option(
+    "--seconds",
+    type=float,
+    default=15.0,
+    show_default=True,
+    help="Bounded sampling window in seconds (1..60).",
+)
+@click.option(
+    "--db",
+    "db_paths",
+    multiple=True,
+    type=click.Path(path_type=Path),
+    help="SQLite DB path(s) to monitor for WAL/SHM mutation (repeatable; defaults to ~/.amplifier-unified/app.sqlite3).",
+)
+def patrol_profile_host_cmd(
+    service: str,
+    seconds: float,
+    db_paths: tuple[Path, ...],
+) -> None:
+    """Capture a read-only live CPU/IO/SQLite-WAL host profile snapshot as JSON."""
+    from .host_profile import profile_service
+
+    try:
+        report = profile_service(
+            service=service,
+            seconds=seconds,
+            db_paths=list(db_paths) if db_paths else None,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(json.dumps(report, indent=2))
+    if report.get("supported") and not report.get("running", True):
+        raise click.exceptions.Exit(1)
