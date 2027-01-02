@@ -2612,28 +2612,29 @@ def open_pull_request(
 
     # Single bounded reconciliation when gh pr create or initial gh pr view failed ambiguously.
     mark("pr_reconcile")
+    post_entries: list[dict] = []
     with contextlib.suppress(WorkerError):
         post_entries = _list_open_prs(cfg, route.repo_path, gh_repo, branch, custody, failure_stage="pr_reconcile")
-        attributed = [
-            (url, e) for e in post_entries
-            if isinstance(e, dict)
-            and (url := _pr_matches(e, gh_repo, branch, None, base_branch))
-            and url not in pre_urls
-            and isinstance(e.get("body"), str)
-            and attempt_marker in e["body"]
-        ]
-        if len(attributed) == 1:
-            target_url, list_entry = attributed[0]
-            if raw_url is None or _normalize_pr_url(target_url) == _normalize_pr_url(raw_url):
-                mark("pr_verify")
-                try:
-                    return _verify_created_pr(cfg, route.repo_path, gh_repo, target_url, branch, head, base_branch, attempt_marker, custody, check_refs=check_pr_refs)
-                except WorkerError as view_exc:
-                    head_oid = list_entry.get("headRefOid")
-                    if isinstance(head_oid, str) and SHA_RE.fullmatch(head_oid) and head_oid != head:
-                        _gh(cfg, route.repo_path, custody, "pr", "close", target_url, f"--repo={gh_repo}", "--comment=Closed automatically: PR head/base no longer matches the independently reviewed commit.")
-                        raise WorkerError(f"created PR failed verification after view failure ({view_exc}; closed mismatched PR {target_url})", failure_stage="pr_verify", error_class="pr_verification_failed") from view_exc
-                    raise WorkerError(f"{view_exc} (could not verify created PR {target_url}; manual reconciliation required)", failure_stage="pr_verify", exit_code=view_exc.exit_code, error_class=view_exc.error_class or "pr_verification_failed") from view_exc
+    attributed = [
+        (url, e) for e in post_entries
+        if isinstance(e, dict)
+        and (url := _pr_matches(e, gh_repo, branch, None, base_branch))
+        and url not in pre_urls
+        and isinstance(e.get("body"), str)
+        and attempt_marker in e["body"]
+    ]
+    if len(attributed) == 1:
+        target_url, list_entry = attributed[0]
+        if raw_url is None or _normalize_pr_url(target_url) == _normalize_pr_url(raw_url):
+            mark("pr_verify")
+            try:
+                return _verify_created_pr(cfg, route.repo_path, gh_repo, target_url, branch, head, base_branch, attempt_marker, custody, check_refs=check_pr_refs)
+            except WorkerError as view_exc:
+                head_oid = list_entry.get("headRefOid")
+                if isinstance(head_oid, str) and SHA_RE.fullmatch(head_oid) and head_oid != head:
+                    _gh(cfg, route.repo_path, custody, "pr", "close", target_url, f"--repo={gh_repo}", "--comment=[Agent · AI] Closed automatically: PR head/base no longer matches the independently reviewed commit.")
+                    raise WorkerError(f"created PR failed verification after view failure ({view_exc}; closed mismatched PR {target_url})", failure_stage="pr_verify", error_class="pr_verification_failed") from view_exc
+                raise WorkerError(f"{view_exc} (could not verify created PR {target_url}; manual reconciliation required)", failure_stage="pr_verify", exit_code=view_exc.exit_code, error_class=view_exc.error_class or "pr_verification_failed") from view_exc
     assert create_exc is not None
     raise create_exc
 
